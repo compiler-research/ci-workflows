@@ -2053,6 +2053,12 @@ class DevshellImageTests(unittest.TestCase):
         self.assertIn("act-22.04",
                       self.repro._devshell_image("ubuntu-22.04"))
 
+    def test_arm_runner_slugs_map_to_the_same_act_images(self):
+        self.assertEqual(self.repro._devshell_image("ubuntu-24.04-arm"),
+                         self.repro._devshell_image("ubuntu-24.04"))
+        self.assertEqual(self.repro._devshell_image("ubuntu-22.04-arm"),
+                         self.repro._devshell_image("ubuntu-22.04"))
+
     def test_unsupported_os_exits_with_explanation(self):
         with self.assertRaises(SystemExit) as cm:
             self.repro._devshell_image("macos-14")
