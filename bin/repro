@@ -1067,10 +1067,12 @@ def _devshell_image(os_slug: str) -> str:
     Mirrors act's default mapping for the catthehacker images, since
     that's what the recipe was built against. Linux only for now;
     macOS/Windows cells aren't reproducible in a container shell.
+    GitHub's arm runners (`ubuntu-24.04-arm`) use the same multi-arch
+    image; _devshell_platform picks its arm64 variant from the cell arch.
     """
-    if os_slug == "ubuntu-24.04":
+    if os_slug in ("ubuntu-24.04", "ubuntu-24.04-arm"):
         return "ghcr.io/catthehacker/ubuntu:act-24.04"
-    if os_slug == "ubuntu-22.04":
+    if os_slug in ("ubuntu-22.04", "ubuntu-22.04-arm"):
         return "ghcr.io/catthehacker/ubuntu:act-22.04"
     sys.exit(f"error: --devshell currently supports Linux Ubuntu cells "
              f"only (cell os={os_slug})")
