@@ -74,11 +74,24 @@ jobs:
     outputs:
       summary: ${{ steps.summary.outputs.line }}
     steps:
+      # If the author of a CppInterOp or CppJIT PR has a branch of the same
+      # name in their fork of the other repository, test the two together.
+      - name: Find matching branch
+        id: pair
+        if: ${{ github.event_name == 'pull_request' && github.head_ref != 'main' }}
+        shell: bash
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BRANCH: ${{ github.head_ref }}
+          OTHER: ${{ github.event.repository.name == 'cppjit' && 'CppInterOp' || 'cppjit' }}
+          GIT_TERMINAL_PROMPT: 0
+        run: echo "${OTHER}=$(git ls-remote "https://github.com/${AUTHOR}/${OTHER}" "refs/heads/${BRANCH}" | cut -f1)" >> "$GITHUB_OUTPUT"
+
       - name: Checkout CppJIT
         uses: actions/checkout@v4
         with:
           repository: ${{ inputs.cppjit-repo }}
-          ref: ${{ inputs.cppjit-ref }}
+          ref: ${{ steps.pair.outputs.cppjit || inputs.cppjit-ref }}
 
       - name: Setup Python ${{ inputs.python-version }}
         uses: actions/setup-python@v5
@@ -130,7 +143,7 @@ jobs:
       - name: Build and test
         uses: compiler-research/ci-workflows/actions/build-and-test-cppjit@main
         with:
-          cppinterop-ref: ${{ inputs.cppinterop-ref }}
+          cppinterop-ref: ${{ steps.pair.outputs.CppInterOp || inputs.cppinterop-ref }}
           cxx-standard: ${{ inputs.cxx-standard }}
           llvm-version: ${{ inputs.llvm-version }}
           valgrind: ${{ inputs.valgrind }}
