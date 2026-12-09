@@ -336,6 +336,7 @@ actions/
   setup-kokkos/        consumer-side: setup-recipe wrapper that installs Kokkos and exports Kokkos_ROOT
   publish-recipe/      producer-side: build under ccache + tar/zstd + upload
   wake-on-lan/         send a magic packet to wake a self-hosted runner; no-op under act
+  all-passed/          fail unless the jobs of a run passed, with opt-outs by job name or pattern: one check to require for auto-merge
   lib/                 python helpers: cache_io.py (scheme-aware probe/download/upload), llvm_build.py (shared LLVM build flow)
 
 bin/recipe-cache       CLI wrapping the same scripts the actions use
