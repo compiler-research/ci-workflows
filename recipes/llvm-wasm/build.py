@@ -340,7 +340,7 @@ def main() -> int:
     # as a defensive measure if any other nested configure still fires.
     cmake_args = list(COMMON_FLAGS) + [
         f"-DCMAKE_INSTALL_PREFIX={wasm_install}",
-        "-DCROSS_TOOLCHAIN_FLAGS_NATIVE=\"-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++\"",
+        "-DCROSS_TOOLCHAIN_FLAGS_NATIVE=-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++",
         "../llvm",
     ]
     llvm_build.record_cmake_args(["emcmake", "cmake", *cmake_args])
