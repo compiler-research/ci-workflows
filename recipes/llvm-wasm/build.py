@@ -338,9 +338,15 @@ def main() -> int:
     # the issue CMAKE_BUILD_WITH_INSTALL_RPATH=ON fixes for the outer
     # build). CROSS_TOOLCHAIN_FLAGS_NATIVE forwards the same RPATH flag
     # as a defensive measure if any other nested configure still fires.
+    native_toolchain_flags = (
+        "-DCMAKE_C_COMPILER=cl;-DCMAKE_CXX_COMPILER=cl"
+        if WINDOWS else
+        "-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++"
+    )
+
     cmake_args = list(COMMON_FLAGS) + [
         f"-DCMAKE_INSTALL_PREFIX={wasm_install}",
-        "-DCROSS_TOOLCHAIN_FLAGS_NATIVE=-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++",
+        f"-DCROSS_TOOLCHAIN_FLAGS_NATIVE={native_toolchain_flags}",
         "../llvm",
     ]
     llvm_build.record_cmake_args(["emcmake", "cmake", *cmake_args])
