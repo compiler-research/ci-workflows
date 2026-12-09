@@ -1,0 +1,77 @@
+name: 'All passed'
+description: >-
+  Fail unless the other jobs of this workflow run passed. Gives a workflow
+  one check to require, for example for auto-merge, instead of all of its
+  jobs, which change with the matrix.
+
+# The job that uses this needs all the other jobs, `actions: read`, and
+# `if: always()`, not `!cancelled()`: GitHub counts a skipped required check as
+# passed, so a cancelled run would let a pull request through. Cancelling still
+# stops the other jobs at once; this one then takes a few seconds to report the
+# cancellation, and `timeout-minutes` bounds it. A job that is not in `needs`
+# and still runs makes it fail, unless it is in `ignore`.
+#
+#   all-passed:
+#     name: CI passed
+#     if: always()
+#     needs: [build, test]
+#     timeout-minutes: 5
+#     permissions:
+#       actions: read
+#     runs-on: ubuntu-latest
+#     steps:
+#       - uses: compiler-research/ci-workflows/actions/all-passed@main
+#         with:
+#           allowed-unstarted: osx26-*
+#           allowed-failures: |
+#             bazel (best-effort) llvm22
+#             ubu24-arm-*-vg
+#
+# Jobs are matched by the name that GitHub shows, so a single leg of a matrix
+# can be allowed. Each entry, on its own line or after a comma, is the name of
+# a job or a shell-style pattern (`*`, `?`, `[...]`). An entry that matches no
+# job gives a warning, so that a typo or a renamed leg shows up.
+
+inputs:
+  allowed-failures:
+    required: false
+    default: ''
+    description: |
+      Jobs that may fail, be cancelled or time out, such as best-effort ones.
+  allowed-unstarted:
+    required: false
+    default: ''
+    description: |
+      Jobs that may end without having started, which is what happens to a
+      job that no runner takes. They still count if they started and failed.
+  allowed-skips:
+    required: false
+    default: '*'
+    description: |
+      Jobs that may be skipped. A job is skipped by its own condition, or
+      because a job that it needs did not pass, which that job then reports.
+  ignore:
+    required: false
+    default: ''
+    description: |
+      Jobs that are not part of this check, such as ones with a check of
+      their own, or ones that only run after a merge. They are neither
+      waited for nor checked.
+  token:
+    required: false
+    default: ${{ github.token }}
+    description: |
+      To list the jobs of the run; needs `actions: read`.
+
+runs:
+  using: composite
+  steps:
+    - name: Check the results
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        ALLOWED_FAILURES: ${{ inputs.allowed-failures }}
+        ALLOWED_UNSTARTED: ${{ inputs.allowed-unstarted }}
+        ALLOWED_SKIPS: ${{ inputs.allowed-skips }}
+        IGNORE: ${{ inputs.ignore }}
+      run: python3 "${GITHUB_ACTION_PATH}/all_passed.py"
