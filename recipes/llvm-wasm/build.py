@@ -85,7 +85,7 @@ COMMON_FLAGS: list[str] = [
 # Targets to build for the wasm cell. Matches CppInterOp's
 # Build_LLVM_WASM non-cling path. cling rows (clang/cling/lld/
 # gtest_main) are not built today; see recipe.yaml.
-WASM_TARGETS: list[str] = ["libclang", "clangInterpreter", "clangStaticAnalyzerCore"]
+WASM_TARGETS: list[str] = ["libclang", "clangInterpreter", "clangStaticAnalyzerCore","llvm-tblgen"]
 
 
 # The emsdk a bare major builds with. Changing it moves every such cell's
