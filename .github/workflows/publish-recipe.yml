@@ -89,7 +89,7 @@ jobs:
       bootstrap_empty:  ${{ steps.select.outputs.bootstrap_empty }}
       dependent_empty:  ${{ steps.select.outputs.dependent_empty }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Resolve the request to cells declared in cells.yaml: the `cells`
       # patterns when given, else the single recipe/version/os/arch. A
       # pattern or coordinate that matches no cell fails the run, so a typo
@@ -121,7 +121,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.dispatch-validate.outputs.bootstrap_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - uses: ./actions/publish-recipe
         with:
@@ -146,7 +146,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.dispatch-validate.outputs.dependent_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - uses: ./actions/publish-recipe
         with:
@@ -170,7 +170,7 @@ jobs:
       bootstrap_empty:  ${{ steps.compute.outputs.bootstrap_empty }}
       dependent_empty:  ${{ steps.compute.outputs.dependent_empty }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: compute
         env:
           REPO: ${{ github.repository }}
@@ -240,7 +240,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.read-cells.outputs.bootstrap_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - uses: ./actions/publish-recipe
         with:
@@ -265,7 +265,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.read-cells.outputs.dependent_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - uses: ./actions/publish-recipe
         with:
@@ -302,7 +302,7 @@ jobs:
       bootstrap_empty:  ${{ steps.compute.outputs.bootstrap_empty }}
       dependent_empty:  ${{ steps.compute.outputs.dependent_empty }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0   # to diff against the base
       - id: compute
@@ -378,7 +378,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.validate-pr-cells.outputs.bootstrap_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - uses: ./actions/publish-recipe
         with:
@@ -414,7 +414,7 @@ jobs:
             curl -fL -o "_pr_bootstrap_cache/${key}.tar.zst" \
               "https://github.com/${REPO}/releases/download/cache/${key}.tar.zst"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.validate-pr-cells.outputs.dependent_empty != 'true'
         with:
           # One artifact per cell; dependents flatten them into one dir.
@@ -435,11 +435,11 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.validate-pr-cells.outputs.dependent_matrix) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       # Flatten every pr-bootstrap-* into one dir; fetch_bootstrap
       # looks up by <key>.tar.zst.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: pr-bootstrap-*
           path: _pr_bootstrap_cache/

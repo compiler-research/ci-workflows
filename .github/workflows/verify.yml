@@ -26,7 +26,7 @@ jobs:
   lint-actions:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: actionlint
         run: |
           docker run --rm \
@@ -36,7 +36,7 @@ jobs:
   recipe-yaml-no-dead-fields:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Every recipe.yaml top-level key is read somewhere
         # Catches the drift the red-team review flagged: decorative
         # fields silently accumulating in recipe.yaml that nothing
@@ -73,7 +73,7 @@ jobs:
   cells-yaml-integrity:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Schema parse
         # cells.yaml is the single source of truth for what publish-recipe
         # warms and what prune-cache keeps. All later checks here build
@@ -257,7 +257,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Resolve the biodynamo cell from projects.yaml
         id: cell
@@ -391,7 +391,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Pick a major the image does not serve itself
         id: pick
         run: |
@@ -464,7 +464,7 @@ jobs:
         os: [ubuntu-24.04, macos-26, macos-26-intel, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - name: actions/lib unit tests
         shell: bash
@@ -530,7 +530,7 @@ jobs:
         os: [ubuntu-24.04, macos-26, macos-26-intel]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/install-build-deps
       - name: Run publish-recipe action against llvm-dry-run (file:// backend)
         uses: ./actions/publish-recipe
@@ -587,7 +587,7 @@ jobs:
   dependent-leg-probes-the-real-cache:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The staging directory is named to fetch_bootstrap alone
         run: |
           set -euo pipefail
@@ -611,7 +611,7 @@ jobs:
           - { os: macos-26, version: '19' }
           - { os: macos-15-intel, version: '18' }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: flavor=system smoke (llvm-${{ matrix.version }}, ${{ matrix.os }})
         id: first
         uses: ./actions/setup-llvm
