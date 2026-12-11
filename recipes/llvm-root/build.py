@@ -50,6 +50,15 @@ def _grep_yaml(path: Path, key: str) -> Optional[str]:
     return None
 
 
+def _record_src_ref(ref: str) -> None:
+    """Publish the cloned ref as SRC_REF for the manifest step, which
+    would otherwise rebuild it from branch_template alone."""
+    github_env = os.environ.get("GITHUB_ENV", "")
+    if github_env:
+        with open(github_env, "a") as f:
+            f.write(f"SRC_REF={ref}\n")
+
+
 def main() -> int:
     llvm_build.setup_env()
     work_dir = Path(os.environ["WORK_DIR"])
@@ -66,8 +75,10 @@ def main() -> int:
             print(f"build.py: {name} missing in recipe.yaml", file=sys.stderr)
             return 1
 
-    # {version} → flavor name. Same substitution build_manifest.py does.
-    llvm_branch = llvm_branch_tpl.replace("{version}", version)
+    # A flavor on its own date names its ref; else {version} → flavor name.
+    llvm_branch = (_grep_yaml(yaml_path, f"branch_{version}")
+                   or llvm_branch_tpl.replace("{version}", version))
+    _record_src_ref(llvm_branch)
     print(f"build.py: flavor={version}; cloning {llvm_repo}@{llvm_branch}",
           flush=True)
 

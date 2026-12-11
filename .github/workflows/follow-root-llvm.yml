@@ -1,0 +1,151 @@
+name: follow-root-llvm
+
+# Keeps the ROOT-llvm<N> cells of the llvm-root recipe on the LLVM tag that
+# ROOT master builds against (interpreter/llvm-project/llvm-project.tag), so
+# that CppInterOp's ROOT job keeps building. A run takes one step, so none of
+# them waits for an LLVM build:
+#   - ROOT's tag differs from the recipe and there is no branch
+#     follow-root/<tag>: push one with the change and start publish-recipe on
+#     it. That publishes the cells under the key they have after the merge:
+#     all llvm-root cells, since the change to recipe.yaml moves every key.
+#   - The branch exists and its publish run succeeded: open the PR. Merging it
+#     leaves no time in which consumers find no cell.
+#   - The publish run failed: open an issue.
+# A tag of another LLVM major also needs CppInterOp's workflows to change, so
+# it only opens an issue.
+#
+# Opening the PR needs "Allow GitHub Actions to create and approve pull
+# requests" in the repository settings; without it, the run opens an issue
+# with a link instead. A PR opened by this workflow starts no checks of its
+# own: its cells are the publish run it links to.
+
+on:
+  schedule:
+    - cron: '41 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write # start publish-recipe
+  contents: write # push the branch
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: follow-root-llvm
+
+env:
+  FLAVOR: ROOT-llvm22
+  RECIPE: recipes/llvm-root/recipe.yaml
+  ROOT_TAG: https://raw.githubusercontent.com/root-project/root/master/interpreter/llvm-project/llvm-project.tag
+
+jobs:
+  follow:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0 # to see what changed on main since a branch was made
+
+      - name: Follow the LLVM tag of ROOT master
+        shell: bash
+        run: |
+          set -euo pipefail
+          issue() { # title body: open it unless an open one has the title
+            local open
+            open=$(gh issue list -R "$REPO" --state open --search "\"$1\" in:title" \
+                     --json title --jq "[.[] | select(.title == \"$1\")] | length")
+            if [[ "$open" == 0 ]]; then
+              gh issue create -R "$REPO" --title "$1" --body "$2"
+            fi
+          }
+
+          tag=$(curl -fsSL "$ROOT_TAG" | tr -d '[:space:]')
+          state=$(python3 bin/follow_root_llvm.py check "$FLAVOR" "$tag" "$RECIPE")
+          echo "ROOT master builds against $tag; the recipe: $state"
+          case "$state" in
+            same) exit 0 ;;
+            major)
+              issue "ROOT master builds against $tag" \
+                "The llvm-root recipe builds $FLAVOR. A new LLVM major also changes the flavor that consumers name, such as CLING_LLVM_MAJOR in CppInterOp's workflows, so this needs a person."
+              exit 0 ;;
+          esac
+
+          branch="follow-root/$tag"
+          title="llvm-root: build $FLAVOR from $tag, as ROOT master does."
+          if ! git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            python3 bin/follow_root_llvm.py bump "$FLAVOR" "$tag" "$RECIPE"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git switch -c "$branch"
+            git commit -qam "$title"
+            git push origin "$branch"
+            gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
+              -f cells="llvm-root/*/*/*"
+            echo "Started publishing the llvm-root cells from $branch."
+            exit 0
+          fi
+
+          # The cells carry the key of the branch. If main changed what the key
+          # hashes since, they would not be the ones main asks for after the
+          # merge: start over from main.
+          git fetch -q origin "$branch"
+          base=$(git merge-base origin/main FETCH_HEAD)
+          if ! git diff --quiet "$base" origin/main -- recipes/llvm-root actions/lib; then
+            git push -q origin --delete "$branch"
+            echo "main changed the llvm-root key since $branch was made; it starts over next run."
+            exit 0
+          fi
+
+          run=$(gh run list -R "$REPO" --workflow publish-recipe.yml --branch "$branch" \
+                  --event workflow_dispatch --limit 1 \
+                  --json status,conclusion,url --jq '.[0] // empty')
+          if [[ -z "$run" ]]; then
+            gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
+              -f cells="llvm-root/*/*/*"
+            echo "No publish run on $branch; started one."
+            exit 0
+          fi
+          status=$(jq -r .status <<<"$run")
+          conclusion=$(jq -r .conclusion <<<"$run")
+          url=$(jq -r .url <<<"$run")
+          if [[ "$status" != completed ]]; then
+            echo "Publishing is still $status: $url"
+            exit 0
+          fi
+          if [[ "$conclusion" != success ]]; then
+            issue "Publishing $FLAVOR from $tag failed" \
+              "ROOT master builds against \`$tag\`. Building the llvm-root cells on \`$branch\` ended with $conclusion: $url"
+            exit 0
+          fi
+
+          prs=$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq length)
+          if [[ "$prs" != 0 ]]; then
+            echo "$branch already has a PR."
+            exit 0
+          fi
+          body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell. This PR starts no checks of its own: close and reopen it to run them.
+
+          CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
+          if ! gh pr create -R "$REPO" --base main --head "$branch" \
+                 --title "$title" --body "$body"; then
+            issue "$title" \
+              "$body Actions may not open the PR here: https://github.com/$REPO/compare/main...$branch?expand=1"
+          fi
+
+      # A scheduled run that fails is only seen in the Actions tab.
+      - name: Report a failed run
+        if: failure()
+        shell: bash
+        run: |
+          title="follow-root-llvm failed"
+          open=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" \
+                   --json title --jq "[.[] | select(.title == \"$title\")] | length")
+          if [[ "$open" == 0 ]]; then
+            gh issue create -R "$REPO" --title "$title" \
+              --body "https://github.com/$REPO/actions/runs/${{ github.run_id }}"
+          fi

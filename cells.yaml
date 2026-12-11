@@ -159,8 +159,8 @@ cells:
   #                  the full CppInterOp matrix so every cling-using
   #                  consumer has a ready cell.
   # The llvm20 pair is gone: ROOT moved to LLVM 22, cling's master
-  # followed, and recipe.yaml's branch_template carries one date stamp
-  # for both flavors -- so the two majors cannot be warm at once.
+  # followed. Each flavor can be on its own date stamp (recipe.yaml), but
+  # one LLVM major serves both.
   - { recipe: llvm-root, version: 'cling-llvm22',  os: ubuntu-24.04,    arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: ubuntu-24.04,    arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: macos-26,        arch: arm64  }
