@@ -22,12 +22,12 @@ description: |
   externally-projected build cost.
 
 # `version` doubles as the flavor selector here — each value maps to a
-# branch on root-project/llvm-project under the same date-stamped
-# ladder (currently 20260619-01). When ROOT or cling cuts a new patch
-# set, edit the date stamp here; the cache key moves and the new
-# asset republishes for both flavors. One stamp serves both flavors,
-# so they must move together — and the LLVM major moves with them,
-# since the ladder is per-major (…-llvm20-* vs …-llvm22-*).
+# date-stamped branch or tag on root-project/llvm-project. branch_template
+# gives the date that flavors share; a flavor whose date moved on names
+# its ref in `branch_<version>`. ROOT-llvm22 follows ROOT master by
+# itself: see .github/workflows/follow-root-llvm.yml. Editing this file
+# moves the cache key of every flavor. The LLVM major moves with the
+# date, since the ladder is per-major (…-llvm20-* vs …-llvm22-*).
 source:
   repo: https://github.com/root-project/llvm-project
   branch_template: '{version}-20260619-01'
