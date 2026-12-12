@@ -88,13 +88,13 @@ jobs:
         run: echo "${OTHER}=$(git ls-remote "https://github.com/${AUTHOR}/${OTHER}" "refs/heads/${BRANCH}" | cut -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout CppJIT
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.cppjit-repo }}
           ref: ${{ steps.pair.outputs.cppjit || inputs.cppjit-ref }}
 
       - name: Setup Python ${{ inputs.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ inputs.python-version }}
 
@@ -118,7 +118,7 @@ jobs:
 
       - name: Setup valgrind
         if: ${{ inputs.valgrind && runner.os == 'Linux' }}
-        uses: mamba-org/setup-micromamba@v3
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39 # v3.2.1
         with:
           environment-name: valgrind-env
           create-args: valgrind
@@ -163,7 +163,7 @@ jobs:
 
       - name: Upload result
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
           path: ${{ github.workspace }}/pytest-summary.txt
