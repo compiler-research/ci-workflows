@@ -31,3 +31,4 @@ description: |
 source:
   repo: https://github.com/root-project/llvm-project
   branch_template: '{version}-20260619-01'
+  branch_ROOT-llvm22: 'ROOT-llvm22-20261207-01'
