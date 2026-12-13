@@ -156,6 +156,36 @@ jobs:
           arch: ${{ matrix.arch }}
           force: ${{ inputs.force }}
 
+  # follow-root-llvm opens a draft PR for a follow-root/* branch and starts
+  # this run on it. Tell it how the run ended: GitHub starts no workflow_run
+  # for a run that a workflow started, so it cannot listen for the end.
+  tell-follow-root-llvm:
+    needs: [dispatch-validate, publish-dispatch, publish-dispatch-dependent]
+    if: |
+      always() && github.event_name == 'workflow_dispatch' &&
+      startsWith(github.ref_name, 'follow-root/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # start follow-root-llvm
+    steps:
+      - name: Start follow-root-llvm with the result
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          result=success
+          for r in $RESULTS; do
+            if [[ "$r" == failure ]]; then result=failure; fi
+            if [[ "$r" == cancelled && "$result" == success ]]; then result=cancelled; fi
+          done
+          gh workflow run follow-root-llvm.yml -R "$REPO" --ref main \
+            -f publish-branch="$BRANCH" -f publish-result="$result" -f publish-run="$RUN"
+
   read-cells:
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04

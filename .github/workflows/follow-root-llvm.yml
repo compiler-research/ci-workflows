@@ -2,27 +2,44 @@ name: follow-root-llvm
 
 # Keeps the ROOT-llvm<N> cells of the llvm-root recipe on the LLVM tag that
 # ROOT master builds against (interpreter/llvm-project/llvm-project.tag), so
-# that CppInterOp's ROOT job keeps building. A run takes one step, so none of
-# them waits for an LLVM build:
+# that CppInterOp's ROOT job keeps building. No run waits for an LLVM build:
 #   - ROOT's tag differs from the recipe and there is no branch
-#     follow-root/<tag>: push one with the change and start publish-recipe on
-#     it. That publishes the cells under the key they have after the merge:
-#     all llvm-root cells, since the change to recipe.yaml moves every key.
-#   - The branch exists and its publish run succeeded: open the PR. Merging it
-#     leaves no time in which consumers find no cell.
-#   - The publish run failed: open an issue.
+#     follow-root/<tag>: push one with the change, start publish-recipe on
+#     it, and open a draft PR. The run publishes all llvm-root cells under
+#     the key they have after the merge, since the change moves every key.
+#   - publish-recipe ends on such a branch: it starts this workflow with its
+#     result. On success the PR becomes ready for review, so merging it
+#     leaves no time in which consumers find no cell; on failure the PR gets
+#     a comment with the run. The nightly run looks at the last publish run
+#     itself, in case that one was cancelled before it could tell.
 # A tag of another LLVM major also needs CppInterOp's workflows to change, so
-# it only opens an issue.
+# it only opens an issue. So does a run of this workflow that fails.
 #
 # Opening the PR needs "Allow GitHub Actions to create and approve pull
-# requests" in the repository settings; without it, the run opens an issue
-# with a link instead. A PR opened by this workflow starts no checks of its
-# own: its cells are the publish run it links to.
+# requests" in the repository settings; without it, an issue with a link is
+# opened instead. A PR opened by this workflow starts no checks of its own:
+# its cells are the publish run it links to.
 
 on:
   schedule:
     - cron: '41 2 * * *'
   workflow_dispatch:
+    inputs:
+      publish-branch:
+        description: 'Set by publish-recipe: the follow-root branch it built.'
+        type: string
+        required: false
+        default: ''
+      publish-result:
+        description: "Set by publish-recipe: 'success', 'failure' or 'cancelled'."
+        type: string
+        required: false
+        default: ''
+      publish-run:
+        description: 'Set by publish-recipe: the URL of the run.'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   actions: write # start publish-recipe
@@ -45,6 +62,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
+      PUBLISH_BRANCH: ${{ inputs.publish-branch }}
+      PUBLISH_RESULT: ${{ inputs.publish-result }}
+      PUBLISH_RUN: ${{ inputs.publish-run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +97,7 @@ jobs:
 
           branch="follow-root/$tag"
           title="llvm-root: build $FLAVOR from $tag, as ROOT master does."
+          runs="https://github.com/$REPO/actions/workflows/publish-recipe.yml?query=branch%3A$branch"
           if ! git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
             python3 bin/follow_root_llvm.py bump "$FLAVOR" "$tag" "$RECIPE"
             git config user.name "github-actions[bot]"
@@ -86,13 +107,20 @@ jobs:
             git push origin "$branch"
             gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
               -f cells="llvm-root/*/*/*"
-            echo "Started publishing the llvm-root cells from $branch."
+            body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are being published from this branch: $runs. This PR becomes ready for review once they are, so that merging it leaves no time in which consumers find no cell. It starts no checks of its own: close and reopen it to run them.
+
+          CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
+            if ! gh pr create -R "$REPO" --draft --base main --head "$branch" \
+                   --title "$title" --body "$body"; then
+              issue "$title" \
+                "$body Actions may not open the PR here: https://github.com/$REPO/compare/main...$branch?expand=1"
+            fi
             exit 0
           fi
 
           # The cells carry the key of the branch. If main changed what the key
           # hashes since, they would not be the ones main asks for after the
-          # merge: start over from main.
+          # merge: start over from main. Deleting the branch closes its PR.
           git fetch -q origin "$branch"
           base=$(git merge-base origin/main FETCH_HEAD)
           if ! git diff --quiet "$base" origin/main -- recipes/llvm-root actions/lib; then
@@ -101,40 +129,58 @@ jobs:
             exit 0
           fi
 
-          run=$(gh run list -R "$REPO" --workflow publish-recipe.yml --branch "$branch" \
-                  --event workflow_dispatch --limit 1 \
-                  --json status,conclusion,url --jq '.[0] // empty')
-          if [[ -z "$run" ]]; then
-            gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
-              -f cells="llvm-root/*/*/*"
-            echo "No publish run on $branch; started one."
-            exit 0
-          fi
-          status=$(jq -r .status <<<"$run")
-          conclusion=$(jq -r .conclusion <<<"$run")
-          url=$(jq -r .url <<<"$run")
-          if [[ "$status" != completed ]]; then
-            echo "Publishing is still $status: $url"
-            exit 0
-          fi
-          if [[ "$conclusion" != success ]]; then
-            issue "Publishing $FLAVOR from $tag failed" \
-              "ROOT master builds against \`$tag\`. Building the llvm-root cells on \`$branch\` ended with $conclusion: $url"
-            exit 0
+          # How publishing ended: as the publish run says, or as its last run
+          # on the branch shows.
+          if [[ "$PUBLISH_BRANCH" == "$branch" && -n "$PUBLISH_RESULT" ]]; then
+            conclusion=$PUBLISH_RESULT
+            url=$PUBLISH_RUN
+          else
+            run=$(gh run list -R "$REPO" --workflow publish-recipe.yml --branch "$branch" \
+                    --event workflow_dispatch --limit 1 \
+                    --json status,conclusion,url --jq '.[0] // empty')
+            if [[ -z "$run" ]]; then
+              gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
+                -f cells="llvm-root/*/*/*"
+              echo "No publish run on $branch; started one."
+              exit 0
+            fi
+            url=$(jq -r .url <<<"$run")
+            if [[ "$(jq -r .status <<<"$run")" != completed ]]; then
+              echo "Publishing is still running: $url"
+              exit 0
+            fi
+            conclusion=$(jq -r .conclusion <<<"$run")
           fi
 
-          prs=$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq length)
-          if [[ "$prs" != 0 ]]; then
-            echo "$branch already has a PR."
-            exit 0
-          fi
-          body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell. This PR starts no checks of its own: close and reopen it to run them.
+          pr=$(gh pr list -R "$REPO" --head "$branch" --state open \
+                 --json number --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            # No PR: Actions may not open one, or someone closed it.
+            if [[ "$conclusion" == success &&
+                  "$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq length)" == 0 ]]; then
+              body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell. This PR starts no checks of its own: close and reopen it to run them.
 
           CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
-          if ! gh pr create -R "$REPO" --base main --head "$branch" \
-                 --title "$title" --body "$body"; then
-            issue "$title" \
-              "$body Actions may not open the PR here: https://github.com/$REPO/compare/main...$branch?expand=1"
+              if ! gh pr create -R "$REPO" --base main --head "$branch" \
+                     --title "$title" --body "$body"; then
+                issue "$title" \
+                  "$body Actions may not open the PR here: https://github.com/$REPO/compare/main...$branch?expand=1"
+              fi
+            fi
+            exit 0
+          fi
+          # Say each result once.
+          if gh pr view "$pr" -R "$REPO" --json comments \
+               --jq "any(.comments[]; .body | contains(\"$url\"))" | grep -q true; then
+            exit 0
+          fi
+          if [[ "$conclusion" == success ]]; then
+            gh pr comment "$pr" -R "$REPO" --body "The llvm-root cells with this change are published: $url. Merging this leaves no time in which consumers find no cell."
+            if [[ "$(gh pr view "$pr" -R "$REPO" --json isDraft --jq .isDraft)" == true ]]; then
+              gh pr ready "$pr" -R "$REPO"
+            fi
+          else
+            gh pr comment "$pr" -R "$REPO" --body "Publishing the llvm-root cells with this change ended with $conclusion: $url. Fix the cause, then run follow-root-llvm, or publish-recipe on this branch with \`cells: llvm-root/*/*/*\`."
           fi
 
       # A scheduled run that fails is only seen in the Actions tab.
