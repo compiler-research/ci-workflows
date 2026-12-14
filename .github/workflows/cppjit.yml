@@ -22,7 +22,7 @@ on:
         type: string
         description: |
           CppInterOp ref to build against: branch, tag, or commit SHA (PR
-          heads included). Empty uses CppJIT's pinned CPPINTEROP_GIT_TAG.
+          heads included). Empty uses CPPINTEROP_GIT_TAG from CppJIT's CMakeLists.txt.
       os:
         type: string
         required: true

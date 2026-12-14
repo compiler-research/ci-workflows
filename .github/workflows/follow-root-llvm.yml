@@ -17,8 +17,7 @@ name: follow-root-llvm
 #
 # Opening the PR needs "Allow GitHub Actions to create and approve pull
 # requests" in the repository settings; without it, an issue with a link is
-# opened instead. A PR opened by this workflow starts no checks of its own:
-# its cells are the publish run it links to.
+# opened instead. The PR links the publish run that built its cells.
 
 on:
   schedule:
@@ -107,7 +106,7 @@ jobs:
             git push origin "$branch"
             gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
               -f cells="llvm-root/*/*/*"
-            body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are being published from this branch: $runs. This PR becomes ready for review once they are, so that merging it leaves no time in which consumers find no cell. It starts no checks of its own: close and reopen it to run them.
+            body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are being published from this branch: $runs. This PR becomes ready for review once they are, so that merging it leaves no time in which consumers find no cell.
 
           CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
             if ! gh pr create -R "$REPO" --draft --base main --head "$branch" \
@@ -158,7 +157,7 @@ jobs:
             # No PR: Actions may not open one, or someone closed it.
             if [[ "$conclusion" == success &&
                   "$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq length)" == 0 ]]; then
-              body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell. This PR starts no checks of its own: close and reopen it to run them.
+              body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell.
 
           CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
               if ! gh pr create -R "$REPO" --base main --head "$branch" \
