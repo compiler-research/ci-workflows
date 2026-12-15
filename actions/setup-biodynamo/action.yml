@@ -49,14 +49,28 @@ inputs:
     required: false
     default: ''
     description: 'Forwarded to setup-recipe: override the recipe cache backend.'
+  source-repo:
+    required: false
+    default: 'https://github.com/compiler-research/biodynamo.git'
+    description: 'BioDynaMo repository checked for newer commits when track-ref is set.'
+  track-ref:
+    required: false
+    default: 'master'
+    description: | 
+      Ref on source-repo (e.g. "master") to fast-forward on top of the cached
+      base recipe when newer commits exist. Set to "" to disable and strictly
+      use the pinned `version` tag.
 
 outputs:
   bdmsys:
     description: 'BioDynaMo install prefix ($GITHUB_WORKSPACE/biodynamo).'
     value: ${{ steps.finalize.outputs.bdmsys }}
   cache-hit:
-    description: '"true" when the recipe came from the cache, "false" when built inline.'
-    value: ${{ steps.recipe.outputs.cache-hit }}
+    description: '"true" when served from the overlay cache or recipe cache without building.'
+    value: ${{ steps.finalize.outputs.cache-hit }}
+  source-commit:
+    description: 'BioDynaMo commit SHA provisioned.'
+    value: ${{ steps.finalize.outputs.source-commit }}
 
 runs:
   using: composite
@@ -106,11 +120,121 @@ runs:
           cmake make git \
           libopenmpi-dev libomp-dev libnuma-dev libblas-dev liblapack-dev \
           libgit2-dev g++-11
+    
+    #Checks whether BioDynamo has moved ahead of the pinned recipe tag without
+    #cloning the repo (git ls-remote only fetches ref hashes over the HTTP). If 
+    #new commits exist on master or on a matching PR branch for cross repo PRs
+    #we kind of flag the overlay to be set as true, so that the later steps 
+    #build incrementally over rebuild on top of the prebuilt recipe instead of 
+    #waiting for a new tag in cells.yaml.
+    - name: Resolve target BioDynaMo commit
+      id: target
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SOURCE_REPO: ${{ inputs.source-repo }}
+        TRACK_REF: ${{ inputs.track-ref }}
+        EVENT_NAME: ${{ github.event_name }}
+        HEAD_REF: ${{ github.head_ref }}
+        PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        GIT_TERMINAL_PROMPT: 0
+      run: |
+        set -euo pipefail
+        if [[ -z "${TRACK_REF}" ]]; then
+          {
+            echo "overlay=false"
+            echo "base_sha="
+            echo "target_sha="
+            echo "target_repo=${SOURCE_REPO}"
+          } >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Resolve the commit SHA of the pinned base tag (peeled ^{} first for annotated tags).
+        base_sha="$(git ls-remote "${SOURCE_REPO}" "refs/tags/${VERSION}^{}" | awk 'NR==1 {print $1}')"
+        if [[ -z "${base_sha}" ]]; then
+          base_sha="$(git ls-remote "${SOURCE_REPO}" "refs/tags/${VERSION}" "refs/heads/${VERSION}" | awk 'NR==1 {print $1}')"
+        fi
+
+        target_sha=""
+        target_repo="${SOURCE_REPO}"
+
+        # If a consumer PR has a branch of the same name in the author's
+        # biodynamo fork (or on source-repo), test the two together.
+        if [[ "${EVENT_NAME}" == "pull_request" && -n "${HEAD_REF}" && "${HEAD_REF}" != "master" && "${HEAD_REF}" != "main" ]]; then
+          if [[ -n "${PR_AUTHOR}" ]]; then
+            fork_repo="https://github.com/${PR_AUTHOR}/biodynamo.git"
+            fork_sha="$(git ls-remote "${fork_repo}" "refs/heads/${HEAD_REF}" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+            if [[ -n "${fork_sha}" ]]; then
+              target_sha="${fork_sha}"
+              target_repo="${fork_repo}"
+            fi
+          fi
+          if [[ -z "${target_sha}" ]]; then
+            branch_sha="$(git ls-remote "${SOURCE_REPO}" "refs/heads/${HEAD_REF}" 2>/dev/null | awk 'NR==1 {print $1}' || true)"
+            if [[ -n "${branch_sha}" ]]; then
+              target_sha="${branch_sha}"
+            fi
+          fi
+        fi
+
+        if [[ -z "${target_sha}" ]]; then
+          target_sha="$(git ls-remote "${SOURCE_REPO}" "refs/heads/${TRACK_REF}" "${TRACK_REF}" | awk 'NR==1 {print $1}')"
+        fi
+
+        if [[ -n "${target_sha}" && -n "${base_sha}" && "${target_sha}" != "${base_sha}" ]]; then
+          echo "::notice title=setup-biodynamo::BioDynaMo ${target_repo} is at ${target_sha:0:10} (ahead of ${VERSION} @ ${base_sha:0:10}); enabling incremental overlay."
+          overlay="true"
+        else
+          overlay="false"
+          target_sha="${base_sha}"
+        fi
+
+        {
+          echo "overlay=${overlay}"
+          echo "base_sha=${base_sha}"
+          echo "target_sha=${target_sha}"
+          echo "target_repo=${target_repo}"
+        } >> "$GITHUB_OUTPUT"
+
+    #Cache finished overlay installs by exact target commit SHA so we only pay 
+    # the ~2 min incremental compile once per BioDynaMo commit; subsequent runs
+    # restore $GITHUB_WORKSPACE/biodynamo directly and skip setup-recipe + build.
+    - name: Restore cached BioDynaMo overlay
+      id: overlay-cache
+      if: steps.target.outputs.overlay == 'true'
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ github.workspace }}/biodynamo
+        key: biodynamo-overlay-${{ inputs.os }}-${{ steps.resolve.outputs.arch }}-${{ inputs.version }}-${{ steps.target.outputs.target_sha }}
+
+    - name: Install incremental BioDynaMo build dependencies
+      if: steps.target.outputs.overlay == 'true' && steps.overlay-cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+          apt-get install -y --no-install-recommends \
+          ccache curl wget \
+          freeglut3-dev  libbz2-dev libffi-dev liblzma-dev \
+          libpthread-stubs0-dev libreadline-dev libsqlite3-dev libssl-dev \
+          tk-dev xz-utils zlib1g-dev
+        if ! command -v python3.9 >/dev/null 2>&1; then
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+            apt-get install -y --no-install-recommends software-properties-common
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+            add-apt-repository -y ppa:deadsnakes/ppa
+          sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+            apt-get update -qq
+        fi
+        sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+          apt-get install -y --no-install-recommends python3.9 python3.9-dev
 
     # setup-recipe places the recipe at $GITHUB_WORKSPACE/install and `rm -rf`s
     # that path first. Move any pre-existing install/ aside so this action is
     # order-independent with respect to setup-llvm.
     - name: Preserve existing install prefix
+      if: steps.overlay-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -121,6 +245,7 @@ runs:
 
     - name: BioDynaMo recipe (cache or inline build)
       id: recipe
+      if: steps.overlay-cache.outputs.cache-hit != 'true'
       uses: compiler-research/ci-workflows/actions/setup-recipe@main
       with:
         recipe:        biodynamo
@@ -130,8 +255,10 @@ runs:
         build-on-miss: ${{ inputs.build-on-miss }}
         ref:           ${{ inputs.ref }}
         cache-base:    ${{ inputs.cache-base }}
+        fetch-ccache:  ${{ steps.target.outputs.overlay == 'true' && 'true' || 'false' }}
 
     - name: Relocate BioDynaMo and restore install prefix
+      if: steps.overlay-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
         set -euo pipefail
@@ -140,13 +267,99 @@ runs:
         if [[ -d "${GITHUB_WORKSPACE}/.install.pre-biodynamo" ]]; then
           mv "${GITHUB_WORKSPACE}/.install.pre-biodynamo" "${GITHUB_WORKSPACE}/install"
         fi
+    # Incrementally rebuilds BioDynaMo at target_sha on top of the base recipe
+    # Reuse the base recipe's bundled third_party/root (skipping the 300 MB download)
+    # and match recipes/biodynamo/build.py's _recipe_work layout and
+    # CMake flags so the base recipe's ccache hits on every unchanged file.
+    - name: Build incremental BioDynaMo overlay
+      if: steps.target.outputs.overlay == 'true' && steps.overlay-cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SOURCE_REPO: ${{ inputs.source-repo }}
+        TARGET_REPO: ${{ steps.target.outputs.target_repo }}
+        TARGET_SHA: ${{ steps.target.outputs.target_sha }}
+      run: |
+        set -euo pipefail
+        # Match recipes/biodynamo/build.py's _recipe_work layout so ccache
+        # (configured with base_dir=$GITHUB_WORKSPACE) hits on untouched TUs.
+        work="${GITHUB_WORKSPACE}/_recipe_work"
+        src="${work}/biodynamo"
+        build="${work}/build"
+        staging="${work}/install-staging"
+        rm -rf "${work}"
+        mkdir -p "${work}"
+
+        # Blobless clone preserves tag ancestry for BioDynaMo's `git describe`
+        # version generator without downloading historical file blobs.
+        git clone --filter=blob:none --no-checkout "${TARGET_REPO}" "${src}"
+        git -C "${src}" fetch --tags --force "${SOURCE_REPO}"
+        git -C "${src}" fetch origin "${TARGET_SHA}"
+        git -C "${src}" checkout --detach "${TARGET_SHA}"
+
+        # Reuse the base recipe's bundled ROOT inside ${build}/third_party/root
+        # so verify_ROOT() skips downloading 300 MB from CERN while keeping
+        # BDM_CUSTOM_ROOT=false (relocatable thisbdm.sh).
+        mkdir -p "${build}/third_party"
+        mv "${GITHUB_WORKSPACE}/biodynamo/third_party/root" "${build}/third_party/root"
+        cp -f "${GITHUB_WORKSPACE}/biodynamo/share/bdm-recipe-provenance.json" \
+              "${work}/bdm-recipe-provenance.json" 2>/dev/null || true 
+       
+        #pulling the exact same 11.4.x branch as the base recipe.
+        export GIT_CONFIG_COUNT=1
+        export GIT_CONFIG_KEY_0="url.https://gitlab.com/armadillo-lib/armadillo-code.insteadOf"
+        export GIT_CONFIG_VALUE_0="https://gitlab.com/conradsnicta/armadillo-code"
+        cmake -S "${src}" -B "${build}" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DNOPYENV=YES \
+          -Dnuma=OFF \
+          -Dnotebooks=OFF \
+          -Dparaview=OFF \
+          -Dlibgit2=ON \
+          -Dsbml=OFF \
+          -Dtest=OFF \
+          "-DCMAKE_INSTALL_PREFIX=${staging}" \
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+          -DCMAKE_C_COMPILER=gcc \
+          -DCMAKE_CXX_COMPILER=g++
+
+        cmake --build "${build}" -j "$(nproc)"
+        cmake --install "${build}"
+        ccache -s || true
+
+        shopt -s nullglob
+        dirs=("${staging}"/biodynamo-v*)
+        shopt -u nullglob
+        if [[ "${#dirs[@]}" -ne 1 ]]; then
+          echo "::error title=setup-biodynamo::expected one install dir under ${staging}, got: ${dirs[*]:-none}" >&2
+          exit 1
+        fi 
+        rm -rf "${GITHUB_WORKSPACE}/biodynamo"
+        mv "${dirs[0]}" "${GITHUB_WORKSPACE}/biodynamo"
+
+        if [[ -f "${work}/bdm-recipe-provenance.json" ]]; then
+          mkdir -p "${GITHUB_WORKSPACE}/biodynamo/share"
+          cp -f "${work}/bdm-recipe-provenance.json" \
+                "${GITHUB_WORKSPACE}/biodynamo/share/bdm-recipe-provenance.json"
+        fi
+        rm -rf "${work}"
+
+    - name: Save BioDynaMo overlay to cache
+      if: steps.target.outputs.overlay == 'true' && steps.overlay-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ github.workspace }}/biodynamo
+        key: biodynamo-overlay-${{ inputs.os }}-${{ steps.resolve.outputs.arch }}-${{ inputs.version }}-${{ steps.target.outputs.target_sha }}
 
     - name: Export the thisbdm.sh environment
       id: finalize
       shell: bash
       env:
         VERSION: ${{ inputs.version }}
+        OVERLAY: ${{ steps.target.outputs.overlay }}
+        OVERLAY_HIT: ${{ steps.overlay-cache.outputs.cache-hit }}
         RECIPE_HIT: ${{ steps.recipe.outputs.cache-hit }}
+        TARGET_SHA: ${{ steps.target.outputs.target_sha }}
       run: |
         set -euo pipefail
         prefix="${GITHUB_WORKSPACE}/biodynamo"
@@ -191,7 +404,24 @@ runs:
         done
         rm -f "$before" "$after" "$srclog"
 
-        echo "bdmsys=${prefix}" >> "$GITHUB_OUTPUT"
+        if [[ "${OVERLAY}" == "true" ]]; then
+          if [[ "${OVERLAY_HIT}" == "true" ]]; then
+            src="overlay-cache"
+            hit="true"
+          else
+            src="overlay-build"
+            hit="false"
+          fi
+        else
+          src=$([[ "${RECIPE_HIT}" == "true" ]] && echo recipe-cache || echo inline-build)
+          hit="${RECIPE_HIT}"
+        fi
+
+        {
+          echo "bdmsys=${prefix}"
+          echo "cache-hit=${hit}"
+          echo "source-commit=${TARGET_SHA}"
+        } >> "$GITHUB_OUTPUT"
 
         # Surface what the artifact actually carries. ROOT supplies the RNG
         # BioDynaMo draws from, so its version is a scientific input, not just
@@ -200,5 +430,4 @@ runs:
         if [[ -f "$prov" ]]; then
           echo "::notice title=setup-biodynamo::$(tr -d '\n ' < "$prov")"
         fi
-        src=$([[ "${RECIPE_HIT}" == "true" ]] && echo recipe-cache || echo inline-build)
-        echo "::notice title=setup-biodynamo::version=${VERSION} source=${src} BDMSYS=${prefix}"
+        echo "::notice title=setup-biodynamo::version=${VERSION} commit=${TARGET_SHA:0:10} source=${src} BDMSYS=${prefix}"
