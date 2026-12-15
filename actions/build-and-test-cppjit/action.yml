@@ -10,7 +10,7 @@ inputs:
     required: false
     description: |
       CppInterOp ref to build against: branch, tag, or commit SHA (PR
-      heads included). Unset uses CppJIT's pinned CPPINTEROP_GIT_TAG.
+      heads included). Unset uses CPPINTEROP_GIT_TAG from CppJIT's CMakeLists.txt.
   cxx-standard:
     required: false
     default: '20'
