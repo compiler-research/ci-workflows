@@ -106,9 +106,7 @@ jobs:
             git push origin "$branch"
             gh workflow run publish-recipe.yml -R "$REPO" --ref "$branch" \
               -f cells="llvm-root/*/*/*"
-            body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are being published from this branch: $runs. This PR becomes ready for review once they are, so that merging it leaves no time in which consumers find no cell.
-
-          CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
+            body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are being published from this branch: $runs. This PR becomes ready for review once they are, so that merging it leaves no time in which consumers find no cell."
             if ! gh pr create -R "$REPO" --draft --base main --head "$branch" \
                    --title "$title" --body "$body"; then
               issue "$title" \
@@ -157,9 +155,7 @@ jobs:
             # No PR: Actions may not open one, or someone closed it.
             if [[ "$conclusion" == success &&
                   "$(gh pr list -R "$REPO" --head "$branch" --state all --json number --jq length)" == 0 ]]; then
-              body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell.
-
-          CppInterOp's cling rows on macOS and Windows also build root-project/cling on these cells. Merge when cling has caught up with this tag, or expect those rows to fail."
+              body="ROOT master builds against \`$tag\` ($ROOT_TAG). The llvm-root cells with this change are published by $url, so merging this leaves no time in which consumers find no cell."
               if ! gh pr create -R "$REPO" --base main --head "$branch" \
                      --title "$title" --body "$body"; then
                 issue "$title" \
