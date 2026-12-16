@@ -163,8 +163,6 @@ cells:
   - { recipe: llvm-root, version: 'cling-llvm22',  os: macos-26,        arch: arm64  }
   - { recipe: llvm-root, version: 'cling-llvm22',  os: windows-2025,    arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: ubuntu-24.04,    arch: x86_64 }
-  - { recipe: llvm-root, version: 'ROOT-llvm22',   os: macos-26,        arch: arm64  }
-  - { recipe: llvm-root, version: 'ROOT-llvm22',   os: windows-2025,    arch: x86_64 }
   # kokkos: pinned Serial/Release Kokkos for clad's *-kokkos rows. The apt
   # Kokkos is unusable -- libtrilinos-kokkos-dev is the ancient Trilinos-
   # bundled 3.4 (no host Kokkos::sqrt(double), only the complex overloads),
