@@ -85,7 +85,6 @@ cells:
   - { recipe: llvm-wheel, version: '22.1.8',        os: ubuntu-24.04,     arch: x86_64  }
   - { recipe: llvm-wheel, version: '22.1.8',        os: ubuntu-24.04-arm, arch: aarch64 }
   - { recipe: llvm-wheel, version: '22.1.8',        os: macos-26,         arch: arm64   }
-  - { recipe: llvm-wheel, version: '22.1.8',        os: macos-26-intel,   arch: x86_64  }
   # cpython-debug: --with-pydebug + --with-trace-refs + --with-assertions.
   # Linux x86_64 only -- macOS / Windows have stock CPython via the
   # platform package manager; the CI cost of building debug Python on
@@ -108,7 +107,6 @@ cells:
   - { recipe: cuda-headers, version: '12.8.1',     os: ubuntu-24.04,     arch: x86_64 }
   - { recipe: llvm-release, version: '22',         os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-release, version: '22',         os: macos-26,         arch: arm64  }
-  - { recipe: llvm-release, version: '22',         os: macos-26-intel,   arch: x86_64 }
   - { recipe: llvm-release, version: '22',         os: windows-2025,     arch: x86_64 }
   # arch x86 = 32-bit MSVC target built with the 64-bit-hosted cross
   # tools (vcvars amd64_x86) and run under WOW64. Serves CppInterOp's
@@ -147,7 +145,6 @@ cells:
   - { recipe: llvm-release, version: '23',         os: ubuntu-24.04,     arch: x86_64 }
   - { recipe: llvm-release, version: '23',         os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-release, version: '23',         os: macos-26,         arch: arm64  }
-  - { recipe: llvm-release, version: '23',         os: macos-26-intel,   arch: x86_64 }
   - { recipe: llvm-release, version: '23',         os: windows-2025,     arch: x86_64 }
   # llvm-root: `version` doubles as a flavor selector and substitutes
   # into recipes/llvm-root/recipe.yaml's branch_template. Two flavors
