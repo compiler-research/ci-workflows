@@ -42,7 +42,7 @@ on:
       python-version:
         type: string
         required: true
-        description: 'Python version for actions/setup-python.'
+        description: 'Python version for actions/setup-python; with debug-python, a cpython-debug version from cells.yaml.'
       cxx-standard:
         type: string
         default: '20'
@@ -51,6 +51,10 @@ on:
         type: boolean
         default: false
         description: 'Run the valgrind pass (Linux only).'
+      debug-python:
+        type: boolean
+        default: false
+        description: 'Test under the cpython-debug recipe, with CppJIT and CppInterOp built in Debug (ubuntu-24.04 x86_64 only).'
       run-xfail-crashing-tests:
         type: boolean
         default: false
@@ -94,9 +98,29 @@ jobs:
           ref: ${{ steps.pair.outputs.cppjit || inputs.cppjit-ref }}
 
       - name: Setup Python ${{ inputs.python-version }}
+        if: ${{ !inputs.debug-python }}
         uses: actions/setup-python@v5
         with:
           python-version: ${{ inputs.python-version }}
+
+      # The debug build of CPython asserts on misuse of its C API, such as
+      # calling it with an exception set or returning NULL without one.
+      - name: Setup debug CPython ${{ inputs.python-version }}
+        if: ${{ inputs.debug-python }}
+        uses: compiler-research/ci-workflows/actions/setup-cpython@main
+        with:
+          version: ${{ inputs.python-version }}
+          os: ${{ inputs.os }}
+          flavor: debug
+          ref: ${{ inputs.ci-workflows-ref }}
+
+      - name: Make the debug CPython the python on PATH
+        if: ${{ inputs.debug-python }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${PYTHON_EXECUTABLE}" -m venv "${RUNNER_TEMP}/venv-dbg"
+          echo "${RUNNER_TEMP}/venv-dbg/bin" >> "${GITHUB_PATH}"
 
       - name: Install dependencies
         shell: bash
@@ -147,6 +171,7 @@ jobs:
           cxx-standard: ${{ inputs.cxx-standard }}
           llvm-version: ${{ inputs.llvm-version }}
           valgrind: ${{ inputs.valgrind }}
+          debug-python: ${{ inputs.debug-python }}
           run-xfail-crashing-tests: ${{ inputs.run-xfail-crashing-tests }}
           cling: ${{ inputs.llvm-flavor == 'cling' }}
 
@@ -166,6 +191,6 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
+          name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
           path: ${{ github.workspace }}/pytest-summary.txt
           if-no-files-found: warn
