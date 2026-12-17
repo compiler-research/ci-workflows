@@ -1,9 +1,10 @@
 name: 'Setup CPython'
 description: |
   Resolves a sanitised CPython by `flavor`. Each flavor maps to a
-  cpython-* recipe; the install lands at $GITHUB_WORKSPACE/install
-  (same layout setup-llvm uses, so a matrix row can stack both
-  actions without colliding on prefix). Flavor table:
+  cpython-* recipe. setup-recipe unpacks it at $GITHUB_WORKSPACE/install
+  and the install then moves to $RUNNER_TEMP/cpython-<flavor>, so a
+  matrix row can also run setup-llvm, which replaces
+  $GITHUB_WORKSPACE/install, before or after this action. Flavor table:
 
     'asan'    Recipe cpython-asan. Address+Undefined sanitised.
     'debug'   Recipe cpython-debug. Py_DEBUG / trace-refs.
@@ -76,7 +77,7 @@ outputs:
     description: '"recipe-cache" | "inline-build"'
     value: ${{ steps.finalize.outputs.source }}
   prefix:
-    description: 'Install prefix (always $GITHUB_WORKSPACE/install).'
+    description: 'Install prefix (always $RUNNER_TEMP/cpython-<flavor>).'
     value: ${{ steps.finalize.outputs.prefix }}
   python:
     description: 'Path to the python<M.N> executable inside the install.'
@@ -139,7 +140,10 @@ runs:
         RECIPE_HIT: ${{ steps.recipe.outputs.cache-hit }}
       run: |
         set -euo pipefail
-        prefix="${GITHUB_WORKSPACE}/install"
+        # Out of $GITHUB_WORKSPACE/install, which setup-llvm replaces.
+        prefix="${RUNNER_TEMP}/cpython-${FLAVOR}"
+        rm -rf "${prefix}"
+        mv "${GITHUB_WORKSPACE}/install" "${prefix}"
         major_minor="$(echo "${VERSION}" | awk -F. '{print $1"."$2}')"
         python="${prefix}/bin/python${major_minor}"
         # Fail loudly if the recipe's install layout drifted; a
