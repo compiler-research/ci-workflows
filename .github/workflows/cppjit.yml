@@ -27,6 +27,13 @@ on:
         type: string
         required: true
         description: 'Runner image, e.g. ubuntu-24.04 | ubuntu-24.04-arm | macos-26 | macos-26-intel.'
+      runs-on:
+        type: string
+        default: ''
+        description: |
+          Labels of a self-hosted runner to run on instead of os, as a JSON
+          list, e.g. '["self-hosted", "macOS", "ARM64"]'. os then names the
+          runner image it stands in for, which setup-llvm goes by. Empty runs on os.
       llvm-version:
         type: string
         required: true
@@ -73,7 +80,8 @@ permissions:
 
 jobs:
   build-test:
-    runs-on: ${{ inputs.os }}
+    # A string input can't carry a list of labels, hence runs-on as JSON.
+    runs-on: ${{ inputs.runs-on && fromJSON(inputs.runs-on) || inputs.os }}
     name: run
     outputs:
       summary: ${{ steps.summary.outputs.line }}
@@ -191,6 +199,6 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
+          name: result-${{ inputs.os }}${{ inputs.runs-on && '-self-hosted' || '' }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
           path: ${{ github.workspace }}/pytest-summary.txt
           if-no-files-found: warn
