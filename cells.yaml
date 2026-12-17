@@ -64,14 +64,6 @@ cells:
   # .py entry points, not the shell launchers. A version names the
   # emsdk it is built with ('22-emsdk6.0.8'); a bare major builds with
   # build.py's DEFAULT_EMSDK.
-  - { recipe: llvm-wasm,  version: '22',            os: ubuntu-24.04,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22',            os: ubuntu-24.04-arm, arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22',            os: macos-26,        arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22',            os: windows-2025,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: ubuntu-24.04,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: ubuntu-24.04-arm, arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: macos-26,        arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: windows-2025,    arch: x86_64 }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: ubuntu-24.04,    arch: x86_64 }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: macos-26,        arch: arm64  }
@@ -85,7 +77,6 @@ cells:
   - { recipe: llvm-wheel, version: '22.1.8',        os: ubuntu-24.04,     arch: x86_64  }
   - { recipe: llvm-wheel, version: '22.1.8',        os: ubuntu-24.04-arm, arch: aarch64 }
   - { recipe: llvm-wheel, version: '22.1.8',        os: macos-26,         arch: arm64   }
-  - { recipe: llvm-wheel, version: '22.1.8',        os: macos-26-intel,   arch: x86_64  }
   # cpython-debug: --with-pydebug + --with-trace-refs + --with-assertions.
   # Linux x86_64 only -- macOS / Windows have stock CPython via the
   # platform package manager; the CI cost of building debug Python on
@@ -108,7 +99,6 @@ cells:
   - { recipe: cuda-headers, version: '12.8.1',     os: ubuntu-24.04,     arch: x86_64 }
   - { recipe: llvm-release, version: '22',         os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-release, version: '22',         os: macos-26,         arch: arm64  }
-  - { recipe: llvm-release, version: '22',         os: macos-26-intel,   arch: x86_64 }
   - { recipe: llvm-release, version: '22',         os: windows-2025,     arch: x86_64 }
   # arch x86 = 32-bit MSVC target built with the 64-bit-hosted cross
   # tools (vcvars amd64_x86) and run under WOW64. Serves CppInterOp's
@@ -147,24 +137,22 @@ cells:
   - { recipe: llvm-release, version: '23',         os: ubuntu-24.04,     arch: x86_64 }
   - { recipe: llvm-release, version: '23',         os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-release, version: '23',         os: macos-26,         arch: arm64  }
-  - { recipe: llvm-release, version: '23',         os: macos-26-intel,   arch: x86_64 }
   - { recipe: llvm-release, version: '23',         os: windows-2025,     arch: x86_64 }
   # llvm-root: `version` doubles as a flavor selector and substitutes
   # into recipes/llvm-root/recipe.yaml's branch_template. Two flavors
   # track root-project/llvm-project's paired branches:
-  #   cling-llvm22 = cling's patches alone (CppInterOp's cppyy/cling row).
-  #                  Linux-only today; macOS / Windows cling rows still
-  #                  share the ROOT-llvm22 superset to keep one cell warm.
-  #   ROOT-llvm22  = cling + ROOT's extra clang patches. Built across
-  #                  the full CppInterOp matrix so every cling-using
-  #                  consumer has a ready cell.
+  #   cling-llvm22 = cling's patches alone, for CppInterOp's cling rows,
+  #                  which build root-project/cling on top. A move of
+  #                  ROOT's own patch set does not reach them.
+  #   ROOT-llvm22  = cling + ROOT's extra clang patches, for ROOT itself.
   # The llvm20 pair is gone: ROOT moved to LLVM 22, cling's master
-  # followed, and recipe.yaml's branch_template carries one date stamp
-  # for both flavors -- so the two majors cannot be warm at once.
+  # followed. Each flavor can be on its own date stamp (recipe.yaml), but
+  # one LLVM major serves both.
   - { recipe: llvm-root, version: 'cling-llvm22',  os: ubuntu-24.04,    arch: x86_64 }
+  - { recipe: llvm-root, version: 'cling-llvm22',  os: macos-26,        arch: arm64  }
+  - { recipe: llvm-root, version: 'cling-llvm22',  os: windows-2025,    arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: ubuntu-24.04,    arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: macos-26,        arch: arm64  }
-  - { recipe: llvm-root, version: 'ROOT-llvm22',   os: macos-26-intel,  arch: x86_64 }
   - { recipe: llvm-root, version: 'ROOT-llvm22',   os: windows-2025,    arch: x86_64 }
   # kokkos: pinned Serial/Release Kokkos for clad's *-kokkos rows. The apt
   # Kokkos is unusable -- libtrilinos-kokkos-dev is the ancient Trilinos-

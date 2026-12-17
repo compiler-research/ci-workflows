@@ -85,7 +85,7 @@ COMMON_FLAGS: list[str] = [
 # Targets to build for the wasm cell. Matches CppInterOp's
 # Build_LLVM_WASM non-cling path. cling rows (clang/cling/lld/
 # gtest_main) are not built today; see recipe.yaml.
-WASM_TARGETS: list[str] = ["libclang", "clangInterpreter", "clangStaticAnalyzerCore"]
+WASM_TARGETS: list[str] = ["libclang", "clangInterpreter", "clangStaticAnalyzerCore","llvm-tblgen"]
 
 
 # The emsdk a bare major builds with. Changing it moves every such cell's
@@ -338,11 +338,15 @@ def main() -> int:
     # the issue CMAKE_BUILD_WITH_INSTALL_RPATH=ON fixes for the outer
     # build). CROSS_TOOLCHAIN_FLAGS_NATIVE forwards the same RPATH flag
     # as a defensive measure if any other nested configure still fires.
+    native_toolchain_flags = (
+        "-DCMAKE_C_COMPILER=cl;-DCMAKE_CXX_COMPILER=cl"
+        if WINDOWS else
+        "-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++"
+    )
+
     cmake_args = list(COMMON_FLAGS) + [
         f"-DCMAKE_INSTALL_PREFIX={wasm_install}",
-        f"-DLLVM_TABLEGEN={native_install / 'bin' / ('llvm-tblgen' + EXE)}",
-        f"-DCLANG_TABLEGEN={native_install / 'bin' / ('clang-tblgen' + EXE)}",
-        "-DCROSS_TOOLCHAIN_FLAGS_NATIVE=-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON",
+        f"-DCROSS_TOOLCHAIN_FLAGS_NATIVE={native_toolchain_flags}",
         "../llvm",
     ]
     llvm_build.record_cmake_args(["emcmake", "cmake", *cmake_args])

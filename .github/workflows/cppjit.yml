@@ -22,7 +22,7 @@ on:
         type: string
         description: |
           CppInterOp ref to build against: branch, tag, or commit SHA (PR
-          heads included). Empty uses CppJIT's pinned CPPINTEROP_GIT_TAG.
+          heads included). Empty uses CPPINTEROP_GIT_TAG from CppJIT's CMakeLists.txt.
       os:
         type: string
         required: true
@@ -42,7 +42,7 @@ on:
       python-version:
         type: string
         required: true
-        description: 'Python version for actions/setup-python.'
+        description: 'Python version for actions/setup-python; with debug-python, a cpython-debug version from cells.yaml.'
       cxx-standard:
         type: string
         default: '20'
@@ -51,6 +51,10 @@ on:
         type: boolean
         default: false
         description: 'Run the valgrind pass (Linux only).'
+      debug-python:
+        type: boolean
+        default: false
+        description: 'Test under the cpython-debug recipe, with CppJIT and CppInterOp built in Debug (ubuntu-24.04 x86_64 only).'
       run-xfail-crashing-tests:
         type: boolean
         default: false
@@ -94,9 +98,29 @@ jobs:
           ref: ${{ steps.pair.outputs.cppjit || inputs.cppjit-ref }}
 
       - name: Setup Python ${{ inputs.python-version }}
+        if: ${{ !inputs.debug-python }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ inputs.python-version }}
+
+      # The debug build of CPython asserts on misuse of its C API, such as
+      # calling it with an exception set or returning NULL without one.
+      - name: Setup debug CPython ${{ inputs.python-version }}
+        if: ${{ inputs.debug-python }}
+        uses: compiler-research/ci-workflows/actions/setup-cpython@main
+        with:
+          version: ${{ inputs.python-version }}
+          os: ${{ inputs.os }}
+          flavor: debug
+          ref: ${{ inputs.ci-workflows-ref }}
+
+      - name: Make the debug CPython the python on PATH
+        if: ${{ inputs.debug-python }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          "${PYTHON_EXECUTABLE}" -m venv "${RUNNER_TEMP}/venv-dbg"
+          echo "${RUNNER_TEMP}/venv-dbg/bin" >> "${GITHUB_PATH}"
 
       - name: Install dependencies
         shell: bash
@@ -147,12 +171,14 @@ jobs:
           cxx-standard: ${{ inputs.cxx-standard }}
           llvm-version: ${{ inputs.llvm-version }}
           valgrind: ${{ inputs.valgrind }}
+          debug-python: ${{ inputs.debug-python }}
           run-xfail-crashing-tests: ${{ inputs.run-xfail-crashing-tests }}
           cling: ${{ inputs.llvm-flavor == 'cling' }}
 
       - name: Capture summary
         id: summary
-        if: always()
+        # Also when the build failed, but not when the run was cancelled.
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -uo pipefail
@@ -162,9 +188,9 @@ jobs:
           echo "line=${line}" >> "$GITHUB_OUTPUT"
 
       - name: Upload result
-        if: always()
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
+          name: result-${{ inputs.os }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
           path: ${{ github.workspace }}/pytest-summary.txt
           if-no-files-found: warn
