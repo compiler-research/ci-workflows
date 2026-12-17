@@ -4,7 +4,8 @@ description: |
   cpython-* recipe. setup-recipe unpacks it at $GITHUB_WORKSPACE/install
   and the install then moves to $RUNNER_TEMP/cpython-<flavor>, so a
   matrix row can also run setup-llvm, which replaces
-  $GITHUB_WORKSPACE/install, before or after this action. Flavor table:
+  $GITHUB_WORKSPACE/install, after this action. Not before: setup-recipe
+  deletes $GITHUB_WORKSPACE/install before it unpacks. Flavor table:
 
     'asan'    Recipe cpython-asan. Address+Undefined sanitised.
     'debug'   Recipe cpython-debug. Py_DEBUG / trace-refs.
