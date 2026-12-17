@@ -64,14 +64,6 @@ cells:
   # .py entry points, not the shell launchers. A version names the
   # emsdk it is built with ('22-emsdk6.0.8'); a bare major builds with
   # build.py's DEFAULT_EMSDK.
-  - { recipe: llvm-wasm,  version: '22',            os: ubuntu-24.04,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22',            os: ubuntu-24.04-arm, arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22',            os: macos-26,        arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22',            os: windows-2025,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: ubuntu-24.04,    arch: x86_64 }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: ubuntu-24.04-arm, arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: macos-26,        arch: arm64  }
-  - { recipe: llvm-wasm,  version: '22-emsdk6.0.8', os: windows-2025,    arch: x86_64 }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: ubuntu-24.04,    arch: x86_64 }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-wasm,  version: '23-emsdk6.0.8', os: macos-26,        arch: arm64  }
