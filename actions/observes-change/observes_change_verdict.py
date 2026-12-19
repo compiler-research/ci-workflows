@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Combine what every platform reported into one verdict.
+
+A test counts as observing the change if it failed at baseline on any row,
+since a defect can be invisible everywhere but under valgrind. The check
+fails only for a touched test that ran somewhere, failed nowhere, and whose
+pre-change form passes with the change too. A row that skipped it (an unmet
+REQUIRES:, a GTEST_SKIP, a pytest skip or xfail) reports no evidence; so does
+a row that could not build it without the change, or one where it fails with
+the change as well. A test no row ran leaves the question open rather than
+answered in the negative; and one whose pre-change form fails is an edit this
+change forced, which belongs with it.
+
+How many rows saw it is reported rather than collapsed: failing everywhere
+is an ordinary regression test, while failing on exactly one is either the
+most valuable kind of test in the suite or a flake, and a pass/fail bit
+cannot tell a reviewer which.
+
+The per-platform matrix is also written out. Accumulated across changes, a
+test that is never the only one to fail is a candidate for merging -- a
+claim about defects caught rather than lines executed.
+"""
+
+import argparse
+import json
+import os
+import sys
+import textwrap
+from pathlib import Path
+
+
+def load(vdir):
+    out = []
+    for p in sorted(Path(vdir).rglob("*.json")):
+        try:
+            out.append(json.loads(p.read_text()))
+        except (json.JSONDecodeError, OSError):
+            print(f"skipping unreadable verdict {p}", file=sys.stderr)
+    return out
+
+
+def main(vdir, out):
+    # A row that measured nothing reports nothing, or a verdict that says
+    # so; a pull request that touches no tests leaves none at all.
+    applicable = [v for v in load(vdir) if v.get("applicable")]
+    if not applicable:
+        print("No touched tests on any platform -- nothing to decide.")
+        return 0
+
+    total = len(applicable)
+    # test -> [(platform, kind)] where it failed at baseline, and
+    # test -> [platform] for the rows that ran it at all.
+    seen, ran, adapts, every, regated = {}, {}, {}, set(), set()
+    # Why the rows that did not run a test did not: a test only some row
+    # could not build is a new API, one that fails either way is a setup
+    # that cannot tell.
+    unbuilt, both = set(), set()
+    for v in applicable:
+        for name, r in v["tests"].items():
+            every.add(name)
+            # A row that skipped the test learned nothing about it.
+            if not r["ran"]:
+                if r.get("kind") == "UNBUILT":
+                    unbuilt.add(name)
+                elif r.get("fails_with_change"):
+                    both.add(name)
+                continue
+            ran.setdefault(name, []).append(v["platform"])
+            if r.get("regated"):
+                regated.add(name)
+            if not r.get("passed"):
+                seen.setdefault(name, []).append((v["platform"], r.get("kind")))
+            elif r.get("adapts"):
+                adapts.setdefault(name, []).append(v["platform"])
+
+    rows, narrow, blind, unrun, forced, moved = [], [], [], [], [], []
+    nobuild, nobase = [], []
+    for name in sorted(every):
+        where = seen.get(name, [])
+        # Judge each test against the rows that ran it, not the rows that
+        # reported: 5/5 among those that ran it is not 5/20 of the matrix.
+        n, m, k = len(where), len(ran.get(name, [])), len(adapts.get(name, []))
+        if m == 0 and name in unbuilt:
+            rows.append((name, f"does not build at baseline on any of the "
+                               f"{total}"))
+            nobuild.append(name)
+        elif m == 0 and name in both:
+            rows.append((name, "fails with the change as well wherever "
+                               "it ran"))
+            nobase.append(name)
+        elif m == 0:
+            rows.append((name, f"not run on any of the {total}"))
+            unrun.append(name)
+        elif n == 0 and k:
+            rows.append((name, f"adapts to the change on {k}/{m}"))
+            forced.append(name)
+        elif n == 0 and name in regated:
+            rows.append((name, f"gating edited, passes at baseline on {m}"))
+            moved.append(name)
+        elif n == 0:
+            rows.append((name, f"passes at baseline on all {m}"))
+            blind.append(name)
+        else:
+            rows.append((name, f"observes the change on {n}/{m}"))
+            # One row out of many is the interesting end of the range.
+            if n == 1 and m > 1:
+                narrow.append((name, where[0]))
+
+    # What needs a reviewer's eye, in the text report and the job summary
+    # alike: a heading, the tests, and for the text report why they are
+    # listed.
+    sections = [
+        ("Evidence from a single platform",
+         [f"{n} -- only {p} ({k})" for n, (p, k) in narrow],
+         "One row and no other is what a defect confined to that row's "
+         "configuration looks like: a sanitizer or valgrind row, but "
+         "equally the only row with a given toolkit, compiler or "
+         "standard-library version. It is also what a flake looks like. "
+         "Which one this is depends on whether that row is singular in a "
+         "way the change is about."),
+        ("Gating edited, so the baseline pass proves nothing", moved,
+         "This change edits where these run rather than what they assert, "
+         "so the baseline pass measures the new gating against the old "
+         "sources and is not evidence either way."),
+        ("Adaptations the change forced", forced,
+         "These cannot fail without the change, but their pre-change form "
+         "fails with it -- edits the change forced, which belong with it. "
+         "Whether each adaptation is the right one is a reviewer's call; "
+         "that it is not an unrelated edit is not."),
+        ("Do not build without the change", nobuild,
+         "No platform could run these against the baseline. That is what a "
+         "test of a new API looks like. It is not evidence that the test "
+         "pins the new behavior, only that it needs the new interface."),
+        ("Fail with the change as well", nobase,
+         "These fail with the change as well as without it on every "
+         "platform that ran them, so the failure at baseline says nothing "
+         "about the change. Either the test is broken on those rows, or it "
+         "runs here in an environment its own harness does not give it."),
+        ("Not run by any platform reporting here", unrun,
+         "What they require -- a REQUIRES: feature, a skip condition -- is "
+         "absent from every row that reports here. Either a row that has "
+         "it should run this check, or the change needs a test the matrix "
+         "can execute."),
+        ("No platform saw these fail with the change reverted", blind,
+         "So they cannot be its regression test. Either the shape they use "
+         "does not reach the changed code, or they pin behavior this change "
+         "does not affect -- in which case they belong in their own "
+         "commit."),
+    ]
+    sections = [s for s in sections if s[1]]
+
+    width = max(len(r[0]) for r in rows)
+    lines = [f"Baseline pass reported by {total} platform(s), "
+             f"{len(every)} touched test(s).", ""]
+    lines += [f"  {n:<{width + 2}}{s}" for n, s in rows]
+    for heading, items, why in sections:
+        lines += ["", f"{heading}:", ""] + [f"  {i}" for i in items]
+        lines += [""] + textwrap.wrap(why, 76)
+    print("\n".join(lines))
+
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        title = "Tests do not observe the change" if blind else \
+                "Tests observe the change"
+        md = [f"### {title}", "", "| test | baseline |", "| --- | --- |"]
+        md += [f"| `{n}` | {s} |" for n, s in rows]
+        for heading, items, _ in sections:
+            md += ["", f"**{heading}**", ""] + [f"- `{i}`" for i in items]
+        with open(summary, "a") as f:
+            f.write("\n".join(md) + "\n")
+
+    record = {
+        "schema": 1,
+        "pull_request": os.environ.get("PR_NUMBER"),
+        "head_sha": os.environ.get("HEAD_SHA"),
+        "base_sha": next((v.get("base_sha") for v in applicable
+                          if v.get("base_sha")), None),
+        "platforms": sorted(v["platform"] for v in applicable),
+        "tests": {
+            name: {
+                "observed_on": sorted(p for p, _ in seen.get(name, [])),
+                "kinds": sorted({k for _, k in seen.get(name, []) if k}),
+                "observed": len(seen.get(name, [])),
+                "ran_on": sorted(ran.get(name, [])),
+                "adapts_on": sorted(adapts.get(name, [])),
+                "of": len(ran.get(name, [])),
+            }
+            for name in sorted(every)
+        },
+        "blind": blind,
+        "unrun": unrun,
+        "unbuilt": nobuild,
+        "fails_with_change": nobase,
+        "forced": forced,
+        "single_platform": [n for n, _ in narrow],
+        "verdict": "blind" if blind else "observed",
+    }
+    Path(out).write_text(json.dumps(record, indent=2))
+    print(f"\nWrote {out}")
+    return 1 if blind else 0
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("verdict_dir")
+    ap.add_argument("--out", default="observes-change-summary.json")
+    a = ap.parse_args()
+    sys.exit(main(a.verdict_dir, a.out))
