@@ -1,0 +1,134 @@
+"""Unit tests for observes_change_verdict."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import observes_change_verdict as ocv
+
+
+def row(platform, tests, applicable=True):
+    return {"platform": platform, "base_sha": "abc", "tests": tests,
+            "applicable": applicable}
+
+
+PASS = {"ran": True, "passed": True, "kind": None}
+FAIL = {"ran": True, "passed": False, "kind": "ASSERT"}
+SKIP = {"ran": False, "passed": None, "kind": None}
+UNBUILT = {"ran": False, "passed": None, "kind": "UNBUILT"}
+
+
+class VerdictTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir)
+        env = {k: v for k, v in os.environ.items()
+               if k != "GITHUB_STEP_SUMMARY"}
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def decide(self, *rows):
+        vdir = self.dir / "verdicts"
+        vdir.mkdir(exist_ok=True)
+        for r in rows:
+            # As download-artifact lays them out: a directory per artifact.
+            d = vdir / f"observes-change-{r['platform']}"
+            d.mkdir(exist_ok=True)
+            (d / f"{r['platform']}.json").write_text(json.dumps(r))
+        out = self.dir / "summary.json"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rc = ocv.main(str(vdir), str(out))
+        record = json.loads(out.read_text()) if out.exists() else None
+        return rc, buf.getvalue(), record
+
+    def test_nothing_to_decide(self):
+        # No verdict, one that cannot be read, one that measured nothing.
+        (self.dir / "verdicts").mkdir()
+        (self.dir / "verdicts" / "broken.json").write_text("{")
+        rc, text, record = self.decide(row("a", {}, applicable=False))
+        self.assertEqual((rc, record), (0, None))
+        self.assertIn("nothing to decide", text)
+
+    def test_one_platform_is_enough(self):
+        rc, text, record = self.decide(row("a", {"t": FAIL}),
+                                       row("b", {"t": PASS}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(record["verdict"], "observed")
+        self.assertEqual(record["single_platform"], ["t"])
+        self.assertEqual(record["tests"]["t"]["observed_on"], ["a"])
+        self.assertIn("observes the change on 1/2", text)
+
+    def test_blind_everywhere_fails(self):
+        rc, text, record = self.decide(row("a", {"t": PASS, "u": FAIL}),
+                                       row("b", {"t": PASS, "u": FAIL}))
+        self.assertEqual(rc, 1)
+        self.assertEqual(record["blind"], ["t"])
+        self.assertEqual(record["verdict"], "blind")
+
+    def test_skipped_rows_are_not_counted(self):
+        rc, text, record = self.decide(row("a", {"t": SKIP}),
+                                       row("b", {"t": FAIL}))
+        self.assertEqual(rc, 0)
+        self.assertEqual(record["tests"]["t"]["of"], 1)
+        self.assertEqual(record["single_platform"], [])
+
+    def test_unrun_everywhere_is_open(self):
+        rc, _, record = self.decide(row("a", {"t": SKIP}))
+        self.assertEqual((rc, record["unrun"]), (0, ["t"]))
+
+    def test_adaptation(self):
+        rc, _, record = self.decide(row("a", {"t": {**PASS, "adapts": True}}),
+                                    row("b", {"t": PASS}))
+        self.assertEqual((rc, record["forced"]), (0, ["t"]))
+
+    def test_regated(self):
+        rc, text, _ = self.decide(row("a", {"t": {**PASS, "regated": True}}))
+        self.assertEqual(rc, 0)
+        self.assertIn("gating edited", text)
+
+    def test_unbuilt_is_a_category_of_its_own(self):
+        rc, text, record = self.decide(row("a", {"t": UNBUILT}),
+                                       row("b", {"t": SKIP}))
+        self.assertEqual(rc, 0)
+        self.assertEqual((record["unbuilt"], record["unrun"]), (["t"], []))
+        self.assertIn("Do not build without the change:", text)
+
+    def test_unbuilt_on_one_row_and_blind_on_another_is_blind(self):
+        rc, _, record = self.decide(row("a", {"t": UNBUILT}),
+                                    row("b", {"t": PASS}))
+        self.assertEqual((rc, record["blind"]), (1, ["t"]))
+
+    def test_failing_with_the_change_too_is_not_evidence(self):
+        both = {**FAIL, "ran": False, "fails_with_change": True}
+        rc, text, record = self.decide(row("a", {"t": both}))
+        self.assertEqual((rc, record["fails_with_change"]), (0, ["t"]))
+        self.assertEqual(record["tests"]["t"]["observed"], 0)
+
+    def test_step_summary(self):
+        summary = self.dir / "summary.md"
+        with mock.patch.dict(os.environ,
+                             {"GITHUB_STEP_SUMMARY": str(summary)}):
+            self.decide(row("a", {"t": PASS, "u": UNBUILT}))
+        self.assertEqual(summary.read_text().splitlines(), [
+            "### Tests do not observe the change", "",
+            "| test | baseline |", "| --- | --- |",
+            "| `t` | passes at baseline on all 1 |",
+            "| `u` | does not build at baseline on any of the 1 |", "",
+            "**Do not build without the change**", "", "- `u`", "",
+            "**No platform saw these fail with the change reverted**", "",
+            "- `t`"])
+
+
+if __name__ == "__main__":
+    unittest.main()

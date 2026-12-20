@@ -1,0 +1,309 @@
+name: 'Tests observe the change'
+description: >-
+  Check that the tests a pull request adds or edits can actually fail without
+  it, by running only those tests against a build of the same tree with the
+  functional hunks reverted. lit test files, gtest tests and pytest tests.
+
+# The work happens at two points in a job -- before the build, to revert,
+# and after it, to run the touched tests and restore -- so a single
+# composite action cannot wrap it. `mode` selects which half runs.
+# `verdict` is the third, for the job that aggregates across platforms.
+#
+#   - uses: actions/checkout@v6
+#     with:
+#       fetch-depth: 2          # the merge commit and its parents
+#   - uses: compiler-research/ci-workflows/actions/observes-change@main
+#     if: github.event_name == 'pull_request'
+#     with:
+#       mode: revert
+#       runner: gtest
+#   - ...configure and build as usual; for gtest, configuring is enough...
+#   - uses: compiler-research/ci-workflows/actions/observes-change@main
+#     if: ${{ !cancelled() && env.observes_check == '1' }}
+#     with:
+#       mode: check
+#       platform: ${{ matrix.name }}
+#       build-dir: build
+#       rebuild-command: cmake --build build --target UnitTests -- -k 0
+#   - uses: actions/upload-artifact@v4
+#     if: ${{ !cancelled() && env.observes_check == '1' }}
+#     with:
+#       name: observes-change-${{ matrix.name }}
+#       path: observes/
+#       overwrite: true
+#
+# and, in a job that needs the build jobs:
+#
+#   - uses: actions/download-artifact@v4
+#     with: { pattern: observes-change-*, path: verdicts }
+#     continue-on-error: true
+#   - uses: compiler-research/ci-workflows/actions/observes-change@main
+#     with: { mode: verdict, verdict-dir: verdicts }
+#
+# The selection inputs (runner, *-dirs, *-suffixes) are read in revert mode
+# and kept for check mode; the run inputs are read in check mode. See
+# docs/observes-change.md.
+inputs:
+  mode:
+    description: 'revert | check | verdict'
+    required: true
+  runner:
+    description: >-
+      lit | gtest | pytest: what a test is and how it is run (revert).
+    default: 'lit'
+  base-sha:
+    description: >-
+      Revision the change is measured against. Defaults to the base the
+      pull request's merge commit was made on (else the merge-base with
+      the event's base), resolved once in revert mode and reused by the
+      later modes through the environment.
+    default: ''
+  path:
+    description: 'checkout to work in, relative to the workspace'
+    default: '.'
+  build-dir:
+    description: 'configured build directory, relative to path (check)'
+    default: 'obj'
+  rebuild-command:
+    description: >-
+      Command that builds the tests (check). Required: it rebuilds after the
+      hunks are restored, and omitting it would leave every later step
+      testing the baseline. For gtest it also builds the test binaries
+      against the baseline first, so it should keep going past a source that
+      does not compile (`-- -k 0` with ninja).
+    default: ''
+  platform:
+    description: 'name of the CI row this verdict comes from (check)'
+    default: ''
+  verdict-dir:
+    description: 'where per-platform verdicts are written or read'
+    default: 'observes'
+  summary-out:
+    description: 'path for the aggregated summary record (verdict)'
+    default: 'observes-change-summary.json'
+  test-dirs:
+    description: >-
+      Directories holding tests (revert). Default per runner: test (lit,
+      pytest), unittests (gtest).
+    default: ''
+  test-suffixes:
+    description: >-
+      Suffixes of test sources (revert). Default per runner: .C .cpp .cu
+      (lit), .cpp .cc .cxx (gtest), .py (pytest).
+    default: ''
+  functional-dirs:
+    description: >-
+      Directories holding the code tests exercise (revert). A change that
+      touches none of them has nothing for its tests to observe. Default per
+      runner: lib include tools (lit), lib include (gtest), src python
+      (pytest).
+    default: ''
+  functional-suffixes:
+    description: >-
+      Suffixes of functional sources (revert). Default per runner: .h .cpp
+      .inc (lit), .h .hpp .cpp .cc .inc .def .td (gtest), .h .hpp .cpp .cxx
+      .py (pytest).
+    default: ''
+  lit-obj-root-key:
+    description: >-
+      lit: config.<key> in the build's lit site config that names the tree
+      tests are addressed in, e.g. clad_obj_root. Default: the build
+      directory (check).
+    default: ''
+  lit-site-cfg:
+    description: 'lit: site config, relative to build-dir (check)'
+    default: 'test/lit.site.cfg'
+  gtest-binaries:
+    description: >-
+      gtest: globs below build-dir naming the test binaries (check).
+      Default: every test ctest knows, run in the directory and with the
+      environment ctest would give it.
+    default: ''
+  pytest-command:
+    description: 'pytest: the command that runs pytest (check)'
+    default: 'python3 -m pytest'
+  pytest-cwd:
+    description: 'pytest: directory to run it in, relative to path (check)'
+    default: '.'
+  timeout:
+    description: 'gtest, pytest: seconds one test may take (check)'
+    default: '600'
+  skip-label:
+    description: >-
+      Pull request label that turns the check off, for a change that has no
+      baseline to measure against.
+    default: 'no-baseline-check'
+  token:
+    description: >-
+      Reads the pull request's labels as they are now, so that adding the
+      label and re-running the job is enough.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+  - name: Revert the functional hunks
+    if: ${{ inputs.mode == 'revert' }}
+    shell: bash
+    env:
+      GH_TOKEN: ${{ inputs.token }}
+      LABEL: ${{ inputs.skip-label }}
+      LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ inputs.base-sha }}
+      WORK_PATH: ${{ inputs.path }}
+      RUNNER_KIND: ${{ inputs.runner }}
+      TEST_DIRS: ${{ inputs.test-dirs }}
+      TEST_SUFFIXES: ${{ inputs.test-suffixes }}
+      FUNCTIONAL_DIRS: ${{ inputs.functional-dirs }}
+      FUNCTIONAL_SUFFIXES: ${{ inputs.functional-suffixes }}
+    run: |
+      cd "$GITHUB_WORKSPACE/$WORK_PATH"
+      . "$GITHUB_ACTION_PATH/functions.sh"
+      # Some changes have no baseline to measure against. One that moves the
+      # supported LLVM window is the clearest: reverting it leaves the row
+      # built against the version it adds without a supported clang, so cmake
+      # stops before a test can run and the row fails for a reason that has
+      # nothing to do with what the tests observe. Such a change says so with
+      # this label instead. It turns off a check that merging requires, so it
+      # is named for the reason rather than the effect and the row records
+      # that it was used.
+      if labelled; then
+        echo "Labelled $LABEL -- skipping the baseline pass." \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+        exit 0
+      fi
+      base_rev
+      echo "observes_base_sha=$base" >> "$GITHUB_ENV"
+      # What counts as a test is decided once, here, and check mode reads it
+      # back rather than trusting a second copy of the inputs to match.
+      sel=(--runner "$RUNNER_KIND")
+      [[ -n "$TEST_DIRS" ]] && sel+=(--test-dirs $TEST_DIRS)
+      [[ -n "$TEST_SUFFIXES" ]] && sel+=(--test-suffixes $TEST_SUFFIXES)
+      [[ -n "$FUNCTIONAL_DIRS" ]] && sel+=(--functional-dirs $FUNCTIONAL_DIRS)
+      [[ -n "$FUNCTIONAL_SUFFIXES" ]] && sel+=(--functional-suffixes $FUNCTIONAL_SUFFIXES)
+      printf '%s\n' "${sel[@]}" > "$RUNNER_TEMP/observes.args"
+      script="$GITHUB_ACTION_PATH/observes_change.py"
+      # Nothing to measure unless the change touches both tests and the
+      # code they would exercise.
+      touched=$(python3 "$script" --list --base-rev "$base" "${sel[@]}")
+      if [[ -z "$touched" ]]; then
+        echo "No touched tests -- skipping the baseline pass."
+        exit 0
+      fi
+      echo "Touched tests:"
+      echo "$touched"
+      # The baseline is the tree as it was everywhere but the tests being
+      # measured. Reverting only the functional directories would leave the
+      # build system naming files that are no longer in them: a change that
+      # adds a subdirectory stops cmake before a test can run. .github stays
+      # as the change wrote it, because the steps still to come are read from
+      # there.
+      dirs=". :(exclude).github"
+      for d in $(python3 "$script" --show-test-dirs "${sel[@]}"); do
+        dirs="$dirs :(exclude)$d"
+      done
+      echo "observes_dirs=$dirs" >> "$GITHUB_ENV"
+      # A reverse patch handles files the change adds or deletes, which
+      # `git checkout <base> -- <dirs>` would leave behind.
+      git diff --binary "$base" HEAD -- $dirs > "$RUNNER_TEMP/observes.diff"
+      if [[ -s "$RUNNER_TEMP/observes.diff" ]] && git apply -R "$RUNNER_TEMP/observes.diff"; then
+        echo "observes_check=1" >> "$GITHUB_ENV"
+        echo "Reverted $(git diff --name-only "$base" HEAD -- $dirs | wc -l) file(s)."
+      else
+        echo "Could not revert cleanly -- skipping the baseline pass."
+      fi
+
+  - name: Run the touched tests against the baseline
+    if: ${{ inputs.mode == 'check' && env.observes_check == '1' }}
+    shell: bash
+    env:
+      WORK_PATH: ${{ inputs.path }}
+      BUILD_DIR: ${{ inputs.build-dir }}
+      PLATFORM: ${{ inputs.platform }}
+      VERDICT_DIR: ${{ inputs.verdict-dir }}
+      REBUILD: ${{ inputs.rebuild-command }}
+      LIT_KEY: ${{ inputs.lit-obj-root-key }}
+      LIT_SITE_CFG: ${{ inputs.lit-site-cfg }}
+      GTEST_BINARIES: ${{ inputs.gtest-binaries }}
+      PYTEST_COMMAND: ${{ inputs.pytest-command }}
+      PYTEST_CWD: ${{ inputs.pytest-cwd }}
+      TEST_TIMEOUT: ${{ inputs.timeout }}
+    run: |
+      cd "$GITHUB_WORKSPACE/$WORK_PATH"
+      . "$GITHUB_ACTION_PATH/run-args.sh"
+      mkdir -p "$VERDICT_DIR"
+      python3 "$GITHUB_ACTION_PATH/observes_change.py" "${args[@]}" \
+        --verdict "$VERDICT_DIR/$PLATFORM.json"
+
+  # Must run even if the baseline pass failed: leaving the tree reverted
+  # would make every later step test the baseline and report it as this
+  # change. A cancelled run has no later steps, so it need not rebuild.
+  - name: Restore the change and rebuild
+    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' }}
+    shell: bash
+    env:
+      WORK_PATH: ${{ inputs.path }}
+      REBUILD: ${{ inputs.rebuild-command }}
+    run: |
+      cd "$GITHUB_WORKSPACE/$WORK_PATH"
+      if [[ -z "$REBUILD" ]]; then
+        echo "::error::rebuild-command is required in check mode"
+        exit 1
+      fi
+      git apply "$RUNNER_TEMP/observes.diff"
+      git diff --quiet "$observes_base_sha" -- $observes_dirs && {
+        echo "::error::the tree still matches the baseline after restoring"
+        exit 1
+      }
+      eval "$REBUILD"
+
+  # The mirror of the baseline pass, here rather than with it because it
+  # needs the build that has the change: only a test's pre-change form tells
+  # an edit the change forced from one that wandered in.
+  - name: Ask whether the unexplained tests are adaptations
+    if: ${{ inputs.mode == 'check' && env.observes_check == '1' }}
+    shell: bash
+    env:
+      WORK_PATH: ${{ inputs.path }}
+      BUILD_DIR: ${{ inputs.build-dir }}
+      PLATFORM: ${{ inputs.platform }}
+      VERDICT_DIR: ${{ inputs.verdict-dir }}
+      REBUILD: ${{ inputs.rebuild-command }}
+      LIT_KEY: ${{ inputs.lit-obj-root-key }}
+      LIT_SITE_CFG: ${{ inputs.lit-site-cfg }}
+      GTEST_BINARIES: ${{ inputs.gtest-binaries }}
+      PYTEST_COMMAND: ${{ inputs.pytest-command }}
+      PYTEST_CWD: ${{ inputs.pytest-cwd }}
+      TEST_TIMEOUT: ${{ inputs.timeout }}
+    run: |
+      cd "$GITHUB_WORKSPACE/$WORK_PATH"
+      . "$GITHUB_ACTION_PATH/run-args.sh"
+      python3 "$GITHUB_ACTION_PATH/observes_change.py" "${args[@]}" --adapt \
+        --verdict "$VERDICT_DIR/$PLATFORM.json"
+
+  - name: Decide across platforms
+    if: ${{ inputs.mode == 'verdict' }}
+    shell: bash
+    env:
+      GH_TOKEN: ${{ inputs.token }}
+      LABEL: ${{ inputs.skip-label }}
+      LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      WORK_PATH: ${{ inputs.path }}
+      VERDICT_DIR: ${{ inputs.verdict-dir }}
+      SUMMARY_OUT: ${{ inputs.summary-out }}
+    run: |
+      cd "$GITHUB_WORKSPACE/$WORK_PATH"
+      . "$GITHUB_ACTION_PATH/functions.sh"
+      # Asked here as well as before the baseline pass: re-running only this
+      # job after adding the label would otherwise decide on the verdicts
+      # the rows wrote before it.
+      if labelled; then
+        echo "Labelled $LABEL -- not deciding." | tee -a "$GITHUB_STEP_SUMMARY"
+        exit 0
+      fi
+      python3 "$GITHUB_ACTION_PATH/observes_change_verdict.py" \
+        "$VERDICT_DIR" --out="$SUMMARY_OUT"
