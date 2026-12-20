@@ -565,10 +565,8 @@ jobs:
   # setup-llvm flavor=system smoke. Matrix covers both install paths:
   #   - version 20 → not in noble archive → falls through to apt-llvm.org
   #   - version 14 → in noble archive → exercises the direct-apt branch
-  # and both Homebrew cases. Homebrew has no Intel bottles for current
-  # LLVMs, so an install is only tested on ARM:
+  # and Homebrew:
   #   - version 19 on macos-26 → not on the image → installed from its bottle
-  #   - version 18 on macos-15-intel → on the image → used without brew install
   # Asserts source output reports package-manager, prefix is a symlink
   # (regression test for "install lands at a real path"), and
   # LLVMConfig.cmake is reachable. The second invocation step is a
