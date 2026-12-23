@@ -1,0 +1,57 @@
+name: 'CI status comment'
+description: >-
+  Keep one comment on a pull request about how its CI ran: what changed
+  since the build before, with a rebase left out; the branch of the same
+  name in the author's fork of a linked repository; where the macOS jobs
+  ran; Codecov's results. For the pull_request_target and check_run job of
+  .github/workflows/ci-status.yml, which never runs the pull request's
+  code. See docs/ci-status.md.
+
+inputs:
+  show:
+    description: >-
+      What to report, comma-separated: changes, linked, macos, codecov.
+    default: 'changes,linked,macos,codecov'
+  linked-repo:
+    description: >-
+      owner/name of the repository whose branch of the same name, in the
+      author's fork, the pull request is tested with; empty for none.
+    default: ''
+  history:
+    description: >-
+      'details': the latest notes and, folded, every build; 'none': the
+      latest notes alone.
+    default: 'details'
+
+runs:
+  using: composite
+  steps:
+    # First, on its own: the step summary holds the range-diff the comment
+    # links to, and survives the next step's cancellation by a newer push.
+    - name: Record the push
+      if: github.event_name == 'pull_request_target'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        LINKED_REPO: ${{ inputs.linked-repo }}
+        HISTORY: ${{ inputs.history }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" push
+
+    - name: Record where the macOS jobs ran
+      if: ${{ !cancelled() && github.event_name == 'pull_request_target' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        HISTORY: ${{ inputs.history }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" macos
+
+    - name: Record Codecov's results
+      if: github.event_name == 'check_run'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        HISTORY: ${{ inputs.history }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" codecov

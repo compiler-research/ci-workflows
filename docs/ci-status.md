@@ -1,0 +1,155 @@
+# The CI status comment
+
+`.github/workflows/ci-status.yml` keeps one comment on a pull request about
+how its CI ran, edited in place: GitHub notifies no one of an edit. It
+names the commit it describes, when it was last updated, and links the pull
+request's checks, where pass and fail are. Below that come what the latest
+push changed and the latest note of each kind, in a fixed order; a note
+from an older push says which (_since 65ec81f_), as notes are recorded only
+when they change. Folded below, every push with the notes it brought:
+
+- **Changes**: a link to what changed since the push before. When the base
+  did not move, GitHub's comparison of the two heads. After a rebase, that
+  comparison would show everything the base gained, so the link goes to the
+  status run's summary instead, which holds `git range-diff` of the two
+  pushes' commits, each against its own base; the full comparison is linked
+  next to it ("rebased since c72d6cb: range-diff · full diff, base changes
+  included"). The fetch is anonymous, so this needs a public repository,
+  and takes commits and trees only: about 1.5 MB and a second for
+  CppInterOp. `range-diff` leaves out merge commits, so a merge of the base
+  into the branch shows only the commits around it. Run summaries last as
+  long as the repository keeps its runs, 90 days by default.
+- **Coverage**: what Codecov's `codecov/patch` and `codecov/project` checks
+  say, with whether each passed and a link to the report, when they finish.
+  With `comment: false` in `.codecov.yml`, Codecov's own comment goes and
+  this line is the summary; the report has the per-file detail.
+- **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
+  `status: true`: findings on changed lines first, the others only when
+  there are any.
+- **Built with**: the branch of the same name in the author's fork of a
+  linked repository, which `cppjit.yml` builds the pull request with
+  (`owner:branch`), and its open pull request, or that it has none yet;
+  naming it there links the two pull requests. When the branch goes, the
+  note says the default branch is used again. A push to that branch is not
+  a change of note.
+- **macOS**: where the push's macOS jobs went, from its runs' jobs named
+  `pick`, as `pick-macos.yml`'s is (`docs/pick-macos-runner.md`): the
+  self-hosted Mac, with the pick's reason, when a pick said so; GitHub's
+  runners otherwise, noted when it changes back ("back on GitHub-hosted
+  runners"). Until a pick has finished, the job waits up to 90 seconds for
+  runs that show late, and at most 8 minutes in all. A re-run is no
+  `pull_request_target` event, and a run that waits for approval has picked
+  nothing by then, so where their jobs went is not noted.
+
+The comment is made on the first push the job sees, usually before other
+comments; a bot that answers the opening of a pull request at once, or a
+slow start of Actions, can come first. The other notes only add to it.
+
+A note is recorded only when it differs from the last one of its kind, and
+not while a kind is still at its default (hosted macOS, no linked branch,
+no clang-tidy finding). `show` decides what is looked up; a note recorded
+before a kind left `show` stays in the history. When the comment would
+outgrow GitHub's limit, the oldest builds go, with any note only they held.
+A note that cannot be had, because GitHub or git failed or did not answer
+in time, is left out with a warning; GitHub's busy answers are asked again
+once. Only a mistake in the repository's own settings (`show`, `history`,
+`linked-repo`) fails the job, and a runner that cannot say which commit of
+ci-workflows to run.
+
+The history is kept in a hidden block in the comment, with a version and
+the `history` style the job last set. A writer that finds a version it does
+not know leaves the comment alone, so a newer `ci-status` and an older
+pinned `clang-tidy-review/post` cannot undo each other; so does one that
+finds the block gone, as an edit can lose it. Deleting the comment starts
+it again at the next push. Several writers can edit the comment at once:
+GitHub cannot edit a comment conditionally, so each reads its edit back and
+makes it again until it holds, and warns when it cannot.
+
+## Why `pull_request_target`
+
+A pull request from a fork runs with a token that cannot comment. The job
+that writes the comment runs on `pull_request_target`, or on Codecov's
+`check_run`, from the base branch's workflow, and never checks out or runs
+the pull request's code: it reads GitHub's answers about the pull request,
+and fetches its commits into a bare repository with hooks off for
+`range-diff`. Branch names, the pick's reason and anything else a pull
+request can set go into the comment in code spans, and into the range-diff
+summary inside a fence longer than any run of backticks in it. No note
+keeps an angle bracket and none is cut, so a note can neither forge the
+hidden block, carry HTML nor leave a code span open.
+
+Anyone's pull request triggers it, without approval. What a pull request
+can set (its branch name, its commits, its own `pick` job's notice) shapes
+only its own comment and its own range-diff. Each push holds a runner for
+as long as its builds' picks take, at most 15 minutes in all, the steps'
+bounds; about two minutes when none of its builds has a pick, as runs can
+show late. Leave `macos` out of `show` where no build calls
+`pick-macos.yml`. It spends a few dozen of the repository's API requests,
+1000 an hour for its token, shared with every other workflow; while Actions
+is slow, a poll every 40 seconds of the runs and of each run not yet
+decided brings that to about a hundred.
+
+The job holds a token that can write, so the caller pins `ci-status.yml` to
+a full SHA, and the workflow runs `actions/ci-status` from a checkout of
+ci-workflows at that same commit, which `job.workflow_sha` gives: a `uses:`
+in it would name a ref of its own, which the caller's pin does not fix.
+Where that context is missing, as on GitHub Enterprise Server, the job
+fails rather than run another commit.
+
+## Workflows
+
+`.github/workflows/ci-status.yml` in the repository:
+
+```yaml
+name: CI status
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  # Codecov's checks; drop this without codecov in show.
+  check_run:
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  status:
+    # Another app's check run starts a run that is skipped here.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      github.event.check_run.app.slug == 'codecov'
+    # A newer push makes the older build's notes moot. Codecov's check runs
+    # are never cancelled, each in a group of its own: GitHub files a run
+    # on check_run under the default branch's latest commit, which a
+    # cancelled one would show as cancelled.
+    concurrency:
+      group: >-
+        ci-status-${{ github.event.pull_request.number ||
+        github.event.check_run.id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+    uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
+    permissions:
+      actions: read          # the build's runs and jobs
+      checks: read           # the pick job's notice, Codecov's checks
+      contents: read         # the merge bases
+      pull-requests: write   # the comment
+    with:
+      linked-repo: compiler-research/cppjit
+```
+
+| Input | Default | |
+| --- | --- | --- |
+| `show` | `changes,linked,macos,codecov` | what to look up |
+| `linked-repo` | empty | `owner/name` of the linked repository |
+| `history` | `details` | `details`: every build, folded; `none`: the top alone |
+
+The clang-tidy note comes from the review's post job, which keeps the
+comment's style:
+
+```yaml
+      - uses: compiler-research/ci-workflows/actions/clang-tidy-review/post@<sha>
+        with:
+          status: true
+```
+
+The workflow file must be on the default branch to run, so a pull request
+that adds it does not get a comment.

@@ -1,0 +1,488 @@
+#!/usr/bin/env python3
+"""Unit tests for status.py."""
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import status  # noqa: E402
+
+OLD, NEW, BASE1, BASE2 = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+ENV = {"GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "o/r",
+       "GITHUB_RUN_ID": "99"}
+
+
+def pr(branch="feature", login="dev"):
+    return {"number": 7, "user": {"login": login},
+            "head": {"sha": NEW, "ref": branch}, "base": {"ref": "main"}}
+
+
+def missing(path):
+    return urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO())
+
+
+class Seq:
+    """Answers given in turn, the last one from then on."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def next(self):
+        return self.answers.pop(0) if len(self.answers) > 1 \
+            else self.answers[0]
+
+
+class FakeGitHub:
+    """Answers GETs from a dict of path (query dropped) to a value, an
+    exception to raise, or a Seq."""
+
+    def __init__(self, routes):
+        self.routes, self.paths = routes, []
+
+    def all(self, path, key=""):
+        got = self.call("GET", path)
+        return got[key] if key else got
+
+    def call(self, method, path, body=None):
+        self.paths.append(path)
+        got = self.routes[path.split("?")[0]]
+        if isinstance(got, Seq):
+            got = got.next()
+        if isinstance(got, Exception):
+            raise got
+        return got
+
+
+class TestChanges(unittest.TestCase):
+    def gh(self, old_base, new_base=BASE1):
+        base = lambda b: b if isinstance(b, Exception) else \
+            {"merge_base_commit": {"sha": b}}
+        return FakeGitHub({f"compare/main...{OLD}": base(old_base),
+                           f"compare/main...{NEW}": base(new_base)})
+
+    def test_same_base_links_github_compare(self):
+        self.assertEqual(status.changes(self.gh(BASE1), ENV, pr(), OLD),
+                         f"[diff since 1111111](https://github.com/o/r/"
+                         f"compare/{OLD}..{NEW})")
+
+    def test_a_rebase_is_left_out(self):
+        with tempfile.NamedTemporaryFile("r", delete=False) as fh:
+            self.addCleanup(os.unlink, fh.name)
+        env = dict(ENV, GITHUB_STEP_SUMMARY=fh.name)
+        with mock.patch.object(status, "range_diff",
+                               return_value="1: x ! 1: y\n``` here\n") as rd:
+            line = status.changes(self.gh(BASE2), env, pr(), OLD)
+        rd.assert_called_once_with("https://github.com/o/r.git", OLD, BASE2,
+                                   NEW, BASE1)
+        self.assertEqual(line, (
+            "rebased since 1111111: [range-diff](https://github.com/o/r/"
+            "actions/runs/99) · [full diff, base changes included]"
+            f"(https://github.com/o/r/compare/{OLD}..{NEW})"))
+        summary = Path(fh.name).read_text()
+        self.assertIn("````\n1: x ! 1: y\n``` here\n````\n", summary)
+
+    def test_a_long_diff_is_cut_by_bytes(self):
+        with mock.patch.object(status, "MAX_DIFF", 7):
+            # 7 bytes: three é and half of the fourth, which goes.
+            self.assertEqual(status.fenced("ééééé"), "```\nééé\n… cut\n```\n")
+
+    def test_a_failed_range_diff_links_the_full_comparison(self):
+        err = subprocess.CalledProcessError(128, "git")
+        with mock.patch.object(status, "range_diff", side_effect=err), \
+                contextlib.redirect_stdout(io.StringIO()):
+            line = status.changes(self.gh(BASE2), ENV, pr(), OLD)
+        self.assertEqual(line, (
+            "rebased since 1111111: [full diff, base changes included]"
+            f"(https://github.com/o/r/compare/{OLD}..{NEW})"))
+
+    def test_the_old_head_is_gone(self):
+        self.assertEqual(status.changes(self.gh(missing("x")), ENV, pr(), OLD),
+                         "previous head 1111111 is gone; no diff")
+
+
+# Most of the commit is the same in both builds, so range-diff pairs them.
+SHARED = "".join(f"line {i}\n" for i in range(20))
+
+
+class TestRangeDiff(unittest.TestCase):
+    """status.range_diff against a local repository standing in for
+    GitHub."""
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-C", cwd or self.repo, *args],
+                              check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def commit(self, name, text):
+        Path(self.repo, name).write_text(text)
+        self.git("add", name)
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit",
+                 "-qm", name)
+        return self.git("rev-parse", "HEAD")
+
+    def test_only_the_pull_requests_commits_are_compared(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.repo = d.name
+        self.git("init", "-q")
+        self.git("config", "uploadpack.allowAnySHA1InWant", "true")
+        self.git("config", "uploadpack.allowFilter", "true")
+        base1 = self.commit("base", "1\n")
+        old = self.commit("pr", SHARED + "old\n")
+        self.git("checkout", "-q", base1)
+        base2 = self.commit("main-only", "unrelated\n")
+        new = self.commit("pr", SHARED + "new\n")
+        out = status.range_diff(Path(self.repo).as_uri(), old, base1, new,
+                                base2)
+        self.assertIn("-+old", out)
+        self.assertIn("++new", out)
+        self.assertNotIn("unrelated", out)
+
+
+class TestLinked(unittest.TestCase):
+    REF = "/repos/dev/cppjit/git/ref/heads/feature"
+    PULLS = "/repos/compiler-research/cppjit/pulls"
+
+    def linked(self, routes, **kw):
+        return status.linked(FakeGitHub(routes), "compiler-research/cppjit",
+                             pr(**kw))
+
+    def test_with_its_pull_request(self):
+        key, text = self.linked({self.REF: {"object": {"sha": OLD}},
+                                 self.PULLS: [{"number": 215}]})
+        self.assertEqual(key, "dev/cppjit:feature#215")
+        self.assertEqual(text, "compiler-research/cppjit branch "
+                               "` dev:feature ` "
+                               "(compiler-research/cppjit#215)")
+
+    def test_a_branch_without_a_pull_request(self):
+        key, text = self.linked({self.REF: {"object": {"sha": OLD}},
+                                 self.PULLS: []})
+        self.assertEqual(key, "dev/cppjit:feature#None")
+        self.assertEqual(text, "compiler-research/cppjit branch "
+                               "` dev:feature ` "
+                               "(no open pull request from it yet)")
+
+    def test_none(self):
+        self.assertEqual(self.linked({self.REF: missing("x")})[0], "none")
+        self.assertEqual(self.linked({}, branch="main")[0], "none")
+        self.assertEqual(self.linked({}, login="a b")[0], "none")
+        self.assertEqual(self.linked({}, branch="main")[1],
+                         "compiler-research/cppjit's default branch: the "
+                         "author's fork has no branch named like this one")
+
+    def test_a_branch_name_cannot_mention_or_link(self):
+        ref = "/repos/dev/cppjit/git/ref/heads/%40all/%5Bx%5D%28y%29%60"
+        _, text = self.linked({ref: {"object": {"sha": OLD}},
+                               self.PULLS: []}, branch="@all/[x](y)`")
+        self.assertIn("`` dev:@all/[x](y)` ``", text)
+
+
+class TestMacos(unittest.TestCase):
+    PICK = {"id": 8, "name": "pick-macos / pick", "status": "completed",
+            "conclusion": "success"}
+    RUNNING = dict(PICK, status="in_progress", conclusion=None)
+    BUILD = {"id": 9, "name": "build", "status": "queued"}
+    RUN = {"id": 5, "status": "in_progress"}
+
+    def gh(self, runs, jobs, annotations=()):
+        return FakeGitHub({
+            "actions/runs": Seq(*({"workflow_runs": r} for r in runs)),
+            "actions/runs/5/jobs": Seq(*({"jobs": j} for j in jobs)),
+            "check-runs/8/annotations": list(annotations)})
+
+    def macos(self, gh, wait=100, appear=50):
+        """status.macos with one second passing per poll; its answer and
+        how many polls it waited."""
+        sleeps = []
+        with mock.patch.object(status.time, "monotonic",
+                               side_effect=lambda: len(sleeps)):
+            got = status.macos(gh, NEW, wait=wait, appear=appear, poll=1,
+                               sleep=sleeps.append)
+        return got, len(sleeps)
+
+    def test_waits_for_the_run_and_its_pick_then_reads_the_notice(self):
+        note = {"message": status.MAC_NOTICE + "hosted macOS waited 812s"}
+        got, waits = self.macos(self.gh(
+            [[], [self.RUN]], [[], [self.RUNNING], [self.PICK]], [note]))
+        # No run yet, then no jobs yet, then a pick still running.
+        self.assertEqual(waits, 3)
+        self.assertEqual(got["notes"]["macOS"], (
+            "mac", f"⚠️ ran on the [self-hosted Mac]({status.MAC_DOCS}), as "
+            "GitHub-hosted macOS was not placing jobs: ` hosted macOS waited "
+            "812s `"))
+
+    def test_a_pick_without_the_notice_means_hosted(self):
+        got, waits = self.macos(self.gh([[self.RUN]], [[self.PICK]],
+                                        [{"message": "other"}]))
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 0))
+
+    def test_a_pick_that_failed_says_nothing(self):
+        failed = dict(self.PICK, conclusion="cancelled")
+        self.assertEqual(self.macos(self.gh([[self.RUN]], [[failed]]))[0],
+                         {})
+
+    def test_without_a_pick_it_waits_for_late_runs(self):
+        # A run with no pick, then the run with one shows up late.
+        other = {"id": 6, "status": "in_progress"}
+        gh = self.gh([[other], [other], [other, self.RUN]], [[self.PICK]])
+        gh.routes["actions/runs/6/jobs"] = {"jobs": [self.BUILD]}
+        got, waits = self.macos(gh)
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 2))
+
+    def test_a_run_may_list_its_pick_late(self):
+        # Jobs, but not yet the pick it calls; then the pick.
+        jobs = [[self.BUILD], [self.BUILD, self.PICK]]
+        got, waits = self.macos(self.gh([[self.RUN]], jobs))
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 1))
+
+    def test_a_run_without_jobs_is_waited_for_past_appear(self):
+        got, waits = self.macos(self.gh([[self.RUN]], [[], [], [self.PICK]]),
+                                appear=1)
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 2))
+
+    def test_after_appear_a_run_without_a_pick_is_fetched_once(self):
+        other = {"id": 6, "status": "in_progress"}
+        gh = self.gh([[other, self.RUN]], [[self.RUNNING], [self.PICK]])
+        gh.routes["actions/runs/6/jobs"] = {"jobs": [self.BUILD]}
+        self.assertEqual(self.macos(gh, appear=0)[1], 1)
+        self.assertEqual(sum("runs/6/jobs" in p for p in gh.paths), 1)
+
+    def test_runs_that_say_nothing_end_after_appear(self):
+        stalled = dict(self.RUN, status="action_required")
+        for runs, jobs in [([self.RUN], [self.BUILD]), ([stalled], [])]:
+            self.assertEqual(self.macos(self.gh([runs], [jobs]), appear=3),
+                             ({}, 3), runs)
+        queued = dict(self.RUN, status="queued")
+        self.assertEqual(self.macos(self.gh([[queued]], [[self.BUILD]]),
+                                    wait=4), ({}, 4))
+
+    def test_the_notice_is_the_one_pick_macos_runner_gives(self):
+        # Reworded there, every Mac build would read as GitHub-hosted.
+        pick = Path(__file__).resolve().parent.parent / "pick-macos-runner"
+        self.assertIn("::notice::" + status.MAC_NOTICE,
+                      (pick / "pick_macos_runner.py").read_text())
+
+    def test_gives_up(self):
+        self.assertEqual(self.macos(self.gh([[]], [[]]), appear=2), ({}, 2))
+        self.assertEqual(self.macos(self.gh([[self.RUN]], [[self.RUNNING]]),
+                                    wait=3), ({}, 3))
+
+
+class TestCodecov(unittest.TestCase):
+    def check(self, name, title, app="codecov", status="completed",
+              conclusion="success"):
+        return {"name": name, "app": {"slug": app}, "status": status,
+                "conclusion": conclusion, "output": {"title": title},
+                "details_url": "https://app.codecov.io/gh/o/r/pull/7"}
+
+    def codecov(self, *checks):
+        gh = FakeGitHub({})
+        gh.call = lambda method, path, body=None: {"check_runs": [
+            c for c in checks if path.endswith(f"check_name={c['name']}")]}
+        return status.codecov(gh, NEW)
+
+    def test_patch_and_project(self):
+        got = self.codecov(
+            self.check("codecov/patch", "forged", app="github-actions"),
+            self.check("codecov/project",
+                       "90.63% (+1.16%) compared to f701427"),
+            self.check("codecov/patch", "59.61% of diff hit (target 89.46%)",
+                       conclusion="failure"))
+        key, text = got["notes"]["Coverage"]
+        self.assertEqual(key, "patch 59.61% (target 89.46%) ❌ · project "
+                              "90.63% (+1.16% vs f701427) ✅")
+        self.assertEqual(text, key + " · [Codecov report](https://app."
+                                     "codecov.io/gh/o/r/pull/7)")
+
+    def test_an_odd_title_or_link_is_not_trusted(self):
+        odd = dict(self.check("codecov/patch", "@x [y](z)", conclusion=None),
+                   details_url="https://evil.example/")
+        key, text = self.codecov(odd)["notes"]["Coverage"]
+        self.assertEqual(text, "patch ` @x [y](z) `")
+        # Codecov's own host, but a link that would end early.
+        odd["details_url"] = "https://app.codecov.io/x) [y](https://e"
+        self.assertEqual(self.codecov(odd)["notes"]["Coverage"][1],
+                         "patch ` @x [y](z) `")
+
+    def test_a_title_of_another_shape_is_kept(self):
+        got = self.codecov(self.check("codecov/project", "No report uploaded",
+                                      conclusion="neutral"))
+        self.assertEqual(got["notes"]["Coverage"][0],
+                         "project No report uploaded")
+
+    def test_nothing_finished(self):
+        self.assertEqual(self.codecov(self.check(
+            "codecov/patch", "x", status="in_progress")), {})
+
+    def test_the_pull_request_of_a_check_run(self):
+        other = dict(pr(), number=8, head={"sha": OLD, "ref": "x"})
+        gh = FakeGitHub({})
+        twin = dict(pr(), number=9)
+        gh.all = lambda path: [other, pr(), twin] if path == "pulls" else None
+        # Every open pull request with this head gets the note, a fork's
+        # copy of the commit included; one with another head does not.
+        self.assertEqual([p["number"] for p in status.pulls_of(gh, NEW)],
+                         [7, 9])
+        self.assertEqual(status.pulls_of(gh, BASE1), [])
+
+
+class TestMain(unittest.TestCase):
+    def main(self, event, step="push", **env):
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as fh:
+            json.dump(event, fh)
+        self.addCleanup(os.unlink, fh.name)
+        env = dict(ENV, GITHUB_EVENT_PATH=fh.name, GITHUB_TOKEN="t", **env)
+        with mock.patch.dict(os.environ, env), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            return status.main([step]), out.getvalue()
+
+    def test_not_a_pull_request(self):
+        self.assertEqual(self.main({})[0], 0)
+
+    def test_a_codecov_check_run_is_noted_on_its_pull_request(self):
+        seen = []
+        with mock.patch.object(status, "pulls_of",
+                               return_value=[pr(), dict(pr(), number=9)]), \
+                mock.patch.object(status, "codecov",
+                                  return_value={"notes": {}}) as cc, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, *a: seen.append(n)):
+            self.main({"check_run": {"head_sha": NEW}}, step="codecov",
+                      SHOW="codecov")
+            # Not asked for: nothing is looked up.
+            self.main({"check_run": {"head_sha": NEW}}, step="codecov",
+                      SHOW="changes")
+        cc.assert_called_once_with(mock.ANY, NEW)
+        self.assertEqual(seen, [7, 9])
+        with mock.patch.object(status, "pulls_of", return_value=[]):
+            code, out = self.main({"check_run": {"head_sha": NEW}},
+                                  step="codecov", SHOW="codecov")
+        self.assertIn("no pull request", out)
+
+    def test_a_bad_history(self):
+        with self.assertRaisesRegex(SystemExit, "history"):
+            self.main({"pull_request": pr()}, HISTORY="all")
+
+    @unittest.skipUnless(hasattr(status.signal, "SIGALRM"), "no SIGALRM")
+    def test_a_stalled_macos_step_gives_up(self):
+        def stall(*args):
+            status.out_of_time(None, None)
+        with mock.patch.object(status, "macos", stall), \
+                mock.patch.object(status.signal, "alarm") as alarm, \
+                mock.patch.object(status.status_comment, "update"):
+            code, out = self.main({"pull_request": pr()}, step="macos",
+                                  SHOW="macos")
+        self.assertEqual(code, 0)
+        self.assertIn("no macos note (the step's time is up)", out)
+        self.assertEqual(alarm.call_args_list,
+                         [mock.call(status.WAIT + status.GRACE),
+                          mock.call(0)])
+
+    def test_a_step_that_finds_nothing_leaves_the_comment_alone(self):
+        with mock.patch.object(status, "macos", return_value={}), \
+                mock.patch.object(status.status_comment, "update") as update:
+            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+        update.assert_not_called()
+
+    def test_only_the_push_makes_the_comment(self):
+        got = {"notes": {"macOS": ("mac", "Mac")}}
+        with mock.patch.object(status, "macos", return_value=got), \
+                mock.patch.object(status.status_comment, "update") as update:
+            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+        self.assertIs(update.call_args.args[4], False)
+
+    def test_a_step_not_in_show_looks_nothing_up(self):
+        with mock.patch.object(status, "macos") as macos:
+            self.assertEqual(self.main({"pull_request": pr()}, step="macos",
+                                       SHOW="changes")[0], 0)
+        macos.assert_not_called()
+
+    def test_a_bad_linked_repo(self):
+        with self.assertRaisesRegex(SystemExit, "owner/name"):
+            self.main({"pull_request": pr()}, SHOW="linked",
+                      LINKED_REPO="cppjit")
+
+    def test_a_bad_show(self):
+        with self.assertRaisesRegex(SystemExit, "show macOS"):
+            self.main({"pull_request": pr()}, SHOW="changes,macOS")
+
+    def test_a_failed_note_is_a_warning(self):
+        def fail(*args):
+            raise urllib.error.URLError("down")
+        with mock.patch.object(status, "changes", fail), \
+                mock.patch.object(status.status_comment, "update", fail):
+            code, out = self.main({"action": "synchronize", "before": OLD,
+                                   "pull_request": pr()}, SHOW="changes")
+        self.assertEqual(code, 0)
+        self.assertIn("no changes note", out)
+        self.assertIn("no status comment note", out)
+
+    def test_no_bound_without_sigalrm(self):
+        no_alarm = mock.Mock(spec=[])     # as on Windows
+        with mock.patch.object(status, "signal", no_alarm), \
+                mock.patch.object(status, "push", return_value={}), \
+                mock.patch.object(status.status_comment, "update"):
+            self.assertEqual(self.main({"pull_request": pr()})[0], 0)
+
+    @unittest.skipUnless(hasattr(status.signal, "SIGALRM"), "no SIGALRM")
+    def test_a_stalled_step_gives_up(self):
+        def stall(*args):
+            status.out_of_time(None, None)
+        # Inside a note's best_effort: the step stops, not just the note.
+        with mock.patch.object(status, "changes", stall), \
+                mock.patch.object(status.signal, "alarm") as alarm, \
+                mock.patch.object(status.status_comment, "update") as update:
+            code, out = self.main({"action": "synchronize", "before": OLD,
+                                   "pull_request": pr()}, SHOW="changes")
+        self.assertEqual(code, 0)
+        self.assertIn("no push note (the step's time is up)", out)
+        self.assertEqual(alarm.call_args_list,
+                         [mock.call(status.BUDGET["push"]), mock.call(0)])
+        update.assert_not_called()
+
+    def record(self, event, changes="[c](u)", link=("dev/x:f#1", "with x")):
+        data = status.status_comment.empty()
+        self.created = []
+        with mock.patch.object(status.status_comment, "update",
+                               lambda gh, n, change, history, create:
+                               self.created.append(create)
+                               or change(data)), \
+                mock.patch.object(status, "changes", return_value=changes), \
+                mock.patch.object(status, "linked", return_value=link):
+            self.main(dict(event, pull_request=pr()), SHOW="changes,linked",
+                      LINKED_REPO="o/x")
+        return data["builds"]
+
+    def test_a_push_records_its_changes_and_link(self):
+        b, = self.record({"action": "synchronize", "before": OLD})
+        self.assertEqual((b["sha"], b["changes"],
+                          b["notes"]["Built with"]["key"]),
+                         (NEW, "[c](u)", "dev/x:f#1"))
+
+    def test_a_push_without_news_is_still_a_build(self):
+        b, = self.record({"action": "synchronize", "before": OLD},
+                         changes="", link=("none", "no x branch"))
+        self.assertEqual((b["sha"], b["changes"]), (NEW, ""))
+
+    def test_an_opened_pull_request_has_no_changes(self):
+        b, = self.record({"action": "opened", "before": OLD})
+        self.assertEqual(b["changes"], "")
+        # The comment is made at once, to come first.
+        self.assertEqual(self.created, [True])
+        self.assertEqual(self.record({"action": "synchronize",
+                                      "before": NEW})[0]["changes"], "")
+
+
+if __name__ == "__main__":
+    unittest.main()

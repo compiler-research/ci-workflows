@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Records a pull request's build in its status comment.
+
+Runs in a pull_request_target or check_run job, whose token can write: it
+reads only GitHub's answers about the pull request and never runs its code.
+Branch names and anything else a pull request sets go into the comment in
+code spans and into git as plain arguments.
+
+  status.py push    what changed since the build before (with the rebase
+                    left out) and the linked branch, if any
+  status.py macos   where this build's macOS jobs ran, once its runs have
+                    picked
+  status.py codecov Codecov's patch and project results, on its check_run
+
+A note that cannot be had is left out with a warning: the status comment
+is never why a pull request's checks fail.
+
+Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
+GITHUB_RUN_ID, and SHOW, LINKED_REPO and HISTORY; writes the range-diff to
+GITHUB_STEP_SUMMARY. See docs/ci-status.md.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+import status_comment  # noqa: E402
+from gh_rest import GitHub, code, escape  # noqa: E402
+from status_comment import SHA, short  # noqa: E402
+
+SHOW = {"changes", "linked", "macos", "codecov"}
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
+GIT_TIMEOUT = 120
+# The build's runs are created with this job; give them this long to show.
+APPEAR = 90
+# How long to wait for their picks, and how often to look: at most
+# WAIT / POLL rounds of one call for the runs and one per unfinished run.
+WAIT = 480
+POLL = 40
+# And past WAIT, for the last round's calls, before the step gives up.
+GRACE = 60
+# What each step may take, however slowly GitHub or git answer: within the
+# job's timeout together, as a timed-out job fails a check.
+BUDGET = {"push": 360, "macos": WAIT + GRACE, "codecov": 120}
+# Runs that wait for a maintainer's approval, or a deployment's, do nothing
+# meanwhile: no pick to wait for.
+STALLED = {"action_required", "waiting"}
+# What pick-macos-runner says when it sends the macOS jobs to the Mac; when
+# it does not, they went to GitHub's runners.
+MAC_NOTICE = "macOS jobs go to the self-hosted Mac: "
+MAC_DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
+            "docs/pick-macos-runner.md")
+CODECOV = ("codecov/patch", "codecov/project")
+# Codecov's report link, whole: a ")" or a space would end it early.
+CODECOV_URL = re.compile(r"https://app\.codecov\.io/[\w./?=&%-]*", re.ASCII)
+# What Codecov's titles look like, and what they say.
+CODECOV_TITLE = re.compile(r"[\w%.(),:+ -]{0,200}", re.ASCII)
+PATCH = re.compile(r"([\d.]+%) of diff hit \(target ([\d.]+%)\)")
+PROJECT = re.compile(r"([\d.]+%) \(([+-][\d.]+%)\) compared to ([0-9a-f]+)")
+GLYPH = {"success": " ✅", "failure": " ❌"}
+
+
+def merge_base(gh, base: str, sha: str):
+    """sha's merge base with branch base, or None if GitHub has no sha."""
+    try:
+        got = gh.call("GET", f"compare/{urllib.parse.quote(base)}...{sha}"
+                             "?per_page=1")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+    return got["merge_base_commit"]["sha"]
+
+
+def range_diff(url: str, old: str, old_base: str, new: str,
+               new_base: str) -> str:
+    """git range-diff of the two builds' commits, each on its own base."""
+    with tempfile.TemporaryDirectory() as d:
+        def git(*args):
+            return subprocess.run(
+                ["git", "-C", d, "-c", "core.hooksPath=/dev/null", *args],
+                capture_output=True, text=True, check=True,
+                timeout=GIT_TIMEOUT,
+                env=dict(os.environ, GIT_TERMINAL_PROMPT="0")).stdout
+        git("init", "-q", "--bare")
+        git("remote", "add", "origin", url)
+        # Commits and trees only; range-diff fetches the blobs it reads.
+        git("fetch", "-q", "--no-tags", "--filter=blob:none", "origin",
+            old, new, old_base, new_base)
+        return git("range-diff", "--no-color", f"{old_base}..{old}",
+                   f"{new_base}..{new}")
+
+
+def fenced(text: str) -> str:
+    data = text.encode()
+    if len(data) > MAX_DIFF:
+        text = data[:MAX_DIFF].decode(errors="ignore") + "\n… cut\n"
+    if not text.endswith("\n"):
+        text += "\n"
+    fence = "`" * max(3, max(map(len, re.findall("`+", text)),
+                             default=0) + 1)
+    return f"{fence}\n{text}{fence}\n"
+
+
+def changes(gh, env, pr: dict, old: str) -> str:
+    """The change line of build pr['head']['sha'] against build old."""
+    new, base = pr["head"]["sha"], pr["base"]["ref"]
+    web = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+    old_base, new_base = merge_base(gh, base, old), merge_base(gh, base, new)
+    if old_base is None:
+        return f"previous head {short(old)} is gone; no diff"
+    compare = f"{web}/compare/{old}..{new}"
+    if old_base == new_base:
+        return f"[diff since {short(old)}]({compare})"
+    try:
+        diff = range_diff(f"{web}.git", old, old_base, new, new_base)
+    except (subprocess.SubprocessError, OSError) as e:
+        print(f"::warning title=ci-status::no range-diff ({type(e).__name__})"
+              "; linking the full comparison")
+        return (f"rebased since {short(old)}: [full diff, base changes "
+                f"included]({compare})")
+    if env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
+            fh.write(f"## Changes in {short(new)} since {short(old)}, the "
+                     f"rebase onto {short(new_base)} left out\n\n"
+                     + fenced(diff or "(no change to the commits)\n"))
+    run = f"{web}/actions/runs/{env['GITHUB_RUN_ID']}"
+    return (f"rebased since {short(old)}: [range-diff]({run}) · [full diff, "
+            f"base changes included]({compare})")
+
+
+def linked(gh, linked_repo: str, pr: dict):
+    """(key, text) of the branch of the same name in the author's fork of
+    linked_repo, as cppjit.yml pairs them; ("none", ...) if there is none."""
+    author, branch = pr["user"]["login"], pr["head"]["ref"]
+    name = linked_repo.split("/")[1]
+    none = ("none", f"{linked_repo}'s default branch: the author's fork has "
+                    "no branch named like this one")
+    if branch == "main" or not LOGIN.fullmatch(author):
+        return none
+    try:
+        gh.call("GET", f"/repos/{author}/{name}/git/ref/heads/"
+                       f"{urllib.parse.quote(branch, safe='/')}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return none
+        raise
+    pulls = gh.call("GET", f"/repos/{linked_repo}/pulls?state=open&head="
+                           f"{author}:{urllib.parse.quote(branch)}")
+    num = pulls[0]["number"] if pulls else None
+    text = f"{linked_repo} branch {code(f'{author}:{branch}')}"
+    text += (f" ({linked_repo}#{num})" if num
+             else " (no open pull request from it yet)")
+    return f"{author}/{name}:{branch}#{num}", text
+
+
+class OutOfTime(Exception):
+    """The step's time is up: not an OSError, so not asked again."""
+
+
+def out_of_time(signum, frame):
+    raise OutOfTime("the step's time is up")
+
+
+def best_effort(what: str, fn, *args):
+    """fn(*args), or None with a warning if GitHub or git failed it."""
+    try:
+        return fn(*args)
+    except OutOfTime:
+        raise
+    except Exception as e:  # noqa: BLE001 -- any failure means no note.
+        print(f"::warning title=ci-status::no {what} note "
+              f"({type(e).__name__}: {escape(str(e))[:500]})")
+        return None
+
+
+def push(gh, env, event: dict, show: set) -> dict:
+    pr = event["pull_request"]
+    notes, line = {}, ""
+    before = event.get("before") if event.get("action") == "synchronize" \
+        else None
+    if "changes" in show and before and SHA.fullmatch(before) and \
+            before != pr["head"]["sha"]:
+        line = best_effort("changes", changes, gh, env, pr, before) or ""
+    repo = env.get("LINKED_REPO", "")
+    if "linked" in show and repo:
+        note = best_effort("linked", linked, gh, repo, pr)
+        if note:
+            notes["Built with"] = note
+    return {"changes": line, "notes": notes,
+            "default": {"Built with": "none"}}
+
+
+def picked(job: dict) -> bool:
+    """pick-macos.yml's job, as a caller's job names it."""
+    return job["name"] == "pick" or job["name"].endswith(" / pick")
+
+
+def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
+          sleep=time.sleep) -> dict:
+    """Where build sha's macOS jobs went, from its runs' picks: the Mac if a
+    pick said so, else GitHub's runners. Waits for the runs to show and for
+    their picks to finish. Until a pick has finished, the wait lasts at
+    least \\p appear, as runs, and the jobs they call, show late when
+    Actions is slow; after that, a run seen to have no pick is not asked
+    again."""
+    start = time.monotonic()
+    done = {}   # run id -> its finished pick jobs, or [] for none
+    while True:
+        early = time.monotonic() - start < appear
+        runs = gh.call("GET", f"actions/runs?head_sha={sha}&event="
+                              "pull_request&per_page=100")["workflow_runs"]
+        pending = False
+        for run in runs:
+            if run["id"] in done:
+                continue
+            js = gh.all(f"actions/runs/{run['id']}/jobs", "jobs")
+            picks = [j for j in js if picked(j)]
+            if picks and all(j["status"] == "completed" for j in picks):
+                done[run["id"]] = picks
+            elif run["status"] in STALLED | {"completed"}:
+                done[run["id"]] = []
+            elif picks or not js:
+                pending = True
+            elif not early:
+                done[run["id"]] = []
+            # Else it may list a pick yet: asked again, waited for not.
+        waited = time.monotonic() - start
+        picks = [j for ps in done.values() for j in ps]
+        if waited >= wait or not pending and (picks or waited >= appear):
+            break
+        sleep(poll)
+    # A pick that did not finish cleanly said nothing worth repeating.
+    picks = [j for j in picks if j.get("conclusion") == "success"]
+    if not picks:
+        return {}
+    for j in picks:
+        for a in gh.all(f"check-runs/{j['id']}/annotations"):
+            msg = a.get("message") or ""
+            if msg.startswith(MAC_NOTICE):
+                return {"notes": {"macOS": (
+                    "mac", f"⚠️ ran on the [self-hosted Mac]({MAC_DOCS}), "
+                    "as GitHub-hosted macOS was not placing jobs: "
+                    f"{code(msg[len(MAC_NOTICE):])}")},
+                    "default": {"macOS": "hosted"}}
+    return {"notes": {"macOS": ("hosted", "back on GitHub-hosted runners")},
+            "default": {"macOS": "hosted"}}
+
+
+def codecov(gh, sha: str) -> dict:
+    """Codecov's finished checks on sha, as one note."""
+    found = {}
+    for name in CODECOV:
+        for r in gh.call("GET", f"commits/{sha}/check-runs?check_name="
+                                f"{name}")["check_runs"]:
+            if (r.get("app") or {}).get("slug") == "codecov" and \
+                    r["status"] == "completed":
+                found.setdefault(name, r)
+    if not found:
+        return {}
+
+    def title(r):
+        t = (r.get("output") or {}).get("title") or ""
+        if m := PATCH.fullmatch(t):
+            t = f"{m[1]} (target {m[2]})"
+        elif m := PROJECT.fullmatch(t):
+            t = f"{m[1]} ({m[2]} vs {m[3]})"
+        elif not CODECOV_TITLE.fullmatch(t):
+            t = code(t)
+        return t + GLYPH.get(r.get("conclusion"), "")
+    parts = [f"{name.split('/')[1]} {title(r)}"
+             for name, r in sorted(found.items())]
+    key = " · ".join(parts)
+    url = next(iter(found.values())).get("details_url") or ""
+    link = (f" · [Codecov report]({url})" if CODECOV_URL.fullmatch(url)
+            else "")
+    return {"notes": {"Coverage": (key, key + link)}}
+
+
+def pulls_of(gh, sha: str) -> list:
+    """The open pull requests whose head is sha: a check run on a fork's
+    commit does not name them, and another fork's can share the commit."""
+    return [p for p in gh.all("pulls") if p["head"]["sha"] == sha]
+
+
+def main(argv=None) -> int:
+    step = (argv or sys.argv[1:] or [""])[0]
+    if step not in ("push", "macos", "codecov"):
+        raise SystemExit("usage: status.py push|macos|codecov")
+    env = os.environ
+    with open(env["GITHUB_EVENT_PATH"]) as fh:
+        event = json.load(fh)
+    # The repository's own settings: a mistake there fails loudly.
+    show = {s.strip() for s in env.get("SHOW", "").split(",") if s.strip()}
+    if show - SHOW:
+        raise SystemExit(f"error: show {', '.join(sorted(show - SHOW))}: "
+                         f"not one of {', '.join(sorted(SHOW))}")
+    history = env.get("HISTORY") or "details"
+    if history not in status_comment.HISTORY:
+        raise SystemExit(f"error: history {history!r} is not one of "
+                         f"{', '.join(status_comment.HISTORY)}")
+    repo = env.get("LINKED_REPO", "")
+    if repo and not REPO.fullmatch(repo):
+        raise SystemExit(f"error: linked-repo {repo!r} is not owner/name")
+    if step != "push" and step not in show:
+        return 0
+    # The job runs on Linux; Windows, where the tests also run, has no
+    # SIGALRM, and no bound then.
+    bounded = hasattr(signal, "SIGALRM")
+    if bounded:
+        signal.signal(signal.SIGALRM, out_of_time)
+        signal.alarm(BUDGET[step])
+    try:
+        record(GitHub(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"]), env,
+               event, step, show, history)
+    except OutOfTime as e:
+        print(f"::warning title=ci-status::no {step} note ({e})")
+    finally:
+        if bounded:
+            signal.alarm(0)
+    return 0
+
+
+def record(gh, env, event: dict, step: str, show: set, history: str):
+    if step == "codecov":
+        sha = event["check_run"]["head_sha"]
+        prs = best_effort("Codecov", pulls_of, gh, sha) or []
+    else:
+        prs = [event["pull_request"]] if "pull_request" in event else []
+        sha = prs[0]["head"]["sha"] if prs else ""
+    if not prs:
+        print("::notice title=ci-status::no pull request to note this on")
+        return
+    if step == "push":
+        got = dict(push(gh, env, event, show), push=True)
+    elif step == "macos":
+        got = best_effort("macOS", macos, gh, sha)
+    else:
+        got = best_effort("Codecov", codecov, gh, sha)
+    if not got:
+        return
+    for pr in prs:
+        best_effort("status comment", status_comment.update, gh, pr["number"],
+                    lambda data: status_comment.record(data, sha, **got),
+                    history,
+                    # Made on the first push, before most other comments.
+                    step == "push")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

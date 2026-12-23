@@ -20,7 +20,11 @@ enforced here:
 
 A fork can still put any finding it likes on its own pull request.
 
-Usage: post.py --review review.json [--max-comments N]
+With --status, the result also goes into the status comment that
+ci-status.yml keeps on the pull request (docs/ci-status.md), if there is
+one, when it differs from the last one there.
+
+Usage: post.py --review review.json [--max-comments N] [--status]
 Reads GITHUB_TOKEN and GITHUB_REPOSITORY, and the triggering run's
 RUN_EVENT, HEAD_SHA, HEAD_REPO and HEAD_BRANCH; writes the summary to
 GITHUB_STEP_SUMMARY.
@@ -32,19 +36,18 @@ import os
 import re
 import secrets
 import sys
-import unicodedata
 import urllib.error
-import urllib.request
+from pathlib import Path
 
-API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-# Who github.token's comments are by.
-BOT = "github-actions[bot]"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+from gh_rest import BOT, GitHub, code, escape, hidden  # noqa: E402
+import status_comment  # noqa: E402
+
 MAX_REVIEW = 16 << 20
 # GitHub takes 65536 characters in a body; sizes are counted in UTF-8 bytes,
 # never fewer, with room left for a closing line.
 MAX_BODY = 65000
 RESERVE = 1000
-MAX_TEXT = 1000       # characters of one message or note
 MAX_NOTES = 10
 MAX_LISTED = 20       # summary items per list
 
@@ -58,24 +61,6 @@ VERSION = re.compile(r"[\w.+~-]{1,64}", re.ASCII)
 
 def size(text: str) -> int:
     return len(text.encode())
-
-
-def hidden(c: str) -> bool:
-    """Control and format characters: bidi overrides, zero-width ones."""
-    return unicodedata.category(c) in ("Cc", "Cf")
-
-
-def code(text: str) -> str:
-    """text as one inline code span: no mention, link or markup survives."""
-    text = " ".join(text.split())  # a blank line would end the span
-    text = "".join(c for c in text if not hidden(c))
-    if len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT] + "…"
-    # Longer runs say nothing three backticks do not, and the fence is then
-    # at most four.
-    text = re.sub("`{4,}", "```", text)
-    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
-    return f"{fence} {text} {fence}"
 
 
 def comment(f: dict) -> dict:
@@ -167,6 +152,17 @@ def summary(review: dict, outside: list, counts: dict, posted: int,
     return text
 
 
+def status_text(changed: int, outside: int, unchecked: int) -> str:
+    """The counts as the status comment shows them: zeros left out."""
+    def n(k, what):
+        return f"{k} {what}{'s' * (k != 1)}"
+    text = (f"⚠️ {n(changed, 'finding')}" if changed else "no findings") + \
+        " on changed lines"
+    more = [f"{outside} elsewhere"] * bool(outside) + \
+        [f"{n(unchecked, 'file')} not analysed"] * bool(unchecked)
+    return text + (f" ({', '.join(more)})" if more else "")
+
+
 def plain(p: str) -> bool:
     """A repository-relative path that needs no quoting anywhere."""
     return bool(len(p) <= 1024 and PATH.fullmatch(p)
@@ -230,39 +226,11 @@ def validate(review: dict) -> tuple[dict, list[str]]:
     return review, skipped
 
 
-class GitHub:
-    def __init__(self, repo: str, token: str):
-        self.repo, self.token = repo, token
-
-    def call(self, method: str, path: str, body=None):
-        req = urllib.request.Request(
-            f"{API}/repos/{self.repo}/{path}", method=method,
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read() or b"null")
-
-    def all(self, path: str) -> list:
-        out, page = [], 1
-        while True:
-            got = self.call("GET", f"{path}?per_page=100&page={page}")
-            out += got
-            if len(got) < 100:
-                return out
-            page += 1
-
-
-def escape(text: str) -> str:
-    """text as a workflow command's message."""
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-
-
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--review", required=True)
     ap.add_argument("--max-comments", type=int, default=25)
+    ap.add_argument("--status", action="store_true")
     a = ap.parse_args(argv)
     env = os.environ
     if env.get("RUN_EVENT") != "pull_request":
@@ -348,6 +316,16 @@ def main(argv=None) -> int:
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(text + "\n")
+    if a.status:
+        note = (counts["total"], len(outside), len(review["unchecked"]))
+        try:
+            status_comment.update(gh, pr, lambda data: status_comment.record(
+                data, run[2], notes={"clang-tidy": ("%d/%d/%d" % note,
+                                                    status_text(*note))},
+                default={"clang-tidy": "0/0/0"}))
+        except Exception as e:  # noqa: BLE001 -- the review is posted.
+            print("::warning title=clang-tidy-review::no status note "
+                  f"({type(e).__name__})")
     return 0
 
 
