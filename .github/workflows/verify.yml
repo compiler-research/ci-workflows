@@ -494,6 +494,10 @@ jobs:
         shell: bash
         working-directory: actions/setup-clang-tidy
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/clang-tidy-review unit tests
+        shell: bash
+        working-directory: actions/clang-tidy-review
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: bin/ CLI tests
         shell: bash
         working-directory: bin

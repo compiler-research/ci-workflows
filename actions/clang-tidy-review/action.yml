@@ -1,0 +1,46 @@
+name: 'clang-tidy review'
+description: >-
+  Run clang-tidy on the lines a pull request changes and upload the findings
+  as the artifact clang-tidy-review, for actions/clang-tidy-review/post to
+  turn into a review from a workflow_run job. Runs on the runner with the
+  clang-tidy setup-clang-tidy installed. Fails when clang-tidy crashed, a
+  changed file could not be parsed or its .clang-tidy could not be read. See
+  docs/clang-tidy-review.md.
+
+inputs:
+  build-dir:
+    description: 'Directory holding compile_commands.json.'
+    default: 'build'
+  exclude:
+    description: 'Comma-separated globs of repository paths not to analyse.'
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Review
+      shell: bash
+      env:
+        BUILD_DIR: ${{ inputs.build-dir }}
+        EXCLUDE: ${{ inputs.exclude }}
+        BASE: ${{ github.event.pull_request.base.sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        if [[ ! -x "${CLANG_TIDY_VENV:-}/bin/python" ]]; then
+          echo "::error title=clang-tidy-review::no CLANG_TIDY_VENV;" \
+               "run setup-clang-tidy first"
+          exit 1
+        fi
+        "${CLANG_TIDY_VENV}/bin/python" "${GITHUB_ACTION_PATH}/review.py" \
+          --build-dir "${BUILD_DIR}" --base "${BASE}" --head-sha "${HEAD_SHA}" \
+          --pr "${PR}" --exclude "${EXCLUDE}" \
+          --out "${RUNNER_TEMP}/clang-tidy-review"
+
+    - name: Upload the review
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: clang-tidy-review
+        path: ${{ runner.temp }}/clang-tidy-review
+        overwrite: true
