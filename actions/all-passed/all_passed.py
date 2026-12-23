@@ -131,6 +131,9 @@ def main() -> int:
         print(line)
     for line in problems:
         print(f"::error::{line}")
+    # "Re-run failed jobs" would reuse the pick that sent it where no runner came.
+    if any(unstarted(j) and "macos" in str(j.get("labels")).lower() for j in jobs):
+        print('::notice::a macOS job got no runner: use "Re-run all jobs"')
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
         with open(summary, "a", encoding="utf-8") as f:

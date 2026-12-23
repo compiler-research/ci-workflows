@@ -22,7 +22,10 @@ jobs:
     # os: macos-26 in the matrix: setup-llvm and cache keys go by it.
 ```
 
-For the reusable `cppjit.yml`, pass the output as `runs-on:`.
+For the reusable `cppjit.yml`, pass the output as `runs-on:`. Without
+`actions: read` the whole run fails at startup. `with: force: true` sends
+the jobs to the Mac whenever the guards in the first two rows allow it, for
+a smoke run.
 
 ## Decision
 
@@ -41,10 +44,14 @@ First match wins; the reason is in the job's log.
 ## Limits
 
 - A job waiting for a runner cannot be moved, and `timeout-minutes` does
-  not count the wait: a job sent to a Mac that just went off waits for it
-  until the queued heartbeat or the job itself makes the next picks go to
-  `macos-26`.
-- Picks made at the same moment cannot see each other; a burst can queue a
-  few jobs on the Mac.
+  not count the wait. Until a Mac that just went off has a heartbeat
+  queued, picks can send jobs to it; they wait until cancelled.
+- "Re-run failed jobs" reuses the old pick; after an outage use "Re-run
+  all jobs".
+- A running Mac job does not count as busy, and picks made at the same
+  moment cannot see each other: a burst can queue an hour of serial work
+  on the Mac.
+- GitHub pauses the heartbeat's schedule after 60 days without activity in
+  ci-workflows; then picks stay on `macos-26` after 24 hours.
 - Only CppInterOp, cppjit, xeus-cpp and ci-workflows are counted.
 - Wheels and other shipped builds should stay on GitHub's runners.

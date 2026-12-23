@@ -112,15 +112,19 @@ def run(i, status="completed", updated=60, conclusion="failure"):
             "updated_at": stamp(updated)}
 
 
-def fake_api(runs, jobs_by_run, heartbeat_ago=300, fail=()):
-    """\\p runs maps a repo to its runs; \\p jobs_by_run maps run ids to jobs.
-    Paths containing an entry of \\p fail answer with an error."""
+def fake_api(runs, jobs_by_run, heartbeat_ago=300, fail=(), heartbeats=()):
+    """\\p runs maps a repo to its runs; \\p jobs_by_run maps run ids to jobs;
+    \\p heartbeats are the unfinished heartbeat runs. Paths containing an
+    entry of \\p fail answer with an error."""
     calls = []
 
     def fetch(path):
         calls.append(path)
         if any(f in path for f in fail):
             raise subprocess.CalledProcessError(1, ["gh", "api", path])
+        if "mac-heartbeat.yml" in path and "status=success" not in path:
+            return {"workflow_runs": [r for r in heartbeats
+                                      if path.endswith(r["status"])]}
         if "mac-heartbeat.yml" in path:
             listed = [] if heartbeat_ago is None else [
                 run(9, updated=heartbeat_ago, conclusion="success")]
@@ -170,9 +174,10 @@ class MainTests(unittest.TestCase):
         self.assertEqual(name, "runner")
         return json.loads(value), log.getvalue()
 
-    def saturated(self, **kw):
+    def saturated(self, jobs=None, **kw):
         return fake_api({CI: [run(1, "in_progress", 0)]},
-                        {1: [job(["macos-26"], waited=1860)]}, **kw)
+                        {1: [job(["macos-26"], waited=1860)], **(jobs or {})},
+                        **kw)
 
     def test_reads_unfinished_and_recent_unsuccessful_runs(self):
         # A run that GitHub lists as in progress can hold the queued job; a
@@ -189,6 +194,29 @@ class MainTests(unittest.TestCase):
         self.assertIn("1800s", log)
         jobs = sorted(c.split("/")[-2] for c in calls if "/jobs" in c)
         self.assertEqual(jobs, ["1", "2"])
+
+    def test_offline_mac_seen_beyond_the_latest_runs(self):
+        # The heartbeat's queued run is not among the runs listed for
+        # ci-workflows, but its job still makes the Mac count as taken.
+        fetch, calls = self.saturated(heartbeats=[run(8, "queued")],
+                                      jobs={8: [job(SELF_HOSTED, waited=600)]})
+        runner, log = self.run_main(fetch)
+        self.assertEqual(runner, HOSTED)
+        self.assertIn("taken (a job waits 600s)", log)
+        self.assertIn("repos/compiler-research/ci-workflows/actions/runs/8/"
+                      "jobs?per_page=100", calls)
+
+    def test_force(self):
+        with mock.patch.dict(os.environ, {"FORCE": "true"}):
+            fetch, calls = fake_api({}, {})
+            runner, log = self.run_main(fetch, pr_event("MEMBER"))
+            self.assertEqual(runner, SELF_HOSTED)
+            self.assertEqual(calls, [])
+            self.assertIn("author_association: MEMBER", log)
+            # Still not for outsiders, nor outside the organization.
+            self.assertEqual(self.run_main(fetch, pr_event("NONE"))[0], HOSTED)
+            with mock.patch.dict(os.environ, {"GITHUB_REPOSITORY_OWNER": "x"}):
+                self.assertEqual(self.run_main(fetch)[0], HOSTED)
 
     def test_any_api_failure_falls_back_to_hosted(self):
         for fail in ("repos/", JIT, "/jobs", "mac-heartbeat"):
@@ -225,6 +253,7 @@ class MainTests(unittest.TestCase):
             runner, log = self.run_main(fetch, pr_event(association))
             self.assertEqual(runner, HOSTED, association)
             self.assertIn("someone", log)
+            self.assertIn(f"author_association: {association}", log)
             self.assertEqual(calls, [])
 
     def test_fork_repository_stays_hosted(self):

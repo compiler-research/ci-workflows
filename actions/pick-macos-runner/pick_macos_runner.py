@@ -39,8 +39,10 @@ HEARTBEAT_AGE = timedelta(hours=24)
 # Only this organization's repositories can use its self-hosted Mac; CI in
 # a contributor's fork would wait for it forever.
 ORG = "compiler-research"
-# Users who can push to the repository; other pull requests run fork code,
-# which stays off the Mac, whose state persists between jobs.
+# Organization members and repository collaborators. Neither implies write
+# access: a MEMBER may have none, a COLLABORATOR may have read or triage.
+# Other pull requests run fork code, which stays off the Mac, whose state
+# persists between jobs.
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 
 # Each call is bounded, and so are all of them together: the jobs this one
@@ -98,7 +100,7 @@ def longest_waits(jobs: list[dict], now: datetime) -> dict[str, float]:
 
 
 def untrusted(event: dict) -> str | None:
-    """Who opened the pull request in \\p event, if they cannot push."""
+    """Who opened the pull request in \\p event, if not TRUSTED."""
     pr = event.get("pull_request")
     if pr and pr.get("author_association") not in TRUSTED:
         return pr.get("user", {}).get("login", "?")
@@ -148,15 +150,21 @@ def waiting(run: dict, now: datetime) -> bool:
 
 def recent_jobs(fetch, now: datetime) -> list[dict]:
     """The jobs of the \\c waiting runs among the latest 100 of each
-    repository. Any failed call raises: a partial view is no answer."""
-    jobs = []
+    repository, and of the unfinished heartbeat runs, which show an offline
+    Mac however many runs came after them. Any failed call raises: a partial
+    view is no answer."""
+    runs = {}
     for repo in REPOS:
-        runs = fetch(f"repos/{repo}/actions/runs?per_page=100")
-        for run in runs["workflow_runs"]:
+        for run in fetch(f"repos/{repo}/actions/runs?per_page=100")[
+                "workflow_runs"]:
             if waiting(run, now):
-                jobs += fetch(f"repos/{repo}/actions/runs/{run['id']}/jobs"
-                              "?per_page=100")["jobs"]
-    return jobs
+                runs[run["id"]] = repo
+    for status in ("queued", "in_progress"):
+        for run in fetch(f"repos/{HEARTBEAT}/runs?status={status}")[
+                "workflow_runs"]:
+            runs[run["id"]] = HEARTBEAT.split("/actions/")[0]
+    return [job for i, repo in runs.items() for job in fetch(
+        f"repos/{repo}/actions/runs/{i}/jobs?per_page=100")["jobs"]]
 
 
 def heartbeat(fetch, now: datetime):
@@ -185,13 +193,18 @@ def read_event() -> dict:
 
 
 def pick(fetch, event: dict, now: datetime):
+    if "pull_request" in event:
+        print("author_association: "
+              f"{event['pull_request'].get('author_association')}")
     # Before the author check: in a fork its owner is OWNER.
     owner = os.environ.get("GITHUB_REPOSITORY_OWNER", "")
     if owner != ORG:
         return HOSTED, f"{owner or 'this owner'} cannot use {ORG}'s Mac"
     who = untrusted(event)
     if who:
-        return HOSTED, f"pull request by {who}, who cannot push here"
+        return HOSTED, f"pull request by {who}, not a member or collaborator"
+    if os.environ.get("FORCE") == "true":
+        return SELF_HOSTED, "forced"
     return decide(longest_waits(recent_jobs(fetch, now), now),
                   lambda: heartbeat(fetch, now))
 
