@@ -10,6 +10,12 @@ inputs:
   max-comments:
     description: 'Most inline comments to post in one review.'
     default: '25'
+  status:
+    description: >-
+      Exactly 'true' also notes the result in the status comment that
+      ci-status.yml keeps on the pull request, if there is one, when it
+      differs from the last one there; see docs/ci-status.md.
+    default: 'false'
 
 runs:
   using: composite
@@ -34,8 +40,10 @@ runs:
         HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         MAX_COMMENTS: ${{ inputs.max-comments }}
+        STATUS: ${{ inputs.status }}
       run: |
         set -euo pipefail
-        python3 "${GITHUB_ACTION_PATH}/../post.py" \
-          --review "${RUNNER_TEMP}/clang-tidy-review/review.json" \
-          --max-comments "${MAX_COMMENTS}"
+        args=(--review "${RUNNER_TEMP}/clang-tidy-review/review.json"
+              --max-comments "${MAX_COMMENTS}")
+        if [[ "${STATUS}" == true ]]; then args+=(--status); fi
+        python3 "${GITHUB_ACTION_PATH}/../post.py" "${args[@]}"

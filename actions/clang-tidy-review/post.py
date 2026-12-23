@@ -20,7 +20,11 @@ enforced here:
 
 A fork can still put any finding it likes on its own pull request.
 
-Usage: post.py --review review.json [--max-comments N]
+With --status, the result also goes into the status comment that
+ci-status.yml keeps on the pull request (docs/ci-status.md), if there is
+one, when it differs from the last one there.
+
+Usage: post.py --review review.json [--max-comments N] [--status]
 Reads GITHUB_TOKEN and GITHUB_REPOSITORY, and the triggering run's
 RUN_EVENT, HEAD_SHA, HEAD_REPO and HEAD_BRANCH; writes the summary to
 GITHUB_STEP_SUMMARY.
@@ -37,6 +41,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 from gh_rest import BOT, GitHub, code, escape, hidden  # noqa: E402
+import status_comment  # noqa: E402
 
 MAX_REVIEW = 16 << 20
 # GitHub takes 65536 characters in a body; sizes are counted in UTF-8 bytes,
@@ -147,6 +152,17 @@ def summary(review: dict, outside: list, counts: dict, posted: int,
     return text
 
 
+def status_text(changed: int, outside: int, unchecked: int) -> str:
+    """The counts as the status comment shows them: zeros left out."""
+    def n(k, what):
+        return f"{k} {what}{'s' * (k != 1)}"
+    text = (f"⚠️ {n(changed, 'finding')}" if changed else "no findings") + \
+        " on changed lines"
+    more = [f"{outside} elsewhere"] * bool(outside) + \
+        [f"{n(unchecked, 'file')} not analysed"] * bool(unchecked)
+    return text + (f" ({', '.join(more)})" if more else "")
+
+
 def plain(p: str) -> bool:
     """A repository-relative path that needs no quoting anywhere."""
     return bool(len(p) <= 1024 and PATH.fullmatch(p)
@@ -214,6 +230,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--review", required=True)
     ap.add_argument("--max-comments", type=int, default=25)
+    ap.add_argument("--status", action="store_true")
     a = ap.parse_args(argv)
     env = os.environ
     if env.get("RUN_EVENT") != "pull_request":
@@ -299,6 +316,16 @@ def main(argv=None) -> int:
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a") as fh:
             fh.write(text + "\n")
+    if a.status:
+        note = (counts["total"], len(outside), len(review["unchecked"]))
+        try:
+            status_comment.update(gh, pr, lambda data: status_comment.record(
+                data, run[2], notes={"clang-tidy": ("%d/%d/%d" % note,
+                                                    status_text(*note))},
+                default={"clang-tidy": "0/0/0"}))
+        except Exception as e:  # noqa: BLE001 -- the review is posted.
+            print("::warning title=clang-tidy-review::no status note "
+                  f"({type(e).__name__})")
     return 0
 
 

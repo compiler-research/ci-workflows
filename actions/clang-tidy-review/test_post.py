@@ -267,6 +267,42 @@ class TestMain(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("refused the summary too", out)
 
+    def status(self, r, update):
+        path = Path(self.dir.name) / "review.json"
+        path.write_text(json.dumps(r))
+        with mock.patch.object(post.status_comment, "update", update), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = post.main(["--review", str(path), "--status"])
+        return code, out.getvalue()
+
+    def test_status_notes_a_changed_result(self):
+        data = post.status_comment.empty()
+        news = []
+        update = lambda gh, pr, change: news.append(change(data))
+        self.status(review(finding(1, False)), update)
+        self.assertEqual(data["builds"][0]["notes"]["clang-tidy"]["text"],
+                         "no findings on changed lines (1 elsewhere)")
+        self.status(review(finding(1, False)), update)
+        self.status(review(), update)
+        self.assertEqual(news, [True, False, True])
+
+    def test_status_counts_one_in_the_singular(self):
+        data = post.status_comment.empty()
+        self.status(review(finding(1), unchecked=("lib/b.cpp",)),
+                    lambda gh, pr, change: change(data))
+        self.assertEqual(data["builds"][0]["notes"]["clang-tidy"]["text"],
+                         "⚠️ 1 finding on changed lines (1 file not analysed)")
+        self.assertEqual(post.status_text(2, 3, 2), "⚠️ 2 findings on changed "
+                         "lines (3 elsewhere, 2 files not analysed)")
+
+    def test_a_failed_status_note_is_a_warning(self):
+        def update(gh, pr, change):
+            raise urllib.error.URLError("down")
+        code, out = self.status(review(finding(1)), update)
+        self.assertEqual((code, len(self.posts)), (0, 1))
+        self.assertIn("::stop-commands::", out)
+        self.assertIn("no status note", out)
+
     @unittest.skipIf(os.name == "nt", "symbolic links need privileges")
     def test_a_link_is_not_followed(self):
         target = Path(self.dir.name) / "real.json"

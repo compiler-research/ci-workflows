@@ -99,6 +99,10 @@ jobs:
           max-comments: 10
 ```
 
+With `status: true` (exactly that), `post` also notes the result in the
+status comment that `ci-status.yml` keeps on the pull request, if there is
+one, when it differs from the last one there (`docs/ci-status.md`).
+
 ## Running it locally
 
 ```bash
