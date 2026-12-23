@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Records a pull request's build in its status comment.
 
-Runs in a pull_request_target job, whose token can write: it
+Runs in a pull_request_target or check_run job, whose token can write: it
 reads only GitHub's answers about the pull request and never runs its code.
 Branch names and anything else a pull request sets go into the comment in
 code spans and into git as plain arguments.
@@ -10,6 +10,7 @@ code spans and into git as plain arguments.
                     left out) and the linked branch, if any
   status.py macos   where this build's macOS jobs ran, once its runs have
                     picked
+  status.py codecov Codecov's patch and project results, on its check_run
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
@@ -36,7 +37,7 @@ import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import SHA, short  # noqa: E402
 
-SHOW = {"changes", "linked", "macos"}
+SHOW = {"changes", "linked", "macos", "codecov"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -51,7 +52,7 @@ POLL = 40
 GRACE = 60
 # What each step may take, however slowly GitHub or git answer: within the
 # job's timeout together, as a timed-out job fails a check.
-BUDGET = {"push": 360, "macos": WAIT + GRACE}
+BUDGET = {"push": 360, "macos": WAIT + GRACE, "codecov": 120}
 # Runs that wait for a maintainer's approval, or a deployment's, do nothing
 # meanwhile: no pick to wait for.
 STALLED = {"action_required", "waiting"}
@@ -60,6 +61,14 @@ STALLED = {"action_required", "waiting"}
 MAC_NOTICE = "macOS jobs go to the self-hosted Mac: "
 MAC_DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
             "docs/pick-macos-runner.md")
+CODECOV = ("codecov/patch", "codecov/project")
+# Codecov's report link, whole: a ")" or a space would end it early.
+CODECOV_URL = re.compile(r"https://app\.codecov\.io/[\w./?=&%-]*", re.ASCII)
+# What Codecov's titles look like, and what they say.
+CODECOV_TITLE = re.compile(r"[\w%.(),:+ -]{0,200}", re.ASCII)
+PATCH = re.compile(r"([\d.]+%) of diff hit \(target ([\d.]+%)\)")
+PROJECT = re.compile(r"([\d.]+%) \(([+-][\d.]+%)\) compared to ([0-9a-f]+)")
+GLYPH = {"success": " ✅", "failure": " ❌"}
 
 
 def merge_base(gh, base: str, sha: str):
@@ -249,10 +258,46 @@ def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
             "default": {"macOS": "hosted"}}
 
 
+def codecov(gh, sha: str) -> dict:
+    """Codecov's finished checks on sha, as one note."""
+    found = {}
+    for name in CODECOV:
+        for r in gh.call("GET", f"commits/{sha}/check-runs?check_name="
+                                f"{name}")["check_runs"]:
+            if (r.get("app") or {}).get("slug") == "codecov" and \
+                    r["status"] == "completed":
+                found.setdefault(name, r)
+    if not found:
+        return {}
+
+    def title(r):
+        t = (r.get("output") or {}).get("title") or ""
+        if m := PATCH.fullmatch(t):
+            t = f"{m[1]} (target {m[2]})"
+        elif m := PROJECT.fullmatch(t):
+            t = f"{m[1]} ({m[2]} vs {m[3]})"
+        elif not CODECOV_TITLE.fullmatch(t):
+            t = code(t)
+        return t + GLYPH.get(r.get("conclusion"), "")
+    parts = [f"{name.split('/')[1]} {title(r)}"
+             for name, r in sorted(found.items())]
+    key = " · ".join(parts)
+    url = next(iter(found.values())).get("details_url") or ""
+    link = (f" · [Codecov report]({url})" if CODECOV_URL.fullmatch(url)
+            else "")
+    return {"notes": {"Coverage": (key, key + link)}}
+
+
+def pulls_of(gh, sha: str) -> list:
+    """The open pull requests whose head is sha: a check run on a fork's
+    commit does not name them, and another fork's can share the commit."""
+    return [p for p in gh.all("pulls") if p["head"]["sha"] == sha]
+
+
 def main(argv=None) -> int:
     step = (argv or sys.argv[1:] or [""])[0]
-    if step not in ("push", "macos"):
-        raise SystemExit("usage: status.py push|macos")
+    if step not in ("push", "macos", "codecov"):
+        raise SystemExit("usage: status.py push|macos|codecov")
     env = os.environ
     with open(env["GITHUB_EVENT_PATH"]) as fh:
         event = json.load(fh)
@@ -288,21 +333,29 @@ def main(argv=None) -> int:
 
 
 def record(gh, env, event: dict, step: str, show: set, history: str):
-    pr = event.get("pull_request")
-    if not pr:
-        print("::notice title=ci-status::not a pull request's event")
+    if step == "codecov":
+        sha = event["check_run"]["head_sha"]
+        prs = best_effort("Codecov", pulls_of, gh, sha) or []
+    else:
+        prs = [event["pull_request"]] if "pull_request" in event else []
+        sha = prs[0]["head"]["sha"] if prs else ""
+    if not prs:
+        print("::notice title=ci-status::no pull request to note this on")
         return
-    sha = pr["head"]["sha"]
     if step == "push":
         got = dict(push(gh, env, event, show), push=True)
-    else:
+    elif step == "macos":
         got = best_effort("macOS", macos, gh, sha)
+    else:
+        got = best_effort("Codecov", codecov, gh, sha)
     if not got:
         return
-    best_effort("status comment", status_comment.update, gh, pr["number"],
-                lambda data: status_comment.record(data, sha, **got), history,
-                # Made on the first push, before most other comments.
-                step == "push")
+    for pr in prs:
+        best_effort("status comment", status_comment.update, gh, pr["number"],
+                    lambda data: status_comment.record(data, sha, **got),
+                    history,
+                    # Made on the first push, before most other comments.
+                    step == "push")
 
 
 if __name__ == "__main__":

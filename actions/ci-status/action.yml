@@ -1,16 +1,17 @@
 name: 'CI status comment'
 description: >-
-  Keep one comment on a pull request about how its CI ran: what changed since
-  the build before, with a rebase left out; the branch of the same name in
-  the author's fork of a linked repository; where the macOS jobs ran. For the
-  pull_request_target job of .github/workflows/ci-status.yml, which never
-  runs the pull request's code. See docs/ci-status.md.
+  Keep one comment on a pull request about how its CI ran: what changed
+  since the build before, with a rebase left out; the branch of the same
+  name in the author's fork of a linked repository; where the macOS jobs
+  ran; Codecov's results. For the pull_request_target and check_run job of
+  .github/workflows/ci-status.yml, which never runs the pull request's
+  code. See docs/ci-status.md.
 
 inputs:
   show:
     description: >-
-      What to report, comma-separated: changes, linked, macos.
-    default: 'changes,linked,macos'
+      What to report, comma-separated: changes, linked, macos, codecov.
+    default: 'changes,linked,macos,codecov'
   linked-repo:
     description: >-
       owner/name of the repository whose branch of the same name, in the
@@ -45,3 +46,12 @@ runs:
         SHOW: ${{ inputs.show }}
         HISTORY: ${{ inputs.history }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" macos
+
+    - name: Record Codecov's results
+      if: github.event_name == 'check_run'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        HISTORY: ${{ inputs.history }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" codecov

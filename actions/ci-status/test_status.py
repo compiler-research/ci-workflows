@@ -278,6 +278,64 @@ class TestMacos(unittest.TestCase):
                                     wait=3), ({}, 3))
 
 
+class TestCodecov(unittest.TestCase):
+    def check(self, name, title, app="codecov", status="completed",
+              conclusion="success"):
+        return {"name": name, "app": {"slug": app}, "status": status,
+                "conclusion": conclusion, "output": {"title": title},
+                "details_url": "https://app.codecov.io/gh/o/r/pull/7"}
+
+    def codecov(self, *checks):
+        gh = FakeGitHub({})
+        gh.call = lambda method, path, body=None: {"check_runs": [
+            c for c in checks if path.endswith(f"check_name={c['name']}")]}
+        return status.codecov(gh, NEW)
+
+    def test_patch_and_project(self):
+        got = self.codecov(
+            self.check("codecov/patch", "forged", app="github-actions"),
+            self.check("codecov/project",
+                       "90.63% (+1.16%) compared to f701427"),
+            self.check("codecov/patch", "59.61% of diff hit (target 89.46%)",
+                       conclusion="failure"))
+        key, text = got["notes"]["Coverage"]
+        self.assertEqual(key, "patch 59.61% (target 89.46%) ❌ · project "
+                              "90.63% (+1.16% vs f701427) ✅")
+        self.assertEqual(text, key + " · [Codecov report](https://app."
+                                     "codecov.io/gh/o/r/pull/7)")
+
+    def test_an_odd_title_or_link_is_not_trusted(self):
+        odd = dict(self.check("codecov/patch", "@x [y](z)", conclusion=None),
+                   details_url="https://evil.example/")
+        key, text = self.codecov(odd)["notes"]["Coverage"]
+        self.assertEqual(text, "patch ` @x [y](z) `")
+        # Codecov's own host, but a link that would end early.
+        odd["details_url"] = "https://app.codecov.io/x) [y](https://e"
+        self.assertEqual(self.codecov(odd)["notes"]["Coverage"][1],
+                         "patch ` @x [y](z) `")
+
+    def test_a_title_of_another_shape_is_kept(self):
+        got = self.codecov(self.check("codecov/project", "No report uploaded",
+                                      conclusion="neutral"))
+        self.assertEqual(got["notes"]["Coverage"][0],
+                         "project No report uploaded")
+
+    def test_nothing_finished(self):
+        self.assertEqual(self.codecov(self.check(
+            "codecov/patch", "x", status="in_progress")), {})
+
+    def test_the_pull_request_of_a_check_run(self):
+        other = dict(pr(), number=8, head={"sha": OLD, "ref": "x"})
+        gh = FakeGitHub({})
+        twin = dict(pr(), number=9)
+        gh.all = lambda path: [other, pr(), twin] if path == "pulls" else None
+        # Every open pull request with this head gets the note, a fork's
+        # copy of the commit included; one with another head does not.
+        self.assertEqual([p["number"] for p in status.pulls_of(gh, NEW)],
+                         [7, 9])
+        self.assertEqual(status.pulls_of(gh, BASE1), [])
+
+
 class TestMain(unittest.TestCase):
     def main(self, event, step="push", **env):
         with tempfile.NamedTemporaryFile("w", suffix=".json",
@@ -291,6 +349,26 @@ class TestMain(unittest.TestCase):
 
     def test_not_a_pull_request(self):
         self.assertEqual(self.main({})[0], 0)
+
+    def test_a_codecov_check_run_is_noted_on_its_pull_request(self):
+        seen = []
+        with mock.patch.object(status, "pulls_of",
+                               return_value=[pr(), dict(pr(), number=9)]), \
+                mock.patch.object(status, "codecov",
+                                  return_value={"notes": {}}) as cc, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, *a: seen.append(n)):
+            self.main({"check_run": {"head_sha": NEW}}, step="codecov",
+                      SHOW="codecov")
+            # Not asked for: nothing is looked up.
+            self.main({"check_run": {"head_sha": NEW}}, step="codecov",
+                      SHOW="changes")
+        cc.assert_called_once_with(mock.ANY, NEW)
+        self.assertEqual(seen, [7, 9])
+        with mock.patch.object(status, "pulls_of", return_value=[]):
+            code, out = self.main({"check_run": {"head_sha": NEW}},
+                                  step="codecov", SHOW="codecov")
+        self.assertIn("no pull request", out)
 
     def test_a_bad_history(self):
         with self.assertRaisesRegex(SystemExit, "history"):

@@ -19,6 +19,10 @@ when they change. Folded below, every push with the notes it brought:
   CppInterOp. `range-diff` leaves out merge commits, so a merge of the base
   into the branch shows only the commits around it. Run summaries last as
   long as the repository keeps its runs, 90 days by default.
+- **Coverage**: what Codecov's `codecov/patch` and `codecov/project` checks
+  say, with whether each passed and a link to the report, when they finish.
+  With `comment: false` in `.codecov.yml`, Codecov's own comment goes and
+  this line is the summary; the report has the per-file detail.
 - **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
   `status: true`: findings on changed lines first, the others only when
   there are any.
@@ -64,15 +68,15 @@ makes it again until it holds, and warns when it cannot.
 ## Why `pull_request_target`
 
 A pull request from a fork runs with a token that cannot comment. The job
-that writes the comment runs on `pull_request_target`, from the base
-branch's workflow, and never checks out or runs the pull request's code: it
-reads GitHub's answers about the pull request, and fetches its commits into
-a bare repository with hooks off for `range-diff`. Branch names, the pick's
-reason and anything else a pull request can set go into the comment in code
-spans, and into the range-diff summary inside a fence longer than any run
-of backticks in it. No note keeps an angle bracket and none is cut, so a
-note can neither forge the hidden block, carry HTML nor leave a code span
-open.
+that writes the comment runs on `pull_request_target`, or on Codecov's
+`check_run`, from the base branch's workflow, and never checks out or runs
+the pull request's code: it reads GitHub's answers about the pull request,
+and fetches its commits into a bare repository with hooks off for
+`range-diff`. Branch names, the pick's reason and anything else a pull
+request can set go into the comment in code spans, and into the range-diff
+summary inside a fence longer than any run of backticks in it. No note
+keeps an angle bracket and none is cut, so a note can neither forge the
+hidden block, carry HTML nor leave a code span open.
 
 Anyone's pull request triggers it, without approval. What a pull request
 can set (its branch name, its commits, its own `pick` job's notice) shapes
@@ -101,19 +105,31 @@ name: CI status
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+  # Codecov's checks; drop this without codecov in show.
+  check_run:
+    types: [completed]
 
 permissions: {}
 
 jobs:
   status:
-    # A newer push makes the older build's notes moot.
+    # Another app's check run starts a run that is skipped here.
+    if: >-
+      github.event_name == 'pull_request_target' ||
+      github.event.check_run.app.slug == 'codecov'
+    # A newer push makes the older build's notes moot. Codecov's check runs
+    # are never cancelled, each in a group of its own: GitHub files a run
+    # on check_run under the default branch's latest commit, which a
+    # cancelled one would show as cancelled.
     concurrency:
-      group: ci-status-${{ github.event.pull_request.number }}
-      cancel-in-progress: true
+      group: >-
+        ci-status-${{ github.event.pull_request.number ||
+        github.event.check_run.id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
     uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
     permissions:
       actions: read          # the build's runs and jobs
-      checks: read           # the pick job's notice
+      checks: read           # the pick job's notice, Codecov's checks
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
@@ -122,7 +138,7 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos` | what to look up |
+| `show` | `changes,linked,macos,codecov` | what to look up |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 

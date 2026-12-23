@@ -1,17 +1,18 @@
 name: CI status (reusable)
 
-# The job a repository's ci-status workflow calls on pull_request_target: it
-# keeps the pull request's status comment. It runs this repository's code
-# only, never the pull request's. See docs/ci-status.md.
+# The job a repository's ci-status workflow calls on pull_request_target and
+# on Codecov's check_run: it keeps the pull request's status comment. It
+# runs this repository's code only, never the pull request's. See
+# docs/ci-status.md.
 
 on:
   workflow_call:
     inputs:
       show:
         description: >-
-          What to report, comma-separated: changes, linked, macos.
+          What to report, comma-separated: changes, linked, macos, codecov.
         type: string
-        default: 'changes,linked,macos'
+        default: 'changes,linked,macos,codecov'
       linked-repo:
         description: >-
           owner/name of the repository tested with the branch of the same
@@ -33,7 +34,7 @@ jobs:
     permissions:
       actions: read          # the build's runs and jobs
       contents: read         # the merge bases
-      checks: read           # the pick job's notice
+      checks: read           # the pick job's notice, Codecov's checks
       pull-requests: write   # the comment
     steps:
       # The job holds a token that can write, so the action runs from the
