@@ -1,0 +1,24 @@
+name: 'Pick a macOS runner'
+description: >-
+  Send a run's macOS jobs to GitHub-hosted macOS, or to the organization's
+  self-hosted Mac while GitHub cannot place its macOS jobs.
+
+# Called from .github/workflows/pick-macos.yml, which the macOS jobs need;
+# see docs/pick-macos-runner.md. Needs `actions: read`.
+
+outputs:
+  runner:
+    description: >-
+      The runner as JSON, for `runs-on: fromJSON(...)`: "macos-26" or
+      ["self-hosted", "macOS", "ARM64"].
+    value: ${{ steps.pick.outputs.runner }}
+
+runs:
+  using: composite
+  steps:
+    - id: pick
+      name: Pick a macOS runner
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: python3 "$GITHUB_ACTION_PATH/pick_macos_runner.py"

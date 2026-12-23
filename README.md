@@ -337,6 +337,7 @@ actions/
   publish-recipe/      producer-side: build under ccache + tar/zstd + upload
   wake-on-lan/         send a magic packet to wake a self-hosted runner; no-op under act
   all-passed/          fail unless the jobs of a run passed, with opt-outs by job name or pattern: one check to require for auto-merge
+  pick-macos-runner/   send macOS jobs to the self-hosted Mac while GitHub cannot place them; see docs/pick-macos-runner.md
   observes-change/     revert a pull request's functional hunks and check that its touched lit, gtest or pytest tests fail without it; see docs/observes-change.md
   lib/                 python helpers: cache_io.py (scheme-aware probe/download/upload), llvm_build.py (shared LLVM build flow)
 
@@ -344,4 +345,6 @@ bin/recipe-cache       CLI wrapping the same scripts the actions use
 
 .github/workflows/
   publish-recipe.yml   workflow_dispatch + push-on-main publisher
+  pick-macos.yml       the job macOS jobs need: hosted macOS or the self-hosted Mac
+  mac-heartbeat.yml    hourly job on the self-hosted Mac; while it waits, pick-macos skips the Mac
 ```

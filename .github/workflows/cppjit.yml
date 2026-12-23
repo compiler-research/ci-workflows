@@ -31,9 +31,10 @@ on:
         type: string
         default: ''
         description: |
-          Labels of a self-hosted runner to run on instead of os, as a JSON
-          list, e.g. '["self-hosted", "macOS", "ARM64"]'. os then names the
-          runner image it stands in for, which setup-llvm goes by. Empty runs on os.
+          Runner to run on instead of os, as JSON: a list of labels, e.g.
+          '["self-hosted", "macOS", "ARM64"]', or a quoted name, as
+          actions/pick-macos-runner gives it. os then names the runner
+          image it stands in for, which setup-llvm goes by. Empty runs on os.
       llvm-version:
         type: string
         required: true
@@ -83,6 +84,11 @@ jobs:
     # A string input can't carry a list of labels, hence runs-on as JSON.
     runs-on: ${{ inputs.runs-on && fromJSON(inputs.runs-on) || inputs.os }}
     name: run
+    # A macOS job that hangs holds one of the few macOS runners the
+    # organization shares, hosted or the self-hosted Mac, for the six hours
+    # GitHub allows. These cells take minutes. A caller cannot set this on
+    # the job that calls a reusable workflow.
+    timeout-minutes: ${{ startsWith(inputs.os, 'macos') && 60 || 360 }}
     outputs:
       summary: ${{ steps.summary.outputs.line }}
     steps:
@@ -199,6 +205,6 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: result-${{ inputs.os }}${{ inputs.runs-on && '-self-hosted' || '' }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
+          name: result-${{ inputs.os }}${{ contains(inputs.runs-on, 'self-hosted') && '-self-hosted' || '' }}-llvm${{ inputs.llvm-version }}-py${{ inputs.python-version }}-cxx${{ inputs.cxx-standard }}${{ inputs.valgrind && '-vg' || '' }}${{ inputs.debug-python && '-dbg' || '' }}${{ inputs.llvm-flavor == 'cling' && '-cling' || '' }}
           path: ${{ github.workspace }}/pytest-summary.txt
           if-no-files-found: warn

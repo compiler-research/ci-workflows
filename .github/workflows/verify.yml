@@ -486,6 +486,10 @@ jobs:
         shell: bash
         working-directory: actions/observes-change
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/pick-macos-runner unit tests
+        shell: bash
+        working-directory: actions/pick-macos-runner
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: bin/ CLI tests
         shell: bash
         working-directory: bin
