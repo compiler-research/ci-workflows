@@ -490,6 +490,10 @@ jobs:
         shell: bash
         working-directory: actions/pick-macos-runner
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/setup-clang-tidy unit tests
+        shell: bash
+        working-directory: actions/setup-clang-tidy
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: bin/ CLI tests
         shell: bash
         working-directory: bin

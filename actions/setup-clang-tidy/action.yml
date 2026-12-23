@@ -1,14 +1,17 @@
 name: 'Setup clang-tidy build'
 description: |
-  Provisions a toolchain and produces the compilation database clang-tidy
-  needs, so a consumer's review step only has to review.
+  Provisions a toolchain, installs the clang-tidy release matching it, and
+  produces the compilation database clang-tidy needs, so a consumer's review
+  step only has to review.
 
-  Everything a compile command names has to sit under the workspace: the
-  review action runs in a container mounting only that, and rewrites paths
-  beneath `base_dir` to match. Hence the LLVM recipe flavor rather than
-  flavor=system, which symlinks the prefix at /usr/lib/llvm-NN.
+  clang-tidy comes from PyPI's static `clang-tidy` wheels, which carry
+  clang's resource headers (the CUDA wrappers among them), into a virtual
+  environment exported as CLANG_TIDY_VENV for actions/clang-tidy-review.
+  A review in a container that mounts only the workspace still works, as
+  the LLVM recipe flavor keeps the toolchain under it.
 
-  Requires cmake on the runner, as GitHub-hosted images provide.
+  Requires cmake and python3 on the runner, and for openmp apt, curl and,
+  unless it runs as root, sudo, as GitHub-hosted Ubuntu images provide.
 
 inputs:
   version:
@@ -32,8 +35,8 @@ inputs:
     default: 'false'
     description: |
       Add -fopenmp to the commands for sources that use OpenMP, so the code
-      behind _OPENMP is parsed rather than skipped. The review container
-      needs the libomp headers matching the clang-tidy that parses.
+      behind _OPENMP is parsed rather than skipped, with the omp.h of the
+      same LLVM release, installed from apt.llvm.org's libomp-NN-dev.
   source-dir:
     required: false
     default: '.'
@@ -52,6 +55,12 @@ inputs:
     required: false
     default: ''
     description: 'Extra arguments for the configure step.'
+  build-targets:
+    required: false
+    default: ''
+    description: |
+      Targets to build after configuring, for headers the sources include
+      that the build generates (tablegen output, say).
   build-on-miss:
     required: false
     default: 'false'
@@ -96,6 +105,68 @@ runs:
         build-on-miss: ${{ inputs.build-on-miss }}
         ref:           ${{ inputs.ref }}
 
+    # The wheels are per LLVM release, static, and bundle the resource
+    # headers, so the analysing clang-tidy is the release the project builds
+    # against wherever the runner image's LLVM is. PyYAML is for reading the
+    # fixes clang-tidy exports.
+    - name: Install clang-tidy ${{ inputs.version }}
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        venv="${RUNNER_TEMP}/clang-tidy-${VERSION}"
+        python3 -m venv "${venv}"
+        "${venv}/bin/pip" install --quiet --disable-pip-version-check \
+          "clang-tidy==${VERSION}.*" pyyaml
+        "${venv}/bin/clang-tidy" --version
+        echo "CLANG_TIDY_VENV=${venv}" >> "$GITHUB_ENV"
+
+    # Neither the wheel nor the recipe has omp.h, and the image's libomp-dev
+    # is its own release. Only the one source is refreshed, unless the
+    # install fails on an index that has gone stale.
+    - name: Install the libomp ${{ inputs.version }} headers
+      id: omp
+      if: inputs.openmp == 'true'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        sudo=()
+        [[ "$(id -u)" == 0 ]] || sudo=(sudo)
+        # A subshell: os-release sets VERSION too.
+        # shellcheck source=/dev/null
+        codename=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+        if [[ -z "${codename}" ]]; then
+          echo "::error title=setup-clang-tidy::no VERSION_CODENAME in /etc/os-release"
+          exit 1
+        fi
+        suite="llvm-toolchain-${codename}-${VERSION}"
+        list="/etc/apt/sources.list.d/${suite}.list"
+        keyring=/etc/apt/keyrings/apt.llvm.org.asc
+        "${sudo[@]}" install -d -m 0755 /etc/apt/keyrings
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+          "${sudo[@]}" tee "${keyring}" >/dev/null
+        echo "deb [signed-by=${keyring}] https://apt.llvm.org/${codename}/ ${suite} main" |
+          "${sudo[@]}" tee "${list}" >/dev/null
+        apt=("${sudo[@]}" apt-get -o DPkg::Lock::Timeout=120)
+        "${apt[@]}" update -qq -o Dir::Etc::sourcelist="${list}" \
+          -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+        pkg=("libomp-${VERSION}-dev")
+        if ! "${apt[@]}" install -y -qq --no-install-recommends "${pkg[@]}"; then
+          echo "::warning title=setup-clang-tidy::retrying after a full apt-get update"
+          "${apt[@]}" update -qq
+          "${apt[@]}" install -y -qq --no-install-recommends "${pkg[@]}"
+        fi
+        dir=$(dpkg -L "libomp-${VERSION}-dev" |
+              awk '/\/omp\.h$/ && !d { d = $0 } END { sub(/\/omp\.h$/, "", d); print d }')
+        if [[ ! -f "${dir}/omp.h" ]]; then
+          echo "::error title=setup-clang-tidy::libomp-${VERSION}-dev has no omp.h"
+          exit 1
+        fi
+        echo "include=${dir}" >> "$GITHUB_OUTPUT"
+
     - name: Configure
       id: configure
       shell: bash
@@ -122,6 +193,18 @@ runs:
               ${CMAKE_ARGS}
         echo "build-dir=${build}" >> "$GITHUB_OUTPUT"
 
+    - name: Build generated headers
+      if: inputs.build-targets != ''
+      shell: bash
+      env:
+        BUILD: ${{ steps.configure.outputs.build-dir }}
+        BUILD_TARGETS: ${{ inputs.build-targets }}
+      run: |
+        set -euo pipefail
+        read -ra targets <<< "${BUILD_TARGETS}"
+        cmake --build "${BUILD}" --parallel "$(getconf _NPROCESSORS_ONLN)" \
+              --target "${targets[@]}"
+
     # CMake emits nothing for a header, or for a language the project does
     # not compile itself -- which is every CUDA source here. Without these
     # clang-tidy reads them in the wrong language.
@@ -131,7 +214,7 @@ runs:
         BUILD: ${{ steps.configure.outputs.build-dir }}
         SOURCE_DIR: ${{ inputs.source-dir }}
         FORCE_INCLUDE: ${{ inputs.force-include }}
-        CLANG_TIDY_OPENMP: ${{ inputs.openmp == 'true' && '1' || '' }}
+        CLANG_TIDY_OPENMP: ${{ steps.omp.outputs.include }}
       run: |
         set -euo pipefail
         args=("${BUILD}" "${SOURCE_DIR}")
