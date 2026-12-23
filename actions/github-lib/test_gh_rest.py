@@ -80,6 +80,14 @@ class TestCall(unittest.TestCase):
             gh_rest.GitHub("o/r", "t").call("GET", "/repos/a/b/pulls")
         self.assertEqual(self.url, gh_rest.API + "/repos/a/b/pulls")
 
+    def test_all_pages_of_a_keyed_list(self):
+        pages = [{"jobs": list(range(100))}, {"jobs": [100]}]
+        gh = gh_rest.GitHub("o/r", "t")
+        with mock.patch.object(gh, "call", side_effect=pages) as call:
+            self.assertEqual(len(gh.all("runs/1/jobs", "jobs")), 101)
+        self.assertEqual(call.call_args_list[1].args[1],
+                         "runs/1/jobs?per_page=100&page=2")
+
 
 if __name__ == "__main__":
     unittest.main()

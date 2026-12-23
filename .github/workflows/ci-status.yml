@@ -9,9 +9,9 @@ on:
     inputs:
       show:
         description: >-
-          What to report, comma-separated: changes, linked.
+          What to report, comma-separated: changes, linked, macos.
         type: string
-        default: 'changes,linked'
+        default: 'changes,linked,macos'
       linked-repo:
         description: >-
           owner/name of the repository tested with the branch of the same
@@ -26,11 +26,14 @@ on:
 jobs:
   status:
     runs-on: ubuntu-latest
-    # A few calls and a range-diff, bounded to 6 minutes: a timed-out
-    # job would fail a check.
-    timeout-minutes: 10
+    # Its steps bound themselves, to 15 minutes at most, most of it waiting
+    # for the build's runs to pick their macOS runner: a timed-out job would
+    # fail a check.
+    timeout-minutes: 20
     permissions:
+      actions: read          # the build's runs and jobs
       contents: read         # the merge bases
+      checks: read           # the pick job's notice
       pull-requests: write   # the comment
     steps:
       # The job holds a token that can write, so the action runs from the

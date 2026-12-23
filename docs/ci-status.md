@@ -25,18 +25,26 @@ when they change. Folded below, every push with the notes it brought:
   naming it there links the two pull requests. When the branch goes, the
   note says the default branch is used again. A push to that branch is not
   a change of note.
+- **macOS**: where the push's macOS jobs went, from its runs' jobs named
+  `pick`, as `pick-macos.yml`'s is (`docs/pick-macos-runner.md`): the
+  self-hosted Mac, with the pick's reason, when a pick said so; GitHub's
+  runners otherwise, noted when it changes back ("back on GitHub-hosted
+  runners"). Until a pick has finished, the job waits up to 90 seconds for
+  runs that show late, and at most 8 minutes in all. A re-run is no
+  `pull_request_target` event, and a run that waits for approval has picked
+  nothing by then, so where their jobs went is not noted.
 
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
-slow start of Actions, can come first.
+slow start of Actions, can come first. The other notes only add to it.
 
 A note is recorded only when it differs from the last one of its kind, and
-not while a kind is still at its default (no linked branch). `show` decides
-what is looked up; a note recorded before a kind left `show` stays in the
-history. When the comment would outgrow GitHub's limit, the oldest builds
-go, with any note only they held. A note that cannot be had, because GitHub
-or git failed or did not answer in time, is left out with a warning;
-GitHub's busy answers are asked again once. Only a mistake in the
+not while a kind is still at its default (hosted macOS, no linked branch).
+`show` decides what is looked up; a note recorded before a kind left `show`
+stays in the history. When the comment would outgrow GitHub's limit, the
+oldest builds go, with any note only they held. A note that cannot be had,
+because GitHub or git failed or did not answer in time, is left out with a
+warning; GitHub's busy answers are asked again once. Only a mistake in the
 repository's own settings (`show`, `history`, `linked-repo`) fails the job,
 and a runner that cannot say which commit of ci-workflows to run.
 
@@ -55,17 +63,23 @@ A pull request from a fork runs with a token that cannot comment. The job
 that writes the comment runs on `pull_request_target`, from the base
 branch's workflow, and never checks out or runs the pull request's code: it
 reads GitHub's answers about the pull request, and fetches its commits into
-a bare repository with hooks off for `range-diff`. Branch names and
-anything else a pull request can set go into the comment in code spans, and
-into the range-diff summary inside a fence longer than any run of backticks
-in it. No note keeps an angle bracket and none is cut, so a note can
-neither forge the hidden block, carry HTML nor leave a code span open.
+a bare repository with hooks off for `range-diff`. Branch names, the pick's
+reason and anything else a pull request can set go into the comment in code
+spans, and into the range-diff summary inside a fence longer than any run
+of backticks in it. No note keeps an angle bracket and none is cut, so a
+note can neither forge the hidden block, carry HTML nor leave a code span
+open.
 
 Anyone's pull request triggers it, without approval. What a pull request
-can set (its branch name, its commits) shapes only its own comment and its
-own range-diff. Each push holds a runner for seconds and spends a few of
-the repository's API requests, 1000 an hour for its token, shared with
-every other workflow.
+can set (its branch name, its commits, its own `pick` job's notice) shapes
+only its own comment and its own range-diff. Each push holds a runner for
+as long as its builds' picks take, at most 15 minutes in all, the steps'
+bounds; about two minutes when none of its builds has a pick, as runs can
+show late. Leave `macos` out of `show` where no build calls
+`pick-macos.yml`. It spends a few dozen of the repository's API requests,
+1000 an hour for its token, shared with every other workflow; while Actions
+is slow, a poll every 40 seconds of the runs and of each run not yet
+decided brings that to about a hundred.
 
 The job holds a token that can write, so the caller pins `ci-status.yml` to
 a full SHA, and the workflow runs `actions/ci-status` from a checkout of
@@ -94,6 +108,8 @@ jobs:
       cancel-in-progress: true
     uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
     permissions:
+      actions: read          # the build's runs and jobs
+      checks: read           # the pick job's notice
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
@@ -102,7 +118,7 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked` | what to look up |
+| `show` | `changes,linked,macos` | what to look up |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 

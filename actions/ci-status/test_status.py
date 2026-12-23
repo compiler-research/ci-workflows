@@ -30,16 +30,33 @@ def missing(path):
     return urllib.error.HTTPError(path, 404, "Not Found", {}, io.BytesIO())
 
 
+class Seq:
+    """Answers given in turn, the last one from then on."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+
+    def next(self):
+        return self.answers.pop(0) if len(self.answers) > 1 \
+            else self.answers[0]
+
+
 class FakeGitHub:
-    """Answers GETs from a dict of path (query dropped) to a value or an
-    exception to raise."""
+    """Answers GETs from a dict of path (query dropped) to a value, an
+    exception to raise, or a Seq."""
 
     def __init__(self, routes):
         self.routes, self.paths = routes, []
 
+    def all(self, path, key=""):
+        got = self.call("GET", path)
+        return got[key] if key else got
+
     def call(self, method, path, body=None):
         self.paths.append(path)
         got = self.routes[path.split("?")[0]]
+        if isinstance(got, Seq):
+            got = got.next()
         if isinstance(got, Exception):
             raise got
         return got
@@ -170,6 +187,97 @@ class TestLinked(unittest.TestCase):
         self.assertIn("`` dev:@all/[x](y)` ``", text)
 
 
+class TestMacos(unittest.TestCase):
+    PICK = {"id": 8, "name": "pick-macos / pick", "status": "completed",
+            "conclusion": "success"}
+    RUNNING = dict(PICK, status="in_progress", conclusion=None)
+    BUILD = {"id": 9, "name": "build", "status": "queued"}
+    RUN = {"id": 5, "status": "in_progress"}
+
+    def gh(self, runs, jobs, annotations=()):
+        return FakeGitHub({
+            "actions/runs": Seq(*({"workflow_runs": r} for r in runs)),
+            "actions/runs/5/jobs": Seq(*({"jobs": j} for j in jobs)),
+            "check-runs/8/annotations": list(annotations)})
+
+    def macos(self, gh, wait=100, appear=50):
+        """status.macos with one second passing per poll; its answer and
+        how many polls it waited."""
+        sleeps = []
+        with mock.patch.object(status.time, "monotonic",
+                               side_effect=lambda: len(sleeps)):
+            got = status.macos(gh, NEW, wait=wait, appear=appear, poll=1,
+                               sleep=sleeps.append)
+        return got, len(sleeps)
+
+    def test_waits_for_the_run_and_its_pick_then_reads_the_notice(self):
+        note = {"message": status.MAC_NOTICE + "hosted macOS waited 812s"}
+        got, waits = self.macos(self.gh(
+            [[], [self.RUN]], [[], [self.RUNNING], [self.PICK]], [note]))
+        # No run yet, then no jobs yet, then a pick still running.
+        self.assertEqual(waits, 3)
+        self.assertEqual(got["notes"]["macOS"], (
+            "mac", f"⚠️ ran on the [self-hosted Mac]({status.MAC_DOCS}), as "
+            "GitHub-hosted macOS was not placing jobs: ` hosted macOS waited "
+            "812s `"))
+
+    def test_a_pick_without_the_notice_means_hosted(self):
+        got, waits = self.macos(self.gh([[self.RUN]], [[self.PICK]],
+                                        [{"message": "other"}]))
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 0))
+
+    def test_a_pick_that_failed_says_nothing(self):
+        failed = dict(self.PICK, conclusion="cancelled")
+        self.assertEqual(self.macos(self.gh([[self.RUN]], [[failed]]))[0],
+                         {})
+
+    def test_without_a_pick_it_waits_for_late_runs(self):
+        # A run with no pick, then the run with one shows up late.
+        other = {"id": 6, "status": "in_progress"}
+        gh = self.gh([[other], [other], [other, self.RUN]], [[self.PICK]])
+        gh.routes["actions/runs/6/jobs"] = {"jobs": [self.BUILD]}
+        got, waits = self.macos(gh)
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 2))
+
+    def test_a_run_may_list_its_pick_late(self):
+        # Jobs, but not yet the pick it calls; then the pick.
+        jobs = [[self.BUILD], [self.BUILD, self.PICK]]
+        got, waits = self.macos(self.gh([[self.RUN]], jobs))
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 1))
+
+    def test_a_run_without_jobs_is_waited_for_past_appear(self):
+        got, waits = self.macos(self.gh([[self.RUN]], [[], [], [self.PICK]]),
+                                appear=1)
+        self.assertEqual((got["notes"]["macOS"][0], waits), ("hosted", 2))
+
+    def test_after_appear_a_run_without_a_pick_is_fetched_once(self):
+        other = {"id": 6, "status": "in_progress"}
+        gh = self.gh([[other, self.RUN]], [[self.RUNNING], [self.PICK]])
+        gh.routes["actions/runs/6/jobs"] = {"jobs": [self.BUILD]}
+        self.assertEqual(self.macos(gh, appear=0)[1], 1)
+        self.assertEqual(sum("runs/6/jobs" in p for p in gh.paths), 1)
+
+    def test_runs_that_say_nothing_end_after_appear(self):
+        stalled = dict(self.RUN, status="action_required")
+        for runs, jobs in [([self.RUN], [self.BUILD]), ([stalled], [])]:
+            self.assertEqual(self.macos(self.gh([runs], [jobs]), appear=3),
+                             ({}, 3), runs)
+        queued = dict(self.RUN, status="queued")
+        self.assertEqual(self.macos(self.gh([[queued]], [[self.BUILD]]),
+                                    wait=4), ({}, 4))
+
+    def test_the_notice_is_the_one_pick_macos_runner_gives(self):
+        # Reworded there, every Mac build would read as GitHub-hosted.
+        pick = Path(__file__).resolve().parent.parent / "pick-macos-runner"
+        self.assertIn("::notice::" + status.MAC_NOTICE,
+                      (pick / "pick_macos_runner.py").read_text())
+
+    def test_gives_up(self):
+        self.assertEqual(self.macos(self.gh([[]], [[]]), appear=2), ({}, 2))
+        self.assertEqual(self.macos(self.gh([[self.RUN]], [[self.RUNNING]]),
+                                    wait=3), ({}, 3))
+
+
 class TestMain(unittest.TestCase):
     def main(self, event, step="push", **env):
         with tempfile.NamedTemporaryFile("w", suffix=".json",
@@ -187,6 +295,40 @@ class TestMain(unittest.TestCase):
     def test_a_bad_history(self):
         with self.assertRaisesRegex(SystemExit, "history"):
             self.main({"pull_request": pr()}, HISTORY="all")
+
+    @unittest.skipUnless(hasattr(status.signal, "SIGALRM"), "no SIGALRM")
+    def test_a_stalled_macos_step_gives_up(self):
+        def stall(*args):
+            status.out_of_time(None, None)
+        with mock.patch.object(status, "macos", stall), \
+                mock.patch.object(status.signal, "alarm") as alarm, \
+                mock.patch.object(status.status_comment, "update"):
+            code, out = self.main({"pull_request": pr()}, step="macos",
+                                  SHOW="macos")
+        self.assertEqual(code, 0)
+        self.assertIn("no macos note (the step's time is up)", out)
+        self.assertEqual(alarm.call_args_list,
+                         [mock.call(status.WAIT + status.GRACE),
+                          mock.call(0)])
+
+    def test_a_step_that_finds_nothing_leaves_the_comment_alone(self):
+        with mock.patch.object(status, "macos", return_value={}), \
+                mock.patch.object(status.status_comment, "update") as update:
+            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+        update.assert_not_called()
+
+    def test_only_the_push_makes_the_comment(self):
+        got = {"notes": {"macOS": ("mac", "Mac")}}
+        with mock.patch.object(status, "macos", return_value=got), \
+                mock.patch.object(status.status_comment, "update") as update:
+            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+        self.assertIs(update.call_args.args[4], False)
+
+    def test_a_step_not_in_show_looks_nothing_up(self):
+        with mock.patch.object(status, "macos") as macos:
+            self.assertEqual(self.main({"pull_request": pr()}, step="macos",
+                                       SHOW="changes")[0], 0)
+        macos.assert_not_called()
 
     def test_a_bad_linked_repo(self):
         with self.assertRaisesRegex(SystemExit, "owner/name"):

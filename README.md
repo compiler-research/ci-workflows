@@ -340,7 +340,7 @@ actions/
   pick-macos-runner/   send macOS jobs to the self-hosted Mac while GitHub cannot place them; see docs/pick-macos-runner.md
   setup-clang-tidy/    provision the LLVM recipe, the matching clang-tidy wheel and a compilation database with CUDA/OpenMP commands
   clang-tidy-review/   run clang-tidy on a pull request's changed lines; post/ posts the review from a workflow_run job; see docs/clang-tidy-review.md
-  ci-status/           keep a pull request's status comment: changes per build without the rebase, linked branch; see docs/ci-status.md
+  ci-status/           keep a pull request's status comment: changes per build without the rebase, linked branch, macOS runner; see docs/ci-status.md
   observes-change/     revert a pull request's functional hunks and check that its touched lit, gtest or pytest tests fail without it; see docs/observes-change.md
   github-lib/          python helpers for actions that talk to GitHub: gh_rest.py (calls, escaping), status_comment.py (the status comment)
   lib/                 python helpers: cache_io.py (scheme-aware probe/download/upload), llvm_build.py (shared LLVM build flow)

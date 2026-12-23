@@ -86,10 +86,12 @@ class GitHub:
             time.sleep(wait)
             return self.call(method, path, body, retry=False)
 
-    def all(self, path: str) -> list:
+    def all(self, path: str, key: str = "") -> list:
+        """Every page of a list, or of the list under \\p key."""
         out, page = [], 1
         while True:
             got = self.call("GET", f"{path}?per_page=100&page={page}")
+            got = got[key] if key else got
             out += got
             if len(got) < 100:
                 return out

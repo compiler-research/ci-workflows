@@ -8,6 +8,8 @@ code spans and into git as plain arguments.
 
   status.py push    what changed since the build before (with the rebase
                     left out) and the linked branch, if any
+  status.py macos   where this build's macOS jobs ran, once its runs have
+                    picked
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
@@ -24,6 +26,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 from pathlib import Path
@@ -33,14 +36,30 @@ import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import SHA, short  # noqa: E402
 
-SHOW = {"changes", "linked"}
+SHOW = {"changes", "linked", "macos"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
 GIT_TIMEOUT = 120
+# The build's runs are created with this job; give them this long to show.
+APPEAR = 90
+# How long to wait for their picks, and how often to look: at most
+# WAIT / POLL rounds of one call for the runs and one per unfinished run.
+WAIT = 480
+POLL = 40
+# And past WAIT, for the last round's calls, before the step gives up.
+GRACE = 60
 # What each step may take, however slowly GitHub or git answer: within the
-# job's timeout, as a timed-out job fails a check.
-BUDGET = {"push": 360}
+# job's timeout together, as a timed-out job fails a check.
+BUDGET = {"push": 360, "macos": WAIT + GRACE}
+# Runs that wait for a maintainer's approval, or a deployment's, do nothing
+# meanwhile: no pick to wait for.
+STALLED = {"action_required", "waiting"}
+# What pick-macos-runner says when it sends the macOS jobs to the Mac; when
+# it does not, they went to GitHub's runners.
+MAC_NOTICE = "macOS jobs go to the self-hosted Mac: "
+MAC_DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
+            "docs/pick-macos-runner.md")
 
 
 def merge_base(gh, base: str, sha: str):
@@ -174,10 +193,66 @@ def push(gh, env, event: dict, show: set) -> dict:
             "default": {"Built with": "none"}}
 
 
+def picked(job: dict) -> bool:
+    """pick-macos.yml's job, as a caller's job names it."""
+    return job["name"] == "pick" or job["name"].endswith(" / pick")
+
+
+def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
+          sleep=time.sleep) -> dict:
+    """Where build sha's macOS jobs went, from its runs' picks: the Mac if a
+    pick said so, else GitHub's runners. Waits for the runs to show and for
+    their picks to finish. Until a pick has finished, the wait lasts at
+    least \\p appear, as runs, and the jobs they call, show late when
+    Actions is slow; after that, a run seen to have no pick is not asked
+    again."""
+    start = time.monotonic()
+    done = {}   # run id -> its finished pick jobs, or [] for none
+    while True:
+        early = time.monotonic() - start < appear
+        runs = gh.call("GET", f"actions/runs?head_sha={sha}&event="
+                              "pull_request&per_page=100")["workflow_runs"]
+        pending = False
+        for run in runs:
+            if run["id"] in done:
+                continue
+            js = gh.all(f"actions/runs/{run['id']}/jobs", "jobs")
+            picks = [j for j in js if picked(j)]
+            if picks and all(j["status"] == "completed" for j in picks):
+                done[run["id"]] = picks
+            elif run["status"] in STALLED | {"completed"}:
+                done[run["id"]] = []
+            elif picks or not js:
+                pending = True
+            elif not early:
+                done[run["id"]] = []
+            # Else it may list a pick yet: asked again, waited for not.
+        waited = time.monotonic() - start
+        picks = [j for ps in done.values() for j in ps]
+        if waited >= wait or not pending and (picks or waited >= appear):
+            break
+        sleep(poll)
+    # A pick that did not finish cleanly said nothing worth repeating.
+    picks = [j for j in picks if j.get("conclusion") == "success"]
+    if not picks:
+        return {}
+    for j in picks:
+        for a in gh.all(f"check-runs/{j['id']}/annotations"):
+            msg = a.get("message") or ""
+            if msg.startswith(MAC_NOTICE):
+                return {"notes": {"macOS": (
+                    "mac", f"⚠️ ran on the [self-hosted Mac]({MAC_DOCS}), "
+                    "as GitHub-hosted macOS was not placing jobs: "
+                    f"{code(msg[len(MAC_NOTICE):])}")},
+                    "default": {"macOS": "hosted"}}
+    return {"notes": {"macOS": ("hosted", "back on GitHub-hosted runners")},
+            "default": {"macOS": "hosted"}}
+
+
 def main(argv=None) -> int:
     step = (argv or sys.argv[1:] or [""])[0]
-    if step != "push":
-        raise SystemExit("usage: status.py push")
+    if step not in ("push", "macos"):
+        raise SystemExit("usage: status.py push|macos")
     env = os.environ
     with open(env["GITHUB_EVENT_PATH"]) as fh:
         event = json.load(fh)
@@ -193,6 +268,8 @@ def main(argv=None) -> int:
     repo = env.get("LINKED_REPO", "")
     if repo and not REPO.fullmatch(repo):
         raise SystemExit(f"error: linked-repo {repo!r} is not owner/name")
+    if step != "push" and step not in show:
+        return 0
     # The job runs on Linux; Windows, where the tests also run, has no
     # SIGALRM, and no bound then.
     bounded = hasattr(signal, "SIGALRM")
@@ -201,7 +278,7 @@ def main(argv=None) -> int:
         signal.alarm(BUDGET[step])
     try:
         record(GitHub(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"]), env,
-               event, show, history)
+               event, step, show, history)
     except OutOfTime as e:
         print(f"::warning title=ci-status::no {step} note ({e})")
     finally:
@@ -210,17 +287,22 @@ def main(argv=None) -> int:
     return 0
 
 
-def record(gh, env, event: dict, show: set, history: str):
+def record(gh, env, event: dict, step: str, show: set, history: str):
     pr = event.get("pull_request")
     if not pr:
         print("::notice title=ci-status::not a pull request's event")
         return
     sha = pr["head"]["sha"]
-    got = dict(push(gh, env, event, show), push=True)
+    if step == "push":
+        got = dict(push(gh, env, event, show), push=True)
+    else:
+        got = best_effort("macOS", macos, gh, sha)
+    if not got:
+        return
     best_effort("status comment", status_comment.update, gh, pr["number"],
                 lambda data: status_comment.record(data, sha, **got), history,
                 # Made on the first push, before most other comments.
-                True)
+                step == "push")
 
 
 if __name__ == "__main__":
