@@ -124,7 +124,7 @@ class TestMultipleLanguages(unittest.TestCase):
         db = [{"file": "/p/b.cpp",
                "command": "/bin/clang++ -I/p -std=c++17 -c /p/b.cpp"}]
         added = alc.add_commands(db, self.root / "b", self.root,
-                                 {"CUDA_PATH": "/cuda", "CLANG_TIDY_OPENMP": "1"},
+                                 {"CUDA_PATH": "/cuda", "CLANG_TIDY_OPENMP": "/omp"},
                                  [])
         self.assertEqual(added, {"cuda": 1, "openmp": 1})
         entries = [e for e in db if e["file"].endswith("both.h")]
@@ -137,16 +137,17 @@ class TestMultipleLanguages(unittest.TestCase):
         db = [{"file": "/p/b.cpp",
                "command": "/bin/clang++ -c /p/b.cpp"}]
         alc.add_commands(db, self.root / "b", self.root,
-                         {"CLANG_TIDY_OPENMP": "1"}, [])
+                         {"CLANG_TIDY_OPENMP": "/omp"}, [])
         args = [e for e in db if e["file"].endswith("both.h")][0]["arguments"]
         self.assertIn("-fopenmp", args)
+        self.assertEqual(args[args.index("-idirafter") + 1], "/omp")
         self.assertNotIn("-xcuda", args)
 
     def test_a_header_without_a_language_flag_is_told_it_is_cxx(self):
         # clang reads a bare .h as C; without -xc++ every include fails.
         db = [{"file": "/p/b.cpp", "command": "/bin/clang++ -c /p/b.cpp"}]
         alc.add_commands(db, self.root / "b", self.root,
-                         {"CLANG_TIDY_OPENMP": "1"}, [])
+                         {"CLANG_TIDY_OPENMP": "/omp"}, [])
         args = [e for e in db if e["file"].endswith("both.h")][0]["arguments"]
         self.assertIn("-xc++", args)
 
@@ -165,7 +166,7 @@ class TestMultipleLanguages(unittest.TestCase):
         db = [{"file": "/p/b.cpp", "command": "/bin/clang++ -c /p/b.cpp"},
               {"file": src, "command": "/bin/clang++ -DFROM_CMAKE -c " + src}]
         added = alc.add_commands(db, self.root / "b", self.root,
-                                 {"CLANG_TIDY_OPENMP": "1"}, [])
+                                 {"CLANG_TIDY_OPENMP": "/omp"}, [])
         self.assertEqual(added["openmp"], 0)
         self.assertEqual([e for e in db if e["file"] == src][0]["command"],
                          "/bin/clang++ -DFROM_CMAKE -c " + src)
@@ -175,5 +176,5 @@ class TestMultipleLanguages(unittest.TestCase):
             '#include "own.h"\n#ifndef _OPENMP\nint serial();\n#endif\n')
         db = [{"file": "/p/b.cpp", "command": "/bin/clang++ -c /p/b.cpp"}]
         alc.add_commands(db, self.root / "b", self.root,
-                         {"CLANG_TIDY_OPENMP": "1"}, [])
+                         {"CLANG_TIDY_OPENMP": "/omp"}, [])
         self.assertEqual([e for e in db if e["file"].endswith("avoids.h")], [])

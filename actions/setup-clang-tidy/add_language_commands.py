@@ -62,10 +62,12 @@ LANGUAGES = {
                               r"|#\s*include\s*<omp\.h>"
                               r"|#\s*ifdef\s+_OPENMP"
                               r"|defined\s*\(\s*_OPENMP"),
+        # The directory holding omp.h: libomp's headers have to match the
+        # clang-tidy that parses, not the compiler the commands name. After
+        # every other include path, so it supplies omp.h and nothing the
+        # project's own paths or the resource headers already do.
         "env": "CLANG_TIDY_OPENMP",
-        # Needs the libomp headers matching the clang-tidy that parses, not
-        # the compiler the commands name.
-        "flags": lambda _: ["-fopenmp"],
+        "flags": lambda inc: ["-fopenmp", "-idirafter", inc],
     },
 }
 
