@@ -89,6 +89,11 @@ jobs:
     # GitHub allows. These cells take minutes. A caller cannot set this on
     # the job that calls a reusable workflow.
     timeout-minutes: ${{ startsWith(inputs.os, 'macos') && 60 || 360 }}
+    # The self-hosted Mac keeps what brew changes: no update, no upgrade of
+    # what is there. Brew alone reads these. A caller cannot set them either.
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_UPGRADE: 1
     outputs:
       summary: ${{ steps.summary.outputs.line }}
     steps:
