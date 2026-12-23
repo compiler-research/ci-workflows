@@ -1,0 +1,29 @@
+name: 'CI status comment'
+description: >-
+  Keep one comment on a pull request about how its CI ran: what changed since
+  the build before, with a rebase left out. For the pull_request_target job
+  of .github/workflows/ci-status.yml, which never runs the pull request's
+  code. See docs/ci-status.md.
+
+inputs:
+  show:
+    description: >-
+      What to report, comma-separated: changes.
+    default: 'changes'
+  history:
+    description: >-
+      'details': the latest notes and, folded, every build; 'none': the
+      latest notes alone.
+    default: 'details'
+
+runs:
+  using: composite
+  steps:
+    - name: Record the push
+      if: github.event_name == 'pull_request_target'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        HISTORY: ${{ inputs.history }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" push

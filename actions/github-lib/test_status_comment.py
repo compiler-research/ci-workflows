@@ -1,0 +1,300 @@
+"""Unit tests for status_comment."""
+
+import base64
+import contextlib
+import io
+import json
+import unittest
+from unittest import mock
+
+import status_comment as sc
+from gh_rest import BOT, code
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+
+
+class FakeGitHub:
+    """Issue comments of pull request 7; clobber() runs after each write.
+    With lag, the list of comments does not show the ones made here."""
+
+    repo = "o/r"
+
+    def __init__(self, comments=(), lag=False):
+        self.comments, self.writes, self.lag = list(comments), 0, lag
+        self.clobber = lambda: None
+
+    def all(self, path):
+        assert path == "issues/7/comments", path
+        return [c for c in self.comments if not (self.lag and c["id"] == 1)]
+
+    def call(self, method, path, body=None):
+        if method == "GET":
+            return next(c for c in self.comments
+                        if path == f"issues/comments/{c['id']}")
+        self.writes += 1
+        if method == "POST":
+            self.comments.append({"id": 1, "user": {"login": BOT},
+                                  "body": body["body"]})
+        else:
+            c = next(c for c in self.comments
+                     if path == f"issues/comments/{c['id']}")
+            c["body"] = body["body"]
+        self.clobber()
+        return {"id": 1}
+
+
+class TestRecord(unittest.TestCase):
+    def test_defaults_are_not_news(self):
+        d = sc.empty()
+        self.assertFalse(sc.record(d, A, notes={"macOS": ("hosted", "x")},
+                                   default={"macOS": "hosted"}))
+        self.assertEqual(d["builds"], [])
+
+    def test_a_note_is_recorded_once_and_again_when_it_changes(self):
+        d = sc.empty()
+        mac = {"macOS": ("mac", "Mac")}
+        self.assertTrue(sc.record(d, A, notes=mac))
+        self.assertFalse(sc.record(d, B, notes=mac))
+        self.assertTrue(sc.record(d, C, notes={"macOS": ("hosted", "h")},
+                                  default={"macOS": "hosted"}))
+        self.assertEqual([b["sha"] for b in d["builds"]], [C, A])
+
+    def test_changes_alone_make_a_build(self):
+        d = sc.empty()
+        self.assertTrue(sc.record(d, A, changes="[changes](u)"))
+        self.assertFalse(sc.record(d, A, changes="[other](u)"))
+        self.assertEqual(d["builds"][0]["changes"], "[changes](u)")
+
+    def test_a_push_is_a_build_even_without_news(self):
+        d = sc.empty()
+        self.assertTrue(sc.record(d, A, push=True))
+        self.assertFalse(sc.record(d, A, push=True))
+        self.assertTrue(sc.record(d, B, push=True))
+        self.assertEqual([b["sha"] for b in d["builds"]], [B, A])
+
+    def test_a_rerun_with_another_result_replaces_the_note(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"macOS": ("mac", "Mac")})
+        self.assertTrue(sc.record(d, A, notes={"macOS": ("hosted", "h")}))
+        self.assertEqual(d["builds"][0]["notes"]["macOS"]["key"], "hosted")
+
+
+class TestRender(unittest.TestCase):
+    def data(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"macOS": ("mac", "Mac"),
+                               "linked": ("l", "with cppjit")})
+        sc.record(d, B, changes="[changes since aaaaaaa](u)",
+                  notes={"macOS": ("hosted", "hosted")})
+        return d
+
+    def test_the_head_on_top_then_each_kind_in_order(self):
+        with mock.patch.object(sc, "now", return_value="2026-12-23T09:41Z"):
+            d = self.data()
+        with mock.patch.object(sc, "ORDER", ("macOS",)):
+            body = sc.render(d, "https://c")
+        top, folded = body.split("<details>")
+        self.assertIn("### CI for bbbbbbb\n<sub>Updated 2026-12-23 09:41 UTC"
+                      " · [all checks](https://c) · edited in place as results "
+                      "come in</sub>", top)
+        lines = [l for l in top.splitlines() if l.startswith("- ")]
+        # Changes first, then the known kinds in their order, then others;
+        # a note from an older build says which.
+        self.assertEqual(lines, [
+            "- **Changes:** [changes since aaaaaaa](u)",
+            "- **macOS:** hosted",
+            "- **linked:** with cppjit · _since aaaaaaa_"])
+        self.assertIn("<summary>History (2 pushes)</summary>", folded)
+        self.assertLess(folded.index("**bbbbbbb** · 12-23 09:41"),
+                        folded.index("**aaaaaaa**"))
+        self.assertIn("  - macOS: Mac", folded)
+
+    def test_no_notes_yet(self):
+        d = sc.empty()
+        sc.record(d, A, push=True)
+        self.assertIn("### CI for aaaaaaa", sc.render(d))
+        self.assertIn("\nNo notes yet.\n", sc.render(d))
+
+    def test_no_history(self):
+        self.assertNotIn("<details>",
+                         sc.render(dict(self.data(), history="none")))
+
+    def test_round_trip(self):
+        d = self.data()
+        self.assertEqual(sc.load(sc.render(d)), d)
+
+    def test_an_edit_keeps_the_history(self):
+        good = sc.render(self.data())
+        for edited in [good.replace("\n", "\r\n"), good.rstrip("\n"),
+                       good + "  \n\n"]:
+            self.assertEqual(sc.load(edited), self.data())
+
+    def test_a_comment_that_lost_its_block_is_left_alone(self):
+        good = sc.render(self.data())
+        for lost in ["", "no block", good.replace("ci-status-data:", "x:"),
+                     good + "text after it",
+                     "\n<!-- ci-status-data:!!! -->\n"]:
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertIsNone(sc.load(lost), lost[:40])
+            self.assertIn("leaving it alone", out.getvalue())
+
+    def test_a_bad_block_reads_as_empty(self):
+        d = self.data()
+        d["builds"][0]["sha"] = "not a sha"
+        notes = self.data()
+        notes["builds"][0]["notes"] = []
+        kind = self.data()
+        n = kind["builds"][0]["notes"]
+        n["<b>x</b>"] = n.pop("macOS")
+        blobs = [base64.b64encode(json.dumps(x).encode()).decode()
+                 for x in (notes, kind)]
+        for bad in [sc.render(d)] + [f"\n<!-- ci-status-data:{b} -->\n"
+                                     for b in blobs] + [
+                    "\n<!-- ci-status-data:"
+                    + base64.b64encode(b'{"version": 1}').decode() + " -->\n",
+                    "\n<!-- ci-status-data:"
+                    + base64.b64encode(b'[1]').decode() + " -->\n"] + [
+                    sc.render(dict(self.data(), version=v))
+                    for v in ("1", True, None)] + [
+                    sc.render(dict(self.data(), history="all"))]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(sc.load(bad), sc.empty())
+            self.assertIn("::warning", out.getvalue())
+
+    def test_a_newer_version_is_left_alone(self):
+        d = dict(self.data(), version=2)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIsNone(sc.load(sc.render(d)))
+        gh = FakeGitHub([{"id": 3, "user": {"login": BOT},
+                          "body": sc.render(d)}])
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            sc.update(gh, 7, lambda d: sc.record(d, C, changes="c"))
+        self.assertEqual(gh.writes, 0)
+        self.assertIn("version 2, which this code does not know",
+                      out.getvalue())
+
+    def test_a_long_note_is_replaced_not_cut(self):
+        # Cut, the code span would stay open and the mention go live.
+        text = "Mac: " + code("@admin [x](http://e) " + "<" * 2000)
+        d = sc.empty()
+        sc.record(d, A, notes={"macOS": ("mac", text)})
+        kept = d["builds"][0]["notes"]["macOS"]["text"]
+        self.assertTrue(kept.endswith("… `"), kept[-20:])
+        self.assertEqual(sc.clean("x" * (sc.MAX_NOTE + 1)), sc.TOO_LONG)
+
+    def test_text_read_back_cannot_break_out(self):
+        d = self.data()
+        d["builds"][0]["notes"]["macOS"]["text"] = "x -->\n<b>- **forged**"
+        blob = base64.b64encode(json.dumps(d).encode()).decode()
+        got = sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
+        self.assertEqual(got["builds"][0]["notes"]["macOS"]["text"],
+                         "x --&gt; &lt;b&gt;- **forged**")
+
+    def test_a_note_cannot_forge_the_hidden_block(self):
+        forged = sc.empty()
+        sc.record(forged, C, notes={"linked": ("x", "[click](http://e)")})
+        blob = sc.render(forged).rsplit("data:", 1)[1].split(" ")[0]
+        # Nested so that stripping the markers once would leave them.
+        d = sc.empty()
+        sc.record(d, A, notes={"macOS": (
+            "mac", f"<!<!---- ci-status-data:{blob} --->->")})
+        got = sc.load(sc.render(d))
+        self.assertEqual([b["sha"] for b in got["builds"]], [A])
+        self.assertNotIn("<!--", got["builds"][0]["notes"]["macOS"]["text"])
+
+    def test_fit_drops_the_oldest_builds(self):
+        d = sc.empty()
+        for i in range(50):
+            sc.record(d, f"{i:040x}", changes="x" * 1500)
+        body = sc.fit(d)
+        self.assertLessEqual(len(body), sc.MAX_BODY)
+        self.assertIn(", older ones dropped)</summary>", body)
+        self.assertLess(len(d["builds"]), 50)
+        self.assertEqual(d["builds"][0]["sha"], f"{49:040x}")
+
+
+class TestUpdate(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(sc.time, "sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def mac(self, sha=A):
+        return lambda d: sc.record(d, sha, notes={"macOS": ("mac", "Mac")})
+
+    def test_nothing_new_posts_nothing(self):
+        gh = FakeGitHub()
+        sc.update(gh, 7, lambda d: sc.record(d, A))
+        self.assertEqual(gh.comments, [])
+
+    def test_create_makes_the_comment_without_news(self):
+        gh = FakeGitHub()
+        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertIn("No notes yet.", gh.comments[0]["body"])
+        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertEqual(gh.writes, 1)
+
+    def test_a_comment_made_here_is_read_back_by_id(self):
+        gh = FakeGitHub(lag=True)
+        sc.update(gh, 7, lambda d: sc.record(d, A, push=True), create=True)
+        self.assertEqual(len(gh.comments), 1)
+
+    def test_only_create_makes_the_comment(self):
+        gh = FakeGitHub()
+        sc.update(gh, 7, self.mac())
+        self.assertEqual(gh.comments, [])
+
+    def test_the_style_is_set_by_whoever_says_so(self):
+        gh = FakeGitHub()
+        sc.update(gh, 7, lambda d: sc.record(d, A, push=True), "none",
+                  create=True)
+        self.assertNotIn("<details>", gh.comments[0]["body"])
+        # A writer that does not say keeps it.
+        sc.update(gh, 7, self.mac())
+        self.assertNotIn("<details>", gh.comments[0]["body"])
+        # Said again, it changes even without news.
+        sc.update(gh, 7, lambda d: False, "details")
+        self.assertIn("<details>", gh.comments[0]["body"])
+
+    def test_creates_then_edits_the_bot_comment(self):
+        other = {"id": 9, "user": {"login": "someone"}, "body": sc.MARKER}
+        gh = FakeGitHub([other])
+        sc.update(gh, 7, self.mac(), create=True)
+        self.assertEqual(len(gh.comments), 2)
+        gh.comments.reverse()   # the bot's first, as edits expect
+        sc.update(gh, 7, lambda d: sc.record(d, B, changes="c"))
+        self.assertEqual(len(gh.comments), 2)
+        self.assertEqual([b["sha"] for b in
+                          sc.load(gh.comments[0]["body"])["builds"]], [B, A])
+
+    def test_an_edit_lost_to_another_writer_is_made_again(self):
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT},
+                          "body": sc.render(sc.empty())}])
+        stale = gh.comments[0]["body"]
+        lost = [True]
+
+        def clobber():
+            if lost.pop() if lost else False:
+                gh.comments[0] = dict(gh.comments[0], body=stale)
+        gh.clobber = clobber
+        sc.update(gh, 7, self.mac())
+        self.assertEqual(gh.writes, 2)
+        self.assertEqual(sc.load(gh.comments[0]["body"])["builds"][0]["sha"],
+                         A)
+
+    def test_gives_up_with_a_warning(self):
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT},
+                          "body": sc.render(sc.empty())}])
+        stale = gh.comments[0]["body"]
+        gh.clobber = lambda: gh.comments.__setitem__(
+            0, dict(gh.comments[0], body=stale))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            sc.update(gh, 7, self.mac())
+        self.assertEqual(gh.writes, sc.ATTEMPTS)
+        self.assertIn("::warning", out.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

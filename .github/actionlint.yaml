@@ -1,0 +1,6 @@
+# actionlint does not know the job context's workflow_* properties yet
+# (rhysd/actionlint#707); ci-status.yml pins its action with them.
+paths:
+  .github/workflows/ci-status.yml:
+    ignore:
+      - 'property "workflow_(sha|repository)" is not defined in object type'

@@ -18,6 +18,7 @@ on:
       # touches only scripts/ runs no checks at all.
       - 'scripts/**'
       - '.github/workflows/**'
+      - '.github/actionlint.yaml'
 
 permissions:
   contents: read
@@ -501,6 +502,10 @@ jobs:
       - name: actions/clang-tidy-review unit tests
         shell: bash
         working-directory: actions/clang-tidy-review
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/ci-status unit tests
+        shell: bash
+        working-directory: actions/ci-status
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: bin/ CLI tests
         shell: bash

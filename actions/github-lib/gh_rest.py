@@ -1,7 +1,7 @@
 """GitHub REST calls and the escaping that text from a pull request needs
 before it goes into a comment or a workflow command.
 
-Used by actions/clang-tidy-review/post.py.
+Used by actions/clang-tidy-review/post.py and actions/ci-status.
 """
 
 import json

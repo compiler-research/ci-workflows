@@ -1,0 +1,100 @@
+# The CI status comment
+
+`.github/workflows/ci-status.yml` keeps one comment on a pull request about
+how its CI ran, edited in place: GitHub notifies no one of an edit. It
+names the commit it describes, when it was last updated, and links the pull
+request's checks, where pass and fail are. Below that come what the latest
+push changed and the latest note of each kind, in a fixed order; a note
+from an older push says which (_since 65ec81f_), as notes are recorded only
+when they change. Folded below, every push with the notes it brought:
+
+- **Changes**: a link to what changed since the push before. When the base
+  did not move, GitHub's comparison of the two heads. After a rebase, that
+  comparison would show everything the base gained, so the link goes to the
+  status run's summary instead, which holds `git range-diff` of the two
+  pushes' commits, each against its own base; the full comparison is linked
+  next to it ("rebased since c72d6cb: range-diff · full diff, base changes
+  included"). The fetch is anonymous, so this needs a public repository,
+  and takes commits and trees only: about 1.5 MB and a second for
+  CppInterOp. `range-diff` leaves out merge commits, so a merge of the base
+  into the branch shows only the commits around it. Run summaries last as
+  long as the repository keeps its runs, 90 days by default.
+
+The comment is made on the first push the job sees, usually before other
+comments; a bot that answers the opening of a pull request at once, or a
+slow start of Actions, can come first.
+
+A note is recorded only when it differs from the last one of its kind.
+`show` decides what is looked up; a note recorded before a kind left `show`
+stays in the history. When the comment would outgrow GitHub's limit, the
+oldest builds go, with any note only they held. A note that cannot be had,
+because GitHub or git failed or did not answer in time, is left out with a
+warning; GitHub's busy answers are asked again once. Only a mistake in the
+repository's own settings (`show`, `history`) fails the job, and a runner
+that cannot say which commit of ci-workflows to run.
+
+The history is kept in a hidden block in the comment, with a version and
+the `history` style the job last set. A writer that finds a version it does
+not know leaves the comment alone, so writers of different versions cannot
+undo each other; so does one that finds the block gone, as an edit can lose
+it. Deleting the comment starts it again at the next push. Several writers
+can edit the comment at once: GitHub cannot edit a comment conditionally,
+so each reads its edit back and makes it again until it holds, and warns
+when it cannot.
+
+## Why `pull_request_target`
+
+A pull request from a fork runs with a token that cannot comment. The job
+that writes the comment runs on `pull_request_target`, from the base
+branch's workflow, and never checks out or runs the pull request's code: it
+reads GitHub's answers about the pull request, and fetches its commits into
+a bare repository with hooks off for `range-diff`. Branch names and
+anything else a pull request can set go into the comment in code spans, and
+into the range-diff summary inside a fence longer than any run of backticks
+in it. No note keeps an angle bracket and none is cut, so a note can
+neither forge the hidden block, carry HTML nor leave a code span open.
+
+Anyone's pull request triggers it, without approval. What a pull request
+can set (its branch name, its commits) shapes only its own comment and its
+own range-diff. Each push holds a runner for seconds and spends a few of
+the repository's API requests, 1000 an hour for its token, shared with
+every other workflow.
+
+The job holds a token that can write, so the caller pins `ci-status.yml` to
+a full SHA, and the workflow runs `actions/ci-status` from a checkout of
+ci-workflows at that same commit, which `job.workflow_sha` gives: a `uses:`
+in it would name a ref of its own, which the caller's pin does not fix.
+Where that context is missing, as on GitHub Enterprise Server, the job
+fails rather than run another commit.
+
+## Workflows
+
+`.github/workflows/ci-status.yml` in the repository:
+
+```yaml
+name: CI status
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  status:
+    # A newer push makes the older build's notes moot.
+    concurrency:
+      group: ci-status-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
+    permissions:
+      contents: read         # the merge bases
+      pull-requests: write   # the comment
+```
+
+| Input | Default | |
+| --- | --- | --- |
+| `show` | `changes` | what to look up |
+| `history` | `details` | `details`: every build, folded; `none`: the top alone |
+
+The workflow file must be on the default branch to run, so a pull request
+that adds it does not get a comment.
