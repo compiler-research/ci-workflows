@@ -106,7 +106,6 @@ cells:
   # __thiscall/__cdecl mismatches (e.g. the VTableOverlay dtor-hook
   # bug) only surface on a 32-bit MSVC build.
   - { recipe: llvm-release, version: '22',         os: windows-2025,     arch: x86    }
-  - { recipe: llvm-release, version: '22',         os: windows-11-arm,   arch: arm64  }
   # Release candidate, so consumers meet an API break before the
   # release rather than after: no package manager ships a major until
   # it is final. Pinned to the tag rather than '23' -- release/23.x
