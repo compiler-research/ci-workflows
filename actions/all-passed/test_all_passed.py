@@ -193,6 +193,18 @@ class RunJobsTests(unittest.TestCase):
         ):
             self.assertEqual(all_passed.main(), 1)
 
+    def test_a_macos_job_without_a_runner_hints_at_re_running_all(self):
+        mac = {**job("mac", "cancelled", started=False), "labels": ["macos-26"]}
+        for jobs, hint in (([mac], True), ([job("linux", "failure")], False)):
+            with (
+                mock.patch.dict(os.environ, self.ENV),
+                mock.patch.object(all_passed, "run_jobs", return_value=jobs),
+                mock.patch("builtins.print") as printed,
+            ):
+                self.assertEqual(all_passed.main(), 1)
+            said = "Re-run all jobs" in str(printed.call_args_list)
+            self.assertEqual(said, hint)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,6 +6,13 @@ name: Pick a macOS runner
 
 on:
   workflow_call:
+    inputs:
+      force:
+        description: >-
+          Send the macOS jobs to the self-hosted Mac whenever the run may use
+          it, busy or not: for a smoke run.
+        type: boolean
+        default: false
     outputs:
       runner:
         description: >-
@@ -24,3 +31,5 @@ jobs:
     steps:
       - id: pick
         uses: compiler-research/ci-workflows/actions/pick-macos-runner@main
+        with:
+          force: ${{ inputs.force }}

@@ -6,6 +6,13 @@ description: >-
 # Called from .github/workflows/pick-macos.yml, which the macOS jobs need;
 # see docs/pick-macos-runner.md. Needs `actions: read`.
 
+inputs:
+  force:
+    description: >-
+      'true' sends the macOS jobs to the self-hosted Mac whenever the run may
+      use it, busy or not: for a smoke run.
+    default: 'false'
+
 outputs:
   runner:
     description: >-
@@ -21,4 +28,5 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        FORCE: ${{ inputs.force }}
       run: python3 "$GITHUB_ACTION_PATH/pick_macos_runner.py"
