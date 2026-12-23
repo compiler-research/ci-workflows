@@ -32,19 +32,17 @@ import os
 import re
 import secrets
 import sys
-import unicodedata
 import urllib.error
-import urllib.request
+from pathlib import Path
 
-API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
-# Who github.token's comments are by.
-BOT = "github-actions[bot]"
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+from gh_rest import BOT, GitHub, code, escape, hidden  # noqa: E402
+
 MAX_REVIEW = 16 << 20
 # GitHub takes 65536 characters in a body; sizes are counted in UTF-8 bytes,
 # never fewer, with room left for a closing line.
 MAX_BODY = 65000
 RESERVE = 1000
-MAX_TEXT = 1000       # characters of one message or note
 MAX_NOTES = 10
 MAX_LISTED = 20       # summary items per list
 
@@ -58,24 +56,6 @@ VERSION = re.compile(r"[\w.+~-]{1,64}", re.ASCII)
 
 def size(text: str) -> int:
     return len(text.encode())
-
-
-def hidden(c: str) -> bool:
-    """Control and format characters: bidi overrides, zero-width ones."""
-    return unicodedata.category(c) in ("Cc", "Cf")
-
-
-def code(text: str) -> str:
-    """text as one inline code span: no mention, link or markup survives."""
-    text = " ".join(text.split())  # a blank line would end the span
-    text = "".join(c for c in text if not hidden(c))
-    if len(text) > MAX_TEXT:
-        text = text[:MAX_TEXT] + "…"
-    # Longer runs say nothing three backticks do not, and the fence is then
-    # at most four.
-    text = re.sub("`{4,}", "```", text)
-    fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
-    return f"{fence} {text} {fence}"
 
 
 def comment(f: dict) -> dict:
@@ -228,35 +208,6 @@ def validate(review: dict) -> tuple[dict, list[str]]:
         if keep([f["path"], *(n["path"] for n in f["notes"] if n["path"])])]
     review["unchecked"] = [p for p in review["unchecked"] if keep([p])]
     return review, skipped
-
-
-class GitHub:
-    def __init__(self, repo: str, token: str):
-        self.repo, self.token = repo, token
-
-    def call(self, method: str, path: str, body=None):
-        req = urllib.request.Request(
-            f"{API}/repos/{self.repo}/{path}", method=method,
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read() or b"null")
-
-    def all(self, path: str) -> list:
-        out, page = [], 1
-        while True:
-            got = self.call("GET", f"{path}?per_page=100&page={page}")
-            out += got
-            if len(got) < 100:
-                return out
-            page += 1
-
-
-def escape(text: str) -> str:
-    """text as a workflow command's message."""
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def main(argv=None) -> int:

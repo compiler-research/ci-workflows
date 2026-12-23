@@ -470,6 +470,10 @@ jobs:
         shell: bash
         working-directory: actions/lib
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/github-lib unit tests
+        shell: bash
+        working-directory: actions/github-lib
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: actions/setup-recipe unit tests
         shell: bash
         working-directory: actions/setup-recipe

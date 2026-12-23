@@ -54,21 +54,6 @@ class TestComment(unittest.TestCase):
                       post.comment(f)["body"])
 
 
-class TestCode(unittest.TestCase):
-    def test_text_cannot_leave_its_code_span(self):
-        # A fence longer than any backtick run in the text; one line.
-        self.assertEqual(post.code("@admin ``x`` [a](http://e)\n\nfixes #1"),
-                         "``` @admin ``x`` [a](http://e) fixes #1 ```")
-
-    def test_long_text_is_cut(self):
-        self.assertEqual(len(post.code("x" * 5000)), post.MAX_TEXT + 5)
-
-    def test_long_backtick_runs_are_collapsed_and_hidden_characters_go(self):
-        # A bidi override or a zero-width space would reorder or hide text.
-        self.assertEqual(post.code("a`````b\u202ec\u200bd\x07"),
-                         "```` a```bcd ````")
-
-
 class TestBudget(unittest.TestCase):
     def test_a_suggestion_that_does_not_fit_is_left_out(self):
         big = "\u4e00" * 30000 + "\n"  # 90 KB of UTF-8
