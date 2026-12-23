@@ -7,13 +7,34 @@ Used by actions/clang-tidy-review/post.py.
 import json
 import os
 import re
+import time
 import unicodedata
+import urllib.error
 import urllib.request
 
 API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 # Who github.token's comments are by.
 BOT = "github-actions[bot]"
 MAX_TEXT = 1000       # characters of one message or note
+# GitHub's answers worth asking again, once: it is busy or limiting rate.
+# Only for calls that do the same when made twice: a POST is not retried.
+RETRY = {429, 500, 502, 503, 504}
+IDEMPOTENT = {"GET", "PATCH"}
+# A wait GitHub asks for beyond this is not waited out: the job has better
+# use for the time, and the caller copes without the answer.
+MAX_RETRY_AFTER = 30
+
+
+def retry_after(e: Exception):
+    """Seconds to wait before asking again after \\p e, or None."""
+    if not isinstance(e, urllib.error.HTTPError):
+        return 5    # no answer: the connection failed or timed out
+    after = (e.headers or {}).get("Retry-After")
+    # A 403 with Retry-After is GitHub's secondary rate limit.
+    if e.code not in RETRY and not (e.code == 403 and after):
+        return None
+    wait = int(after) if after and after.isdigit() else 5
+    return wait if wait <= MAX_RETRY_AFTER else None
 
 
 def hidden(c: str) -> bool:
@@ -43,15 +64,22 @@ class GitHub:
     def __init__(self, repo: str, token: str):
         self.repo, self.token = repo, token
 
-    def call(self, method: str, path: str, body=None):
+    def call(self, method: str, path: str, body=None, retry=True):
         req = urllib.request.Request(
             f"{API}/repos/{self.repo}/{path}", method=method,
             data=None if body is None else json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {self.token}",
                      "Accept": "application/vnd.github+json",
                      "X-GitHub-Api-Version": "2022-11-28"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read() or b"null")
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read() or b"null")
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            wait = retry_after(e) if retry and method in IDEMPOTENT else None
+            if wait is None:
+                raise
+            time.sleep(wait)
+            return self.call(method, path, body, retry=False)
 
     def all(self, path: str) -> list:
         out, page = [], 1
