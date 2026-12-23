@@ -1,0 +1,26 @@
+name: Mac heartbeat
+
+# A job sent to a Mac that is off waits for it -- timeout-minutes counts
+# from the start, not the wait. While the Mac is off, the queued run of this
+# counts as a job waiting for it, so actions/pick-macos-runner does not pick
+# the Mac; nor does it after 24 hours without a success.
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-heartbeat
+
+jobs:
+  heartbeat:
+    # A fork cannot use the organization's Mac; there this would wait forever.
+    if: github.repository_owner == 'compiler-research'
+    runs-on: [self-hosted, macOS, ARM64]
+    timeout-minutes: 2
+    steps:
+      - run: sw_vers; uname -m

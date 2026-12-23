@@ -1,0 +1,26 @@
+name: Pick a macOS runner
+
+# The job a run's macOS jobs need: GitHub-hosted macOS, or the self-hosted
+# Mac while GitHub cannot place its macOS jobs. The caller grants
+# `actions: read`. See docs/pick-macos-runner.md.
+
+on:
+  workflow_call:
+    outputs:
+      runner:
+        description: >-
+          The runner as JSON, for `runs-on: fromJSON(...)`: "macos-26" or
+          ["self-hosted", "macOS", "ARM64"].
+        value: ${{ jobs.pick.outputs.runner }}
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        uses: compiler-research/ci-workflows/actions/pick-macos-runner@main
