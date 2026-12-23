@@ -1,15 +1,21 @@
 name: 'CI status comment'
 description: >-
   Keep one comment on a pull request about how its CI ran: what changed since
-  the build before, with a rebase left out. For the pull_request_target job
+  the build before, with a rebase left out; the branch of the same name in
+  the author's fork of a linked repository. For the pull_request_target job
   of .github/workflows/ci-status.yml, which never runs the pull request's
   code. See docs/ci-status.md.
 
 inputs:
   show:
     description: >-
-      What to report, comma-separated: changes.
-    default: 'changes'
+      What to report, comma-separated: changes, linked.
+    default: 'changes,linked'
+  linked-repo:
+    description: >-
+      owner/name of the repository whose branch of the same name, in the
+      author's fork, the pull request is tested with; empty for none.
+    default: ''
   history:
     description: >-
       'details': the latest notes and, folded, every build; 'none': the
@@ -25,5 +31,6 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         SHOW: ${{ inputs.show }}
+        LINKED_REPO: ${{ inputs.linked-repo }}
         HISTORY: ${{ inputs.history }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" push

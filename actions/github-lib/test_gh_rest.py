@@ -30,6 +30,7 @@ class TestCall(unittest.TestCase):
 
         def urlopen(req, timeout):
             made.append(req.get_method())
+            self.url = req.full_url
             a = answers[len(made) - 1]
             if isinstance(a, Exception):
                 raise a
@@ -68,6 +69,16 @@ class TestCall(unittest.TestCase):
         self.assertEqual(self.call("GET", (403, {}))[:2], (403, ["GET"]))
         self.assertEqual(self.call("GET", (429, {"Retry-After": "120"}))[:2],
                          (429, ["GET"]))
+
+    def test_a_path_from_the_root(self):
+        self.call("GET", b"1")
+        self.assertEqual(self.url, gh_rest.API + "/repos/o/r/x")
+        with mock.patch.object(gh_rest.urllib.request, "urlopen",
+                               lambda req, timeout: setattr(
+                                   self, "url", req.full_url)
+                               or io.BytesIO(b"1")):
+            gh_rest.GitHub("o/r", "t").call("GET", "/repos/a/b/pulls")
+        self.assertEqual(self.url, gh_rest.API + "/repos/a/b/pulls")
 
 
 if __name__ == "__main__":

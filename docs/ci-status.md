@@ -19,19 +19,26 @@ when they change. Folded below, every push with the notes it brought:
   CppInterOp. `range-diff` leaves out merge commits, so a merge of the base
   into the branch shows only the commits around it. Run summaries last as
   long as the repository keeps its runs, 90 days by default.
+- **Built with**: the branch of the same name in the author's fork of a
+  linked repository, which `cppjit.yml` builds the pull request with
+  (`owner:branch`), and its open pull request, or that it has none yet;
+  naming it there links the two pull requests. When the branch goes, the
+  note says the default branch is used again. A push to that branch is not
+  a change of note.
 
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
 slow start of Actions, can come first.
 
-A note is recorded only when it differs from the last one of its kind.
-`show` decides what is looked up; a note recorded before a kind left `show`
-stays in the history. When the comment would outgrow GitHub's limit, the
-oldest builds go, with any note only they held. A note that cannot be had,
-because GitHub or git failed or did not answer in time, is left out with a
-warning; GitHub's busy answers are asked again once. Only a mistake in the
-repository's own settings (`show`, `history`) fails the job, and a runner
-that cannot say which commit of ci-workflows to run.
+A note is recorded only when it differs from the last one of its kind, and
+not while a kind is still at its default (no linked branch). `show` decides
+what is looked up; a note recorded before a kind left `show` stays in the
+history. When the comment would outgrow GitHub's limit, the oldest builds
+go, with any note only they held. A note that cannot be had, because GitHub
+or git failed or did not answer in time, is left out with a warning;
+GitHub's busy answers are asked again once. Only a mistake in the
+repository's own settings (`show`, `history`, `linked-repo`) fails the job,
+and a runner that cannot say which commit of ci-workflows to run.
 
 The history is kept in a hidden block in the comment, with a version and
 the `history` style the job last set. A writer that finds a version it does
@@ -89,11 +96,14 @@ jobs:
     permissions:
       contents: read         # the merge bases
       pull-requests: write   # the comment
+    with:
+      linked-repo: compiler-research/cppjit
 ```
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes` | what to look up |
+| `show` | `changes,linked` | what to look up |
+| `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 
 The workflow file must be on the default branch to run, so a pull request

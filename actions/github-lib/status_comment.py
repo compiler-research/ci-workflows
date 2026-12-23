@@ -30,7 +30,7 @@ VERSION = 1
 # A note's kind is what the comment calls it. The known kinds come first,
 # in this order; any other after them.
 KIND = re.compile(r"[\w -]{1,30}", re.ASCII)
-ORDER = ()
+ORDER = ("Built with",)
 HISTORY = ("details", "none")
 # A code span of gh_rest.code() is at most about 1000 characters, 4000 once
 # its angle brackets are escaped.

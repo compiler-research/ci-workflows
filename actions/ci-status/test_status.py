@@ -131,6 +131,45 @@ class TestRangeDiff(unittest.TestCase):
         self.assertNotIn("unrelated", out)
 
 
+class TestLinked(unittest.TestCase):
+    REF = "/repos/dev/cppjit/git/ref/heads/feature"
+    PULLS = "/repos/compiler-research/cppjit/pulls"
+
+    def linked(self, routes, **kw):
+        return status.linked(FakeGitHub(routes), "compiler-research/cppjit",
+                             pr(**kw))
+
+    def test_with_its_pull_request(self):
+        key, text = self.linked({self.REF: {"object": {"sha": OLD}},
+                                 self.PULLS: [{"number": 215}]})
+        self.assertEqual(key, "dev/cppjit:feature#215")
+        self.assertEqual(text, "compiler-research/cppjit branch "
+                               "` dev:feature ` "
+                               "(compiler-research/cppjit#215)")
+
+    def test_a_branch_without_a_pull_request(self):
+        key, text = self.linked({self.REF: {"object": {"sha": OLD}},
+                                 self.PULLS: []})
+        self.assertEqual(key, "dev/cppjit:feature#None")
+        self.assertEqual(text, "compiler-research/cppjit branch "
+                               "` dev:feature ` "
+                               "(no open pull request from it yet)")
+
+    def test_none(self):
+        self.assertEqual(self.linked({self.REF: missing("x")})[0], "none")
+        self.assertEqual(self.linked({}, branch="main")[0], "none")
+        self.assertEqual(self.linked({}, login="a b")[0], "none")
+        self.assertEqual(self.linked({}, branch="main")[1],
+                         "compiler-research/cppjit's default branch: the "
+                         "author's fork has no branch named like this one")
+
+    def test_a_branch_name_cannot_mention_or_link(self):
+        ref = "/repos/dev/cppjit/git/ref/heads/%40all/%5Bx%5D%28y%29%60"
+        _, text = self.linked({ref: {"object": {"sha": OLD}},
+                               self.PULLS: []}, branch="@all/[x](y)`")
+        self.assertIn("`` dev:@all/[x](y)` ``", text)
+
+
 class TestMain(unittest.TestCase):
     def main(self, event, step="push", **env):
         with tempfile.NamedTemporaryFile("w", suffix=".json",
@@ -148,6 +187,11 @@ class TestMain(unittest.TestCase):
     def test_a_bad_history(self):
         with self.assertRaisesRegex(SystemExit, "history"):
             self.main({"pull_request": pr()}, HISTORY="all")
+
+    def test_a_bad_linked_repo(self):
+        with self.assertRaisesRegex(SystemExit, "owner/name"):
+            self.main({"pull_request": pr()}, SHOW="linked",
+                      LINKED_REPO="cppjit")
 
     def test_a_bad_show(self):
         with self.assertRaisesRegex(SystemExit, "show macOS"):
@@ -187,24 +231,28 @@ class TestMain(unittest.TestCase):
                          [mock.call(status.BUDGET["push"]), mock.call(0)])
         update.assert_not_called()
 
-    def record(self, event, changes="[c](u)"):
+    def record(self, event, changes="[c](u)", link=("dev/x:f#1", "with x")):
         data = status.status_comment.empty()
         self.created = []
         with mock.patch.object(status.status_comment, "update",
                                lambda gh, n, change, history, create:
                                self.created.append(create)
                                or change(data)), \
-                mock.patch.object(status, "changes", return_value=changes):
-            self.main(dict(event, pull_request=pr()), SHOW="changes")
+                mock.patch.object(status, "changes", return_value=changes), \
+                mock.patch.object(status, "linked", return_value=link):
+            self.main(dict(event, pull_request=pr()), SHOW="changes,linked",
+                      LINKED_REPO="o/x")
         return data["builds"]
 
-    def test_a_push_records_its_changes(self):
+    def test_a_push_records_its_changes_and_link(self):
         b, = self.record({"action": "synchronize", "before": OLD})
-        self.assertEqual((b["sha"], b["changes"]), (NEW, "[c](u)"))
+        self.assertEqual((b["sha"], b["changes"],
+                          b["notes"]["Built with"]["key"]),
+                         (NEW, "[c](u)", "dev/x:f#1"))
 
     def test_a_push_without_news_is_still_a_build(self):
         b, = self.record({"action": "synchronize", "before": OLD},
-                         changes="")
+                         changes="", link=("none", "no x branch"))
         self.assertEqual((b["sha"], b["changes"]), (NEW, ""))
 
     def test_an_opened_pull_request_has_no_changes(self):

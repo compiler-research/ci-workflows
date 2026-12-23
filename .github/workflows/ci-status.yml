@@ -9,9 +9,15 @@ on:
     inputs:
       show:
         description: >-
-          What to report, comma-separated: changes.
+          What to report, comma-separated: changes, linked.
         type: string
-        default: 'changes'
+        default: 'changes,linked'
+      linked-repo:
+        description: >-
+          owner/name of the repository tested with the branch of the same
+          name in the author's fork; empty for none.
+        type: string
+        default: ''
       history:
         description: "'details' or 'none'."
         type: string
@@ -53,4 +59,5 @@ jobs:
       - uses: ./ci-workflows/actions/ci-status
         with:
           show: ${{ inputs.show }}
+          linked-repo: ${{ inputs.linked-repo }}
           history: ${{ inputs.history }}

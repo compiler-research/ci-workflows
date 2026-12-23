@@ -6,14 +6,14 @@ reads only GitHub's answers about the pull request and never runs its code.
 Branch names and anything else a pull request sets go into the comment in
 code spans and into git as plain arguments.
 
-  status.py push    what changed since the build before, with the rebase
-                    left out
+  status.py push    what changed since the build before (with the rebase
+                    left out) and the linked branch, if any
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and SHOW and HISTORY; writes the range-diff to
+GITHUB_RUN_ID, and SHOW, LINKED_REPO and HISTORY; writes the range-diff to
 GITHUB_STEP_SUMMARY. See docs/ci-status.md.
 """
 
@@ -30,10 +30,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
-from gh_rest import GitHub, escape  # noqa: E402
+from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import SHA, short  # noqa: E402
 
-SHOW = {"changes"}
+SHOW = {"changes", "linked"}
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
+REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
 GIT_TIMEOUT = 120
 # What each step may take, however slowly GitHub or git answer: within the
@@ -110,6 +112,31 @@ def changes(gh, env, pr: dict, old: str) -> str:
             f"base changes included]({compare})")
 
 
+def linked(gh, linked_repo: str, pr: dict):
+    """(key, text) of the branch of the same name in the author's fork of
+    linked_repo, as cppjit.yml pairs them; ("none", ...) if there is none."""
+    author, branch = pr["user"]["login"], pr["head"]["ref"]
+    name = linked_repo.split("/")[1]
+    none = ("none", f"{linked_repo}'s default branch: the author's fork has "
+                    "no branch named like this one")
+    if branch == "main" or not LOGIN.fullmatch(author):
+        return none
+    try:
+        gh.call("GET", f"/repos/{author}/{name}/git/ref/heads/"
+                       f"{urllib.parse.quote(branch, safe='/')}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return none
+        raise
+    pulls = gh.call("GET", f"/repos/{linked_repo}/pulls?state=open&head="
+                           f"{author}:{urllib.parse.quote(branch)}")
+    num = pulls[0]["number"] if pulls else None
+    text = f"{linked_repo} branch {code(f'{author}:{branch}')}"
+    text += (f" ({linked_repo}#{num})" if num
+             else " (no open pull request from it yet)")
+    return f"{author}/{name}:{branch}#{num}", text
+
+
 class OutOfTime(Exception):
     """The step's time is up: not an OSError, so not asked again."""
 
@@ -132,13 +159,19 @@ def best_effort(what: str, fn, *args):
 
 def push(gh, env, event: dict, show: set) -> dict:
     pr = event["pull_request"]
-    line = ""
+    notes, line = {}, ""
     before = event.get("before") if event.get("action") == "synchronize" \
         else None
     if "changes" in show and before and SHA.fullmatch(before) and \
             before != pr["head"]["sha"]:
         line = best_effort("changes", changes, gh, env, pr, before) or ""
-    return {"changes": line}
+    repo = env.get("LINKED_REPO", "")
+    if "linked" in show and repo:
+        note = best_effort("linked", linked, gh, repo, pr)
+        if note:
+            notes["Built with"] = note
+    return {"changes": line, "notes": notes,
+            "default": {"Built with": "none"}}
 
 
 def main(argv=None) -> int:
@@ -157,6 +190,9 @@ def main(argv=None) -> int:
     if history not in status_comment.HISTORY:
         raise SystemExit(f"error: history {history!r} is not one of "
                          f"{', '.join(status_comment.HISTORY)}")
+    repo = env.get("LINKED_REPO", "")
+    if repo and not REPO.fullmatch(repo):
+        raise SystemExit(f"error: linked-repo {repo!r} is not owner/name")
     # The job runs on Linux; Windows, where the tests also run, has no
     # SIGALRM, and no bound then.
     bounded = hasattr(signal, "SIGALRM")

@@ -61,12 +61,17 @@ def escape(text: str) -> str:
 
 
 class GitHub:
+    """Calls under /repos/<repo>/, or from the API root for a path that
+    starts with a slash."""
+
     def __init__(self, repo: str, token: str):
         self.repo, self.token = repo, token
 
     def call(self, method: str, path: str, body=None, retry=True):
+        url = API + (path if path.startswith("/")
+                     else f"/repos/{self.repo}/{path}")
         req = urllib.request.Request(
-            f"{API}/repos/{self.repo}/{path}", method=method,
+            url, method=method,
             data=None if body is None else json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {self.token}",
                      "Accept": "application/vnd.github+json",
