@@ -6,10 +6,9 @@ description: |
   build.py's DEFAULT_EMSDK. Consumed today by CppInterOp's emscripten
   matrix, which passes its EM_VERSION that way.
 
-  Two stages: (1) host llvm-tblgen + clang-tblgen under
-  install/native_build/ -- the wasm clang cannot build host binaries,
-  LLVM_NATIVE_TOOL_DIR points at this; (2) emcmake/emmake cross-build
-  under install/build/. Both stages run `cmake --install` via
+  An emcmake/emmake cross-build installed under install/build/; LLVM
+  builds the host tblgens it needs in a nested build that is not
+  shipped. It runs `cmake --install` via
   LLVM_DISTRIBUTION_COMPONENTS so the shipped tree has relocatable
   cmake configs (LLVMTargets.cmake uses ${CMAKE_CURRENT_LIST_DIR})
   -- consumers extracting to any path get a working find_package(LLVM).
@@ -24,7 +23,6 @@ description: |
     -DLLVM_DIR=$LLVM/install/build/lib/cmake/llvm
     -DClang_DIR=$LLVM/install/build/lib/cmake/clang
     -DCMAKE_TOOLCHAIN_FILE=$EMSDK/upstream/emscripten/cmake/Modules/Platform/Emscripten.cmake
-    -DLLVM_NATIVE_TOOL_DIR=$LLVM/install/native_build/bin
 
 # Only fields read by build_manifest.py and the patch glob live here. The
 # cmake invocation and emsdk version pin are authoritative in build.py.
