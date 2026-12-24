@@ -214,6 +214,61 @@ class TestRender(unittest.TestCase):
         self.assertEqual(d["builds"][0]["sha"], f"{49:040x}")
 
 
+class TestNow(unittest.TestCase):
+    CHECKS = f"{sc.SERVER}/o/r/pull/7/checks"
+
+    def data(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"macOS": ("mac", "Mac")}, push=True)
+        sc.present(d, A, {"Infra": "rebuilding", "Waiting": "2 <jobs>"})
+        return d
+
+    def test_under_the_notes_outside_the_history(self):
+        top, history = sc.render(self.data()).split("<details>")
+        self.assertIn("- **macOS:** Mac\n- **Waiting:** 2 &lt;jobs&gt;\n"
+                      "- **Infra:** rebuilding\n", top)
+        self.assertNotIn("rebuilding", history.split("ci-status-data")[0])
+
+    def test_only_the_newest_build_sets_them(self):
+        d = self.data()
+        self.assertFalse(sc.present(d, B, {"Waiting": None}))
+        self.assertFalse(sc.present(d, A, {"Infra": "rebuilding"}))
+        self.assertTrue(sc.present(d, A, {"Waiting": None}))
+        self.assertEqual(d["now"], {"Infra": "rebuilding"})
+        self.assertTrue(sc.present(d, A, {"Infra": None}))
+        self.assertNotIn("now", d)
+        self.assertFalse(sc.present(sc.empty(), A, {"Infra": "i"}))
+
+    def test_an_empty_history_renders_the_same_at_any_time(self):
+        with mock.patch.object(sc, "now", return_value="2026-01-01T00:00Z"):
+            body = sc.render(sc.empty())
+        self.assertEqual(body, sc.render(sc.empty()))
+        self.assertNotIn("Updated", body)
+
+    def test_read_back_checked_and_cleaned(self):
+        d = self.data()
+        self.assertEqual(sc.load(sc.render(d))["now"],
+                         {"Waiting": "2 &lt;jobs&gt;", "Infra": "rebuilding"})
+        d["now"]["Infra"] = "<b>"
+        self.assertEqual(sc.load(sc.render(d))["now"]["Infra"], "&lt;b&gt;")
+        for bad in ([], {"Infra": 1}, {"Other": "t"}):
+            d = dict(self.data(), now=bad)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sc.load(sc.render(d)), sc.empty(), bad)
+
+    def test_a_body_its_block_would_not_render_is_rewritten(self):
+        body = sc.render(self.data(), self.CHECKS)
+        # What a writer from before showed: the same block, no lines.
+        old = "".join(line for line in body.splitlines(keepends=True)
+                      if not line.startswith(("- **Waiting", "- **Infra")))
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT}, "body": old}])
+        with mock.patch.object(sc.time, "sleep"):
+            sc.update(gh, 7, lambda data: False)
+        self.assertEqual((gh.comments[0]["body"], gh.writes), (body, 1))
+        sc.update(gh, 7, lambda data: False)
+        self.assertEqual(gh.writes, 1)
+
+
 class TestUpdate(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.object(sc.time, "sleep")

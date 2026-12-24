@@ -64,6 +64,13 @@ it again at the next push. Several writers can edit the comment at once:
 GitHub cannot edit a comment conditionally, so each reads its edit back and
 makes it again until it holds, and warns when it cannot.
 
+The block can also hold lines about now (Waiting, Infra), shown under the
+notes and never in the history, which their writers replace or remove. The
+"Updated" time covers the builds and notes only; each line about now says
+when it was seen. A writer that finds the comment's body different from
+what its block renders rewrites it, news or not, so lines that a writer
+from before dropped come back.
+
 ## Why `workflow_run`
 
 A pull request from a fork runs with a token that cannot comment, and

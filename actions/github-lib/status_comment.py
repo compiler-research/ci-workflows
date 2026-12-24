@@ -3,8 +3,9 @@
 Each push is a build. On top, the comment names the latest build, what it
 changed and the latest note of each kind, in ORDER; a note from an older
 build says since when. Below, in <details>, every build, newest first. A
-note is recorded only when it differs from the last one of its kind. See
-docs/ci-status.md.
+note is recorded only when it differs from the last one of its kind. Under
+the notes and outside the history, the lines about now, of NOW, which
+their writers replace. See docs/ci-status.md.
 
 The comment carries its own history in a hidden block at its end. Only the
 bot and the repository's maintainers can edit it, but what is read back is
@@ -31,6 +32,9 @@ VERSION = 1
 # in this order; any other after them.
 KIND = re.compile(r"[\w -]{1,30}", re.ASCII)
 ORDER = ("Coverage", "clang-tidy", "Built with", "macOS")
+# What things looked like when last seen, not what a build brought: the
+# block's optional "now", of kind to text, added within VERSION 1.
+NOW = ("Waiting", "Infra")
 HISTORY = ("details", "none")
 # A code span of gh_rest.code() is at most about 1000 characters, 4000 once
 # its angle brackets are escaped.
@@ -77,7 +81,9 @@ def checked(data) -> bool:
                     and text(n.get("text")) and text(n.get("at"))
                     and WHEN.fullmatch(n["at"])):
                 return False
-    return True
+    now = data.get("now", {})
+    return isinstance(now, dict) and all(
+        k in NOW and text(t) for k, t in now.items())
 
 
 def load(body: str):
@@ -108,6 +114,8 @@ def load(body: str):
         b["changes"] = clean(b["changes"])
         for n in b["notes"].values():
             n["text"] = clean(n["text"])
+    if "now" in data:
+        data["now"] = {k: clean(t) for k, t in data["now"].items()}
     return data
 
 
@@ -150,6 +158,19 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
     return new
 
 
+def present(data: dict, sha: str, lines: dict) -> bool:
+    """Sets the lines about now, of kind to text, if build \\p sha is the
+    newest; a None text removes one. Whether any changed."""
+    if not data["builds"] or data["builds"][0]["sha"] != sha:
+        return False
+    old = data.get("now", {})
+    new = {k: clean(t) for k, t in {**old, **lines}.items() if t is not None}
+    data.pop("now", None)
+    if new:
+        data["now"] = new
+    return new != old
+
+
 def short(sha: str) -> str:
     return sha[:7]
 
@@ -179,10 +200,14 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     for kind in kinds:
         b, n = last(data, kind)
         top.append(f"- **{kind}:** {n['text']}{since(b)}")
+    now_ = data.get("now", {})
+    top += [f"- **{k}:** {now_[k]}" for k in NOW if k in now_]
     updated = max([b["at"] for b in builds]
                   + [n["at"] for b in builds for n in b["notes"].values()],
-                  default=now())
-    links = [f"Updated {updated[:10]} {updated[11:16]} UTC"]
+                  default="")
+    # Of the builds and notes only: the lines about now carry their time.
+    links = [f"Updated {updated[:10]} {updated[11:16]} UTC"] if updated \
+        else []
     if checks:
         links.append(f"[all checks]({checks})")
     links.append("edited in place as results come in")
@@ -248,6 +273,9 @@ def update(gh, pr: int, change, history: str = "",
     again, until it has nothing new to add; an edit that lands between the
     read and the write can still be lost. Once found or made, the comment
     is read by its id, as a list of comments can lag behind a write.
+
+    A comment whose body differs from what its block renders is rewritten,
+    news or not: a writer from before the lines about now dropped them.
     """
     cid = None
     for attempt in range(ATTEMPTS + 1):
@@ -259,11 +287,11 @@ def update(gh, pr: int, change, history: str = "",
         news = change(data)
         if history and data["history"] != history:
             data["history"], news = history, True
-        if (not (c or create)) or (c and not news):
+        body = fit(data, f"{SERVER}/{gh.repo}/pull/{pr}/checks")
+        if (not (c or create)) or (c and not news and c["body"] == body):
             return
         if attempt == ATTEMPTS:
             break
-        body = fit(data, f"{SERVER}/{gh.repo}/pull/{pr}/checks")
         if c:
             cid = c["id"]
             gh.call("PATCH", f"issues/comments/{cid}", {"body": body})
