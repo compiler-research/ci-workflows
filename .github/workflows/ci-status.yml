@@ -1,8 +1,8 @@
 name: CI status (reusable)
 
-# The job a repository's ci-status workflow calls on pull_request_target and
-# on Codecov's check_run: it keeps the pull request's status comment. It
-# runs this repository's code only, never the pull request's. See
+# The job a repository's ci-status workflow calls on workflow_run of its CI
+# and on Codecov's check_run: it keeps the pull request's status comment.
+# It runs this repository's code only, never the pull request's. See
 # docs/ci-status.md.
 
 on:

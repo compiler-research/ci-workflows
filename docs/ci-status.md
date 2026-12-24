@@ -8,8 +8,9 @@ push changed and the latest note of each kind, in a fixed order; a note
 from an older push says which (_since 65ec81f_), as notes are recorded only
 when they change. Folded below, every push with the notes it brought:
 
-- **Changes**: a link to what changed since the push before. When the base
-  did not move, GitHub's comparison of the two heads. After a rebase, that
+- **Changes**: a link to what changed since the build the comment last
+  recorded, which spans several pushes when a status run was missed. When
+  the base did not move, GitHub's comparison of the two heads. After a rebase, that
   comparison would show everything the base gained, so the link goes to the
   status run's summary instead, which holds `git range-diff` of the two
   pushes' commits, each against its own base; the full comparison is linked
@@ -37,9 +38,7 @@ when they change. Folded below, every push with the notes it brought:
   self-hosted Mac, with the pick's reason, when a pick said so; GitHub's
   runners otherwise, noted when it changes back ("back on GitHub-hosted
   runners"). Until a pick has finished, the job waits up to 90 seconds for
-  runs that show late, and at most 8 minutes in all. A re-run is no
-  `pull_request_target` event, and a run that waits for approval has picked
-  nothing by then, so where their jobs went is not noted.
+  runs that show late, and at most 8 minutes in all.
 
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
@@ -65,20 +64,31 @@ it again at the next push. Several writers can edit the comment at once:
 GitHub cannot edit a comment conditionally, so each reads its edit back and
 makes it again until it holds, and warns when it cannot.
 
-## Why `pull_request_target`
+## Why `workflow_run`
 
-A pull request from a fork runs with a token that cannot comment. The job
-that writes the comment runs on `pull_request_target`, or on Codecov's
-`check_run`, from the base branch's workflow, and never checks out or runs
-the pull request's code: it reads GitHub's answers about the pull request,
-and fetches its commits into a bare repository with hooks off for
-`range-diff`. Branch names, the pick's reason and anything else a pull
-request can set go into the comment in code spans, and into the range-diff
-summary inside a fence longer than any run of backticks in it. No note
-keeps an angle bracket and none is cut, so a note can neither forge the
-hidden block, carry HTML nor leave a code span open.
+A pull request from a fork runs with a token that cannot comment, and
+GitHub blocks `pull_request_target` in public repositories by default
+(since 2026-12-02). The job that writes the comment runs on `workflow_run`
+of the repository's CI, as soon as a CI run is requested, or on Codecov's
+`check_run`: from the base branch's workflow, with a token that can write,
+and it never checks out or runs the pull request's code. It finds the open
+pull requests whose head is the run's commit, takes the build before from
+its own comment, reads GitHub's answers about the pull request, and fetches
+its commits into a bare repository with hooks off for `range-diff`. Branch
+names, the pick's reason and anything else a pull request can set go into
+the comment in code spans, and into the range-diff summary inside a fence
+longer than any run of backticks in it. No note keeps an angle bracket and
+none is cut, so a note can neither forge the hidden block, carry HTML nor
+leave a code span open.
 
-Anyone's pull request triggers it, without approval. What a pull request
+Every pull request's CI run triggers it, a re-run too. No CI run means no
+comment: a pull request into a branch CI does not run on, a `[skip ci]`
+push, or a CI renamed away from what `workflows:` names (it matches the
+workflow's `name:`). A first-time contributor's run that waits for
+approval may go unnoted until a later push. GitHub runs the default
+branch's `ci-status.yml`, so a pull request changing it shows the change
+only once merged. A re-run of an older commit's CI cancels the current
+head's status job, whose macOS note is then lost. What a pull request
 can set (its branch name, its commits, its own `pick` job's notice) shapes
 only its own comment and its own range-diff. Each push holds a runner for
 as long as its builds' picks take, at most 15 minutes in all, the steps'
@@ -103,8 +113,10 @@ fails rather than run another commit.
 ```yaml
 name: CI status
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  # The repository's CI, which runs on every push to a pull request.
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
   # Codecov's checks; drop this without codecov in show.
   check_run:
     types: [completed]
@@ -113,19 +125,21 @@ permissions: {}
 
 jobs:
   status:
-    # Another app's check run starts a run that is skipped here.
+    # CI on a push to a branch, and another app's check run, start a run
+    # that is skipped here.
     if: >-
-      github.event_name == 'pull_request_target' ||
+      github.event.workflow_run.event == 'pull_request' ||
       github.event.check_run.app.slug == 'codecov'
-    # A newer push makes the older build's notes moot. Codecov's check runs
-    # are never cancelled, each in a group of its own: GitHub files a run
-    # on check_run under the default branch's latest commit, which a
-    # cancelled one would show as cancelled.
+    # A newer push to the branch makes the older build's notes moot.
+    # Codecov's check runs are never cancelled, each in a group of its own:
+    # GitHub files a run on check_run under the default branch's latest
+    # commit, which a cancelled one would show as cancelled.
     concurrency:
       group: >-
-        ci-status-${{ github.event.pull_request.number ||
-        github.event.check_run.id }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+        ci-status-${{ github.event.check_run.id || format('{0}:{1}',
+        github.event.workflow_run.head_repository.full_name,
+        github.event.workflow_run.head_branch) }}
+      cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
     uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
     permissions:
       actions: read          # the build's runs and jobs
