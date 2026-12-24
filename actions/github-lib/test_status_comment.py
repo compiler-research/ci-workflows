@@ -240,6 +240,16 @@ class TestUpdate(unittest.TestCase):
         sc.update(gh, 7, lambda d: sc.record(d, A, push=True), create=True)
         self.assertEqual(len(gh.comments), 1)
 
+    def test_previous_is_the_newest_other_build(self):
+        d = sc.empty()
+        sc.record(d, A, push=True)
+        sc.record(d, B, push=True)
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT},
+                          "body": sc.render(d)}])
+        self.assertEqual(sc.previous(gh, 7, C), B)
+        self.assertEqual(sc.previous(gh, 7, B), A)   # a re-run of B
+        self.assertIsNone(sc.previous(FakeGitHub(), 7, C))
+
     def test_only_create_makes_the_comment(self):
         gh = FakeGitHub()
         sc.update(gh, 7, self.mac())

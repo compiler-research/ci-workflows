@@ -336,7 +336,22 @@ class TestCodecov(unittest.TestCase):
         self.assertEqual(status.pulls_of(gh, BASE1), [])
 
 
+# A pull request's CI run, as workflow_run gives it.
+RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW}}
+
+
 class TestMain(unittest.TestCase):
+    def setUp(self):
+        # The open pull request at the commit, and the build before it in
+        # its comment.
+        patch = mock.patch.object(status, "pulls_of", return_value=[pr()])
+        patch.start()
+        self.addCleanup(patch.stop)
+        patch = mock.patch.object(status.status_comment, "previous",
+                                  return_value=OLD)
+        self.previous = patch.start()
+        self.addCleanup(patch.stop)
+
     def main(self, event, step="push", **env):
         with tempfile.NamedTemporaryFile("w", suffix=".json",
                                          delete=False) as fh:
@@ -349,6 +364,14 @@ class TestMain(unittest.TestCase):
 
     def test_not_a_pull_request(self):
         self.assertEqual(self.main({})[0], 0)
+        code, out = self.main({"workflow_run": {"event": "push",
+                                                "head_sha": NEW}})
+        self.assertIn("not a pull request's run", out)
+
+    def test_no_open_pull_request_at_the_commit(self):
+        with mock.patch.object(status, "pulls_of", return_value=[]):
+            code, out = self.main(RUN, SHOW="changes")
+        self.assertIn("no pull request", out)
 
     def test_a_codecov_check_run_is_noted_on_its_pull_request(self):
         seen = []
@@ -372,7 +395,7 @@ class TestMain(unittest.TestCase):
 
     def test_a_bad_history(self):
         with self.assertRaisesRegex(SystemExit, "history"):
-            self.main({"pull_request": pr()}, HISTORY="all")
+            self.main(RUN, HISTORY="all")
 
     @unittest.skipUnless(hasattr(status.signal, "SIGALRM"), "no SIGALRM")
     def test_a_stalled_macos_step_gives_up(self):
@@ -381,7 +404,7 @@ class TestMain(unittest.TestCase):
         with mock.patch.object(status, "macos", stall), \
                 mock.patch.object(status.signal, "alarm") as alarm, \
                 mock.patch.object(status.status_comment, "update"):
-            code, out = self.main({"pull_request": pr()}, step="macos",
+            code, out = self.main(RUN, step="macos",
                                   SHOW="macos")
         self.assertEqual(code, 0)
         self.assertIn("no macos note (the step's time is up)", out)
@@ -392,38 +415,37 @@ class TestMain(unittest.TestCase):
     def test_a_step_that_finds_nothing_leaves_the_comment_alone(self):
         with mock.patch.object(status, "macos", return_value={}), \
                 mock.patch.object(status.status_comment, "update") as update:
-            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+            self.main(RUN, step="macos", SHOW="macos")
         update.assert_not_called()
 
     def test_only_the_push_makes_the_comment(self):
         got = {"notes": {"macOS": ("mac", "Mac")}}
         with mock.patch.object(status, "macos", return_value=got), \
                 mock.patch.object(status.status_comment, "update") as update:
-            self.main({"pull_request": pr()}, step="macos", SHOW="macos")
+            self.main(RUN, step="macos", SHOW="macos")
         self.assertIs(update.call_args.args[4], False)
 
     def test_a_step_not_in_show_looks_nothing_up(self):
         with mock.patch.object(status, "macos") as macos:
-            self.assertEqual(self.main({"pull_request": pr()}, step="macos",
+            self.assertEqual(self.main(RUN, step="macos",
                                        SHOW="changes")[0], 0)
         macos.assert_not_called()
 
     def test_a_bad_linked_repo(self):
         with self.assertRaisesRegex(SystemExit, "owner/name"):
-            self.main({"pull_request": pr()}, SHOW="linked",
+            self.main(RUN, SHOW="linked",
                       LINKED_REPO="cppjit")
 
     def test_a_bad_show(self):
         with self.assertRaisesRegex(SystemExit, "show macOS"):
-            self.main({"pull_request": pr()}, SHOW="changes,macOS")
+            self.main(RUN, SHOW="changes,macOS")
 
     def test_a_failed_note_is_a_warning(self):
         def fail(*args):
             raise urllib.error.URLError("down")
         with mock.patch.object(status, "changes", fail), \
                 mock.patch.object(status.status_comment, "update", fail):
-            code, out = self.main({"action": "synchronize", "before": OLD,
-                                   "pull_request": pr()}, SHOW="changes")
+            code, out = self.main(RUN, SHOW="changes")
         self.assertEqual(code, 0)
         self.assertIn("no changes note", out)
         self.assertIn("no status comment note", out)
@@ -433,7 +455,7 @@ class TestMain(unittest.TestCase):
         with mock.patch.object(status, "signal", no_alarm), \
                 mock.patch.object(status, "push", return_value={}), \
                 mock.patch.object(status.status_comment, "update"):
-            self.assertEqual(self.main({"pull_request": pr()})[0], 0)
+            self.assertEqual(self.main(RUN)[0], 0)
 
     @unittest.skipUnless(hasattr(status.signal, "SIGALRM"), "no SIGALRM")
     def test_a_stalled_step_gives_up(self):
@@ -443,15 +465,16 @@ class TestMain(unittest.TestCase):
         with mock.patch.object(status, "changes", stall), \
                 mock.patch.object(status.signal, "alarm") as alarm, \
                 mock.patch.object(status.status_comment, "update") as update:
-            code, out = self.main({"action": "synchronize", "before": OLD,
-                                   "pull_request": pr()}, SHOW="changes")
+            code, out = self.main(RUN, SHOW="changes")
         self.assertEqual(code, 0)
         self.assertIn("no push note (the step's time is up)", out)
         self.assertEqual(alarm.call_args_list,
                          [mock.call(status.BUDGET["push"]), mock.call(0)])
         update.assert_not_called()
 
-    def record(self, event, changes="[c](u)", link=("dev/x:f#1", "with x")):
+    def record(self, previous=OLD, changes="[c](u)",
+               link=("dev/x:f#1", "with x")):
+        self.previous.return_value = previous
         data = status.status_comment.empty()
         self.created = []
         with mock.patch.object(status.status_comment, "update",
@@ -460,28 +483,25 @@ class TestMain(unittest.TestCase):
                                or change(data)), \
                 mock.patch.object(status, "changes", return_value=changes), \
                 mock.patch.object(status, "linked", return_value=link):
-            self.main(dict(event, pull_request=pr()), SHOW="changes,linked",
-                      LINKED_REPO="o/x")
+            self.main(RUN, SHOW="changes,linked", LINKED_REPO="o/x")
         return data["builds"]
 
     def test_a_push_records_its_changes_and_link(self):
-        b, = self.record({"action": "synchronize", "before": OLD})
+        b, = self.record()
         self.assertEqual((b["sha"], b["changes"],
                           b["notes"]["Built with"]["key"]),
                          (NEW, "[c](u)", "dev/x:f#1"))
 
     def test_a_push_without_news_is_still_a_build(self):
-        b, = self.record({"action": "synchronize", "before": OLD},
-                         changes="", link=("none", "no x branch"))
+        b, = self.record(changes="", link=("none", "no x branch"))
         self.assertEqual((b["sha"], b["changes"]), (NEW, ""))
 
-    def test_an_opened_pull_request_has_no_changes(self):
-        b, = self.record({"action": "opened", "before": OLD})
+    def test_a_first_build_has_no_changes(self):
+        b, = self.record(previous=None)
         self.assertEqual(b["changes"], "")
         # The comment is made at once, to come first.
         self.assertEqual(self.created, [True])
-        self.assertEqual(self.record({"action": "synchronize",
-                                      "before": NEW})[0]["changes"], "")
+        self.previous.assert_called_with(mock.ANY, 7, NEW)
 
 
 if __name__ == "__main__":

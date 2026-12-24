@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Records a pull request's build in its status comment.
 
-Runs in a pull_request_target or check_run job, whose token can write: it
-reads only GitHub's answers about the pull request and never runs its code.
+Runs in a workflow_run or check_run job, whose token can write: it reads
+only GitHub's answers about the pull request and never runs its code.
 Branch names and anything else a pull request sets go into the comment in
 code spans and into git as plain arguments.
 
@@ -35,7 +35,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
-from status_comment import SHA, short  # noqa: E402
+from status_comment import short  # noqa: E402
 
 SHOW = {"changes", "linked", "macos", "codecov"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
@@ -185,13 +185,11 @@ def best_effort(what: str, fn, *args):
         return None
 
 
-def push(gh, env, event: dict, show: set) -> dict:
-    pr = event["pull_request"]
+def push(gh, env, pr: dict, before, show: set) -> dict:
+    """What build pr['head']['sha'] brings; \\p before is the build before
+    it, as the status comment has it, or None."""
     notes, line = {}, ""
-    before = event.get("before") if event.get("action") == "synchronize" \
-        else None
-    if "changes" in show and before and SHA.fullmatch(before) and \
-            before != pr["head"]["sha"]:
+    if "changes" in show and before:
         line = best_effort("changes", changes, gh, env, pr, before) or ""
     repo = env.get("LINKED_REPO", "")
     if "linked" in show and repo:
@@ -335,22 +333,29 @@ def main(argv=None) -> int:
 def record(gh, env, event: dict, step: str, show: set, history: str):
     if step == "codecov":
         sha = event["check_run"]["head_sha"]
-        prs = best_effort("Codecov", pulls_of, gh, sha) or []
     else:
-        prs = [event["pull_request"]] if "pull_request" in event else []
-        sha = prs[0]["head"]["sha"] if prs else ""
+        run = event.get("workflow_run") or {}
+        if run.get("event") != "pull_request":
+            print("::notice title=ci-status::not a pull request's run")
+            return
+        sha = run["head_sha"]
+    # By the commit: a run on a fork's commit names no pull request, and
+    # another fork's can share the commit.
+    prs = best_effort("pull request", pulls_of, gh, sha) or []
     if not prs:
         print("::notice title=ci-status::no pull request to note this on")
         return
-    if step == "push":
-        got = dict(push(gh, env, event, show), push=True)
-    elif step == "macos":
+    if step == "macos":
         got = best_effort("macOS", macos, gh, sha)
-    else:
+    elif step == "codecov":
         got = best_effort("Codecov", codecov, gh, sha)
-    if not got:
-        return
     for pr in prs:
+        if step == "push":
+            before = best_effort("changes", status_comment.previous, gh,
+                                 pr["number"], sha)
+            got = dict(push(gh, env, pr, before, show), push=True)
+        if not got:
+            continue
         best_effort("status comment", status_comment.update, gh, pr["number"],
                     lambda data: status_comment.record(data, sha, **got),
                     history,

@@ -351,5 +351,5 @@ bin/recipe-cache       CLI wrapping the same scripts the actions use
   publish-recipe.yml   workflow_dispatch + push-on-main publisher
   pick-macos.yml       the job macOS jobs need: hosted macOS or the self-hosted Mac
   mac-heartbeat.yml    hourly job on the self-hosted Mac; while it waits, pick-macos skips the Mac
-  ci-status.yml        the pull_request_target and check_run job that keeps the status comment
+  ci-status.yml        the workflow_run and check_run job that keeps the status comment
 ```

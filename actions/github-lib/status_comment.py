@@ -228,6 +228,14 @@ def find(gh, pr: int):
     return None
 
 
+def previous(gh, pr: int, sha: str):
+    """The newest build the comment has before \\p sha, or None."""
+    c = find(gh, pr)
+    data = load(c["body"] or "") if c else None
+    return next((b["sha"] for b in (data or {}).get("builds", [])
+                 if b["sha"] != sha), None)
+
+
 def update(gh, pr: int, change, history: str = "",
            create: bool = False) -> None:
     """Applies change(data) -> bool to the comment. Only with \\p create
