@@ -39,6 +39,29 @@ when they change. Folded below, every push with the notes it brought:
   runners otherwise, noted when it changes back ("back on GitHub-hosted
   runners"). Until a pick has finished, the job waits up to 90 seconds for
   runs that show late, and at most 8 minutes in all.
+- **Infra** (with `infra` in `show`): whether ci-workflows'
+  `publish-recipe.yml` was running from a push or by hand, rebuilding its
+  prebuilt caches, at the push and since when (as the history dates a
+  push, `12-24 09:35 UTC`), with links to the runs: a row that failed with
+  "no prebuilt for key" may pass when re-run after that. A rebuild still
+  queued, or one that was cancelled and left a cache missing, is not
+  noticed.
+- **Waiting** (with `waiting` in `show`): which of the push's jobs had
+  waited for a self-hosted runner, per set of labels, and since when, and
+  how many other jobs were queued with the same labels in the repositories
+  `runner-repos` names, which share the runners ("at 12-24 09:52 UTC, 2
+  jobs for `[self-hosted, cuda]` had waited since 12-24 09:35 UTC; 7 other
+  jobs were queued with the same labels in cppjit, clad, CppInterOp"). It
+  is looked at once, after the macOS note's wait; without `macos` in
+  `show`, right after the push, when the runs are usually not listed yet,
+  so it usually says nothing. It stays, as a snapshot, until the next push.
+  A job counts when its set of labels, lowercased, is exactly one of the
+  push's; GitHub does not dispatch across repositories in order, so the
+  count says what else waited, not what goes first. A count cut short by
+  the bounds below or by a failed call says "at least", even "at least 0",
+  rather than leave the other jobs out. It does not see private
+  repositories, which the job's token cannot read, nor jobs routed by
+  runner group without the `self-hosted` label.
 
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
@@ -52,8 +75,8 @@ outgrow GitHub's limit, the oldest builds go, with any note only they held.
 A note that cannot be had, because GitHub or git failed or did not answer
 in time, is left out with a warning; GitHub's busy answers are asked again
 once. Only a mistake in the repository's own settings (`show`, `history`,
-`linked-repo`) fails the job, and a runner that cannot say which commit of
-ci-workflows to run.
+`linked-repo`, `runner-repos`) fails the job, and a runner that cannot
+say which commit of ci-workflows to run.
 
 The history is kept in a hidden block in the comment, with a version and
 the `history` style the job last set. A writer that finds a version it does
@@ -63,6 +86,13 @@ finds the block gone, as an edit can lose it. Deleting the comment starts
 it again at the next push. Several writers can edit the comment at once:
 GitHub cannot edit a comment conditionally, so each reads its edit back and
 makes it again until it holds, and warns when it cannot.
+
+The block can also hold lines about now (Waiting, Infra), shown under the
+notes and never in the history. They are snapshots, dated in their text,
+until the next push replaces them. The "Updated" time covers the builds and
+notes only. A writer that finds the comment's body different from what its
+block renders rewrites it, news or not, so lines that a writer from before
+dropped come back.
 
 ## Why `workflow_run`
 
@@ -91,13 +121,18 @@ only once merged. A re-run of an older commit's CI cancels the current
 head's status job, whose macOS note is then lost. What a pull request
 can set (its branch name, its commits, its own `pick` job's notice) shapes
 only its own comment and its own range-diff. Each push holds a runner for
-as long as its builds' picks take, at most 15 minutes in all, the steps'
+as long as its builds' picks take, at most 16 minutes in all, the steps'
 bounds; about two minutes when none of its builds has a pick, as runs can
 show late. Leave `macos` out of `show` where no build calls
 `pick-macos.yml`. It spends a few dozen of the repository's API requests,
 1000 an hour for its token, shared with every other workflow; while Actions
 is slow, a poll every 40 seconds of the runs and of each run not yet
-decided brings that to about a hundred.
+decided brings that to about a hundred. Waiting adds at most 31 calls (1
+for the runs, plus 2 per repository with at most 5, one page of 30 runs
+each, plus 20 job listings of one page of 100 jobs, the push's runs first),
+plus the step's pull-request lookup and comment edit (about 40 in all),
+before retries, within 60 seconds, as long as one slow call may take, after
+which the line is left out with a warning; Infra adds 1.
 
 The job holds a token that can write, so the caller pins `ci-status.yml` to
 a full SHA, and the workflow runs `actions/ci-status` from a checkout of
@@ -147,14 +182,18 @@ jobs:
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
+      show: changes,linked,macos,codecov,infra,waiting
       linked-repo: compiler-research/cppjit
+      runner-repos: >-
+        compiler-research/cppjit,vgvassilev/clad,compiler-research/CppInterOp
 ```
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos,codecov` | what to look up |
+| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting` |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
+| `runner-repos` | empty | up to 5 `owner/name`, names distinct |
 
 The clang-tidy note comes from the review's post job, which keeps the
 comment's style:

@@ -7,17 +7,21 @@ Branch names and anything else a pull request sets go into the comment in
 code spans and into git as plain arguments.
 
   status.py push    what changed since the build before (with the rebase
-                    left out) and the linked branch, if any
+                    left out), the linked branch, if any, and whether
+                    ci-workflows was rebuilding its prebuilt caches
   status.py macos   where this build's macOS jobs ran, once its runs have
                     picked
+  status.py waiting this build's jobs queued for a self-hosted runner, and
+                    the other jobs queued with the same labels in
+                    RUNNER_REPOS
   status.py codecov Codecov's patch and project results, on its check_run
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and SHOW, LINKED_REPO and HISTORY; writes the range-diff to
-GITHUB_STEP_SUMMARY. See docs/ci-status.md.
+GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS and HISTORY; writes the
+range-diff to GITHUB_STEP_SUMMARY. See docs/ci-status.md.
 """
 
 import json
@@ -35,9 +39,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
-from status_comment import short  # noqa: E402
+from status_comment import short, stamp  # noqa: E402
 
-SHOW = {"changes", "linked", "macos", "codecov"}
+SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -52,7 +56,7 @@ POLL = 40
 GRACE = 60
 # What each step may take, however slowly GitHub or git answer: within the
 # job's timeout together, as a timed-out job fails a check.
-BUDGET = {"push": 360, "macos": WAIT + GRACE, "codecov": 120}
+BUDGET = {"push": 360, "macos": WAIT + GRACE, "waiting": 60, "codecov": 120}
 # Runs that wait for a maintainer's approval, or a deployment's, do nothing
 # meanwhile: no pick to wait for.
 STALLED = {"action_required", "waiting"}
@@ -69,6 +73,20 @@ CODECOV_TITLE = re.compile(r"[\w%.(),:+ -]{0,200}", re.ASCII)
 PATCH = re.compile(r"([\d.]+%) of diff hit \(target ([\d.]+%)\)")
 PROJECT = re.compile(r"([\d.]+%) \(([+-][\d.]+%)\) compared to ([0-9a-f]+)")
 GLYPH = {"success": " ✅", "failure": " ❌"}
+# Other repositories' runs asked for in one call, one page; and one page
+# of this build's runs, or of a run's jobs.
+RUNS = 30
+PAGE = 100
+# The Waiting line lists at most this many runs' jobs, this build's runs
+# first, then those of at most MAX_REPOS other repositories.
+MAX_LISTINGS = 20
+MAX_REPOS = 5
+# ci-workflows' rebuilds of its prebuilt caches.
+CI_WORKFLOWS = "compiler-research/ci-workflows"
+# In progress only: it also runs on pull requests, whose runs would push
+# an older rebuild off one page of all of them.
+REBUILDS = (f"/repos/{CI_WORKFLOWS}/actions/workflows/publish-recipe.yml/"
+            f"runs?status=in_progress&per_page={RUNS}")
 
 
 def merge_base(gh, base: str, sha: str):
@@ -185,6 +203,28 @@ def best_effort(what: str, fn, *args):
         return None
 
 
+def since(items: list) -> str:
+    """When the oldest of \\p items, runs or jobs, was created, as the
+    history shows a time."""
+    return stamp(min(i.get("created_at") or "" for i in items)[:16])
+
+
+def rebuilds(gh, env):
+    """The Infra line if ci-workflows was rebuilding its prebuilt caches,
+    else None."""
+    runs = [r for r in gh.call("GET", REBUILDS)["workflow_runs"]
+            if r.get("event") in ("push", "workflow_dispatch")]
+    if not runs:
+        return None
+    web = env.get("GITHUB_SERVER_URL", "https://github.com")
+    links = ", ".join(f"[run]({web}/{CI_WORKFLOWS}/actions/runs/"
+                      f"{int(r['id'])})" for r in runs)
+    return (f"at {stamp(status_comment.now())} UTC, ci-workflows was "
+            f"rebuilding prebuilt caches since {since(runs)} UTC ({links}); "
+            "a row that failed with 'no prebuilt for key' may pass when "
+            "re-run after that.")
+
+
 def push(gh, env, pr: dict, before, show: set) -> dict:
     """What build pr['head']['sha'] brings; \\p before is the build before
     it, as the status comment has it, or None."""
@@ -205,6 +245,12 @@ def picked(job: dict) -> bool:
     return job["name"] == "pick" or job["name"].endswith(" / pick")
 
 
+def runs_of(gh, sha: str) -> list:
+    """Build sha's runs, one page."""
+    return gh.call("GET", f"actions/runs?head_sha={sha}&event=pull_request"
+                          f"&per_page={PAGE}")["workflow_runs"]
+
+
 def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
           sleep=time.sleep) -> dict:
     """Where build sha's macOS jobs went, from its runs' picks: the Mac if a
@@ -217,8 +263,7 @@ def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
     done = {}   # run id -> its finished pick jobs, or [] for none
     while True:
         early = time.monotonic() - start < appear
-        runs = gh.call("GET", f"actions/runs?head_sha={sha}&event="
-                              "pull_request&per_page=100")["workflow_runs"]
+        runs = runs_of(gh, sha)
         pending = False
         for run in runs:
             if run["id"] in done:
@@ -254,6 +299,78 @@ def macos(gh, sha: str, wait=WAIT, appear=APPEAR, poll=POLL,
                     "default": {"macOS": "hosted"}}
     return {"notes": {"macOS": ("hosted", "back on GitHub-hosted runners")},
             "default": {"macOS": "hosted"}}
+
+
+def labels(job: dict):
+    """A job's labels as a runner matches them, if one is self-hosted."""
+    got = frozenset(str(x).lower() for x in job.get("labels") or ())
+    return got if "self-hosted" in got else None
+
+
+def jobs(gh, run: str) -> list:
+    """The latest jobs of the run at path \\p run, one page."""
+    return gh.call("GET", f"{run}/jobs?filter=latest&per_page={PAGE}")["jobs"]
+
+
+def waiting(gh, env, sha: str, repos: list) -> dict:
+    """The Waiting line of build sha: its jobs queued for a self-hosted
+    runner, and the other jobs queued with the same labels in \\p repos,
+    from at most MAX_LISTINGS lists of jobs. None to remove it."""
+    at = status_comment.now()
+    runs = runs_of(gh, sha)
+    mine = [r for r in runs if r["status"] != "completed"]
+    whole = len(runs) < PAGE and len(mine) <= MAX_LISTINGS
+    queued = {}   # label set -> its jobs
+    for run in mine[:MAX_LISTINGS]:
+        js = jobs(gh, f"actions/runs/{int(run['id'])}")
+        whole = whole and len(js) < PAGE
+        for j in js:
+            if j["status"] == "queued" and labels(j):
+                queued.setdefault(labels(j), []).append(j)
+    if not queued:
+        return {"now": {"Waiting": None}}
+    # The other runs, each once, the queued ones of every repository first;
+    # none if this build's runs took every listing. This build's runs and
+    # this job's own are left out.
+    ours = {int(r["id"]) for r in runs} | {int(env.get("GITHUB_RUN_ID") or 0)}
+    left = MAX_LISTINGS - len(mine)
+    found, rest = {}, left > 0   # run id -> repo
+    for state in ("queued", "in_progress") if rest else ():
+        for repo in repos:
+            got = best_effort(f"waiting ({repo})", gh.call, "GET",
+                              f"/repos/{repo}/actions/runs?status={state}"
+                              f"&per_page={RUNS}")
+            rest = rest and got is not None and \
+                len(got["workflow_runs"]) < RUNS
+            for r in (got or {}).get("workflow_runs", ()):
+                if int(r["id"]) not in ours:
+                    found[int(r["id"])] = repo
+    rest = rest and len(found) <= left
+    counts = dict.fromkeys(queued, 0)
+    for rid, repo in list(found.items())[:left]:
+        js = best_effort(f"waiting ({repo})", jobs, gh,
+                         f"/repos/{repo}/actions/runs/{rid}")
+        rest = rest and js is not None and len(js) < PAGE
+        for j in js or ():
+            if j["status"] == "queued" and labels(j) in counts:
+                counts[labels(j)] += 1
+    named = ", ".join(r.split("/")[1] for r in repos)
+    parts = []
+    for k, js in sorted(queued.items(), key=lambda kj: min(
+            j.get("created_at") or "" for j in kj[1])):
+        # As this build's workflow wrote them: the pull request's text.
+        shown = code("[" + ", ".join(map(str, js[0]["labels"])) + "]")
+        n, m = len(js), counts[k]
+        part = (f"{'' if whole else 'at least '}{n} job{'s' * (n != 1)} "
+                f"for {shown} had waited since {since(js)} UTC")
+        # A count it could not finish is shown, even at 0.
+        if repos and (m or not rest):
+            part += (f"; {'' if rest else 'at least '}{m} other "
+                     f"job{'s' * (m != 1)} {'was' if m == 1 else 'were'} "
+                     f"queued with the same labels in {named}")
+        parts.append(part)
+    return {"now": {"Waiting": f"at {stamp(at)} UTC, " + " · ".join(parts)
+                    + "."}}
 
 
 def codecov(gh, sha: str) -> dict:
@@ -294,8 +411,8 @@ def pulls_of(gh, sha: str) -> list:
 
 def main(argv=None) -> int:
     step = (argv or sys.argv[1:] or [""])[0]
-    if step not in ("push", "macos", "codecov"):
-        raise SystemExit("usage: status.py push|macos|codecov")
+    if step not in BUDGET:
+        raise SystemExit("usage: status.py push|macos|waiting|codecov")
     env = os.environ
     with open(env["GITHUB_EVENT_PATH"]) as fh:
         event = json.load(fh)
@@ -311,6 +428,13 @@ def main(argv=None) -> int:
     repo = env.get("LINKED_REPO", "")
     if repo and not REPO.fullmatch(repo):
         raise SystemExit(f"error: linked-repo {repo!r} is not owner/name")
+    repos = [r.strip() for r in env.get("RUNNER_REPOS", "").split(",")
+             if r.strip()]
+    # Named by the part after the slash, so each once.
+    if len(repos) > MAX_REPOS or not all(map(REPO.fullmatch, repos)) or \
+            len({r.split("/")[-1] for r in repos}) < len(repos):
+        raise SystemExit(f"error: runner-repos {', '.join(repos)}: not at "
+                         f"most {MAX_REPOS} owner/name of different names")
     if step != "push" and step not in show:
         return 0
     # The job runs on Linux; Windows, where the tests also run, has no
@@ -321,7 +445,7 @@ def main(argv=None) -> int:
         signal.alarm(BUDGET[step])
     try:
         record(GitHub(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"]), env,
-               event, step, show, history)
+               event, step, show, history, repos)
     except OutOfTime as e:
         print(f"::warning title=ci-status::no {step} note ({e})")
     finally:
@@ -330,7 +454,17 @@ def main(argv=None) -> int:
     return 0
 
 
-def record(gh, env, event: dict, step: str, show: set, history: str):
+def change(data: dict, sha: str, got: dict) -> bool:
+    """Applies a step's answer \\p got to the comment's data: the notes of
+    build sha and, under "now", its lines about now."""
+    got = dict(got)
+    now = got.pop("now", {})
+    news = status_comment.record(data, sha, **got)
+    return status_comment.present(data, sha, now) or news
+
+
+def record(gh, env, event: dict, step: str, show: set, history: str,
+           repos):
     if step == "codecov":
         sha = event["check_run"]["head_sha"]
     else:
@@ -347,17 +481,23 @@ def record(gh, env, event: dict, step: str, show: set, history: str):
         return
     if step == "macos":
         got = best_effort("macOS", macos, gh, sha)
+    elif step == "waiting":
+        got = best_effort("waiting", waiting, gh, env, sha, repos)
     elif step == "codecov":
         got = best_effort("Codecov", codecov, gh, sha)
+    infra = None
+    if step == "push" and "infra" in show:
+        infra = best_effort("infra", rebuilds, gh, env)
     for pr in prs:
         if step == "push":
             before = best_effort("changes", status_comment.previous, gh,
                                  pr["number"], sha)
-            got = dict(push(gh, env, pr, before, show), push=True)
+            got = dict(push(gh, env, pr, before, show), push=True,
+                       now={"Infra": infra, "Waiting": None})
         if not got:
             continue
         best_effort("status comment", status_comment.update, gh, pr["number"],
-                    lambda data: status_comment.record(data, sha, **got),
+                    lambda data: change(data, sha, got),
                     history,
                     # Made on the first push, before most other comments.
                     step == "push")

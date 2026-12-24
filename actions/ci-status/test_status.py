@@ -42,8 +42,8 @@ class Seq:
 
 
 class FakeGitHub:
-    """Answers GETs from a dict of path (query dropped) to a value, an
-    exception to raise, or a Seq."""
+    """Answers GETs from a dict of path (with its query, or else without)
+    to a value, an exception to raise, or a Seq."""
 
     def __init__(self, routes):
         self.routes, self.paths = routes, []
@@ -54,7 +54,8 @@ class FakeGitHub:
 
     def call(self, method, path, body=None):
         self.paths.append(path)
-        got = self.routes[path.split("?")[0]]
+        got = self.routes[path if path in self.routes
+                          else path.split("?")[0]]
         if isinstance(got, Seq):
             got = got.next()
         if isinstance(got, Exception):
@@ -340,6 +341,214 @@ class TestCodecov(unittest.TestCase):
 RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW}}
 
 
+def runs(*rs):
+    return {"workflow_runs": list(rs)}
+
+
+def at(when):
+    """status_comment.now() at \\p when, HH:MM on 2026-12-24."""
+    return mock.patch.object(status.status_comment, "now",
+                             return_value=f"2026-12-24T{when}Z")
+
+
+class TestRebuilds(unittest.TestCase):
+    def rebuilds(self, *rs):
+        with at("09:52"):
+            return status.rebuilds(FakeGitHub({status.REBUILDS: runs(*rs)}),
+                                   ENV)
+
+    def test_runs_from_a_push_or_by_hand_in_progress(self):
+        web = "https://github.com/compiler-research/ci-workflows/actions/runs"
+        self.assertEqual(self.rebuilds(
+            {"id": "12", "event": "push",
+             "created_at": "2026-12-24T09:40:00Z",
+             "html_url": "https://evil.example/x"},
+            {"id": 13, "event": "workflow_dispatch",
+             "created_at": "2026-12-24T09:35:00Z"},
+            {"id": 14, "event": "schedule",
+             "created_at": "2026-12-24T08:00:00Z"},
+            {"id": 15, "event": "pull_request",
+             "created_at": "2026-12-24T08:00:00Z"}), (
+            "at 12-24 09:52 UTC, ci-workflows was rebuilding prebuilt caches "
+            f"since 12-24 09:35 UTC ([run]({web}/12), [run]({web}/13)); a row "
+            "that failed with 'no prebuilt for key' may pass when re-run "
+            "after that."))
+
+    def test_none(self):
+        self.assertIsNone(self.rebuilds(
+            {"id": 15, "event": "pull_request"}))
+
+    def test_an_id_that_is_not_a_number_gives_no_line(self):
+        with self.assertRaises(ValueError):
+            self.rebuilds({"id": "1)[x](http://e", "event": "push"})
+
+
+def job(i, state="queued", labels=("self-hosted", "cuda"), at="09:35"):
+    return {"id": i, "status": state, "labels": list(labels),
+            "created_at": f"2026-12-24T{at}:10Z"}
+
+
+def jobs(*js):
+    return {"jobs": list(js)}
+
+
+def run(i, state="queued"):
+    return {"id": i, "status": state}
+
+
+def other(repo, state, size=30):
+    return f"/repos/{repo}/actions/runs?status={state}&per_page={size}"
+
+
+def listing(repo, i):
+    return f"/repos/{repo}/actions/runs/{i}/jobs?filter=latest&per_page=100"
+
+
+class TestWaiting(unittest.TestCase):
+    LABELS = status.code("[self-hosted, CUDA]")
+    OWN = (f"at 12-24 09:52 UTC, 2 jobs for {LABELS} had waited since "
+           "12-24 09:35 UTC")
+
+    def routes(self, **more):
+        r = {"actions/runs": runs(run(5, "in_progress"), run(6, "completed")),
+             "actions/runs/5/jobs": jobs(
+                 job(1, labels=("self-hosted", "CUDA")),
+                 job(2, at="09:40"), job(3, labels=("ubuntu-24.04",)),
+                 job(4, "in_progress")),
+             # This build's run and this job's; and one that goes from
+             # queued to in progress between the two calls.
+             other("a/x", "queued"): runs(run(20), run(5), run(99)),
+             other("a/x", "in_progress"): runs(run(20, "in_progress")),
+             "/repos/a/x/actions/runs/20/jobs": jobs(
+                 job(30, labels=("Self-Hosted", "cuda")),
+                 job(31, labels=("self-hosted", "cuda", "gpu")),
+                 job(32, labels=("self-hosted",)), job(33, "in_progress"))}
+        r.update(more)
+        return r
+
+    def waiting(self, gh, repos=("a/x",)):
+        with at("09:52"), contextlib.redirect_stdout(io.StringIO()) as out:
+            got = status.waiting(gh, ENV, NEW, list(repos))
+        self.out = out.getvalue()
+        return got["now"]["Waiting"]
+
+    def test_own_and_others_queued_with_the_same_labels(self):
+        gh = FakeGitHub(self.routes())
+        # The label set, case aside, is the same; a superset or a subset is
+        # not.
+        self.assertEqual(self.waiting(gh), self.OWN + (
+            "; 1 other job was queued with the same labels in x."))
+        self.assertEqual(gh.paths[0], f"actions/runs?head_sha={NEW}&event="
+                                      "pull_request&per_page=100")
+        self.assertEqual([p for p in gh.paths if "/jobs" in p],
+                         ["actions/runs/5/jobs?filter=latest&per_page=100",
+                          listing("a/x", 20)])
+
+    def test_nothing_queued_removes_the_line(self):
+        gh = FakeGitHub(self.routes(**{"actions/runs/5/jobs": jobs(
+            job(1, "in_progress"), job(3, labels=("ubuntu-24.04",)))}))
+        self.assertIsNone(self.waiting(gh))
+        self.assertEqual(len(gh.paths), 2)
+
+    def test_no_other_job_leaves_the_clause_out(self):
+        gh = FakeGitHub(self.routes(**{
+            "/repos/a/x/actions/runs/20/jobs": jobs(job(33, "in_progress"))}))
+        self.assertEqual(self.waiting(gh), self.OWN + ".")
+        self.assertEqual(self.waiting(FakeGitHub(self.routes()), ()),
+                         self.OWN + ".")
+
+    def test_a_failing_call_says_at_least(self):
+        gh = FakeGitHub(self.routes(**{
+            other("a/x", "in_progress"): missing("x")}))
+        self.assertIn("; at least 1 other job was queued with the same "
+                      "labels in x.", self.waiting(gh))
+        self.assertIn("no waiting (a/x) note", self.out)
+        gh = FakeGitHub(self.routes(**{
+            other("a/x", "in_progress"): runs(run(23, "in_progress")),
+            "/repos/a/x/actions/runs/23/jobs": missing("x")}))
+        self.assertIn("; at least 1 other job", self.waiting(gh))
+
+    def test_one_clause_per_label_set_oldest_first(self):
+        gh = FakeGitHub(self.routes(**{"actions/runs/5/jobs": jobs(
+            job(1, at="09:50"),
+            job(2, labels=("self-hosted", "macOS"), at="09:10"))}))
+        self.assertRegex(self.waiting(gh, ()),
+                         r"^at 12-24 09:52 UTC, 1 job for .*macOS.* · 1 job "
+                         r"for .*cuda")
+
+    def test_label_sets_by_their_oldest_job_across_a_year(self):
+        new_year = dict(job(3), created_at="2027-01-01T00:10:00Z")
+        gh = FakeGitHub(self.routes(**{"actions/runs/5/jobs": jobs(
+            dict(job(1, labels=("self-hosted", "a")),
+                 created_at="2027-01-01T00:20:00Z"),
+            dict(job(2), created_at="2026-12-31T23:50:00Z"),
+            dict(new_year, labels=["self-hosted", "b"]),
+            dict(job(4), created_at="2027-01-01T00:30:00Z"))}))
+        self.assertRegex(self.waiting(gh, ()), r"cuda.* · .*\bb\b.* · .*\ba\b")
+
+    def test_the_queued_runs_of_every_repository_come_first(self):
+        gh = FakeGitHub(self.routes(**{
+            other("a/x", "in_progress"): runs(run(23, "in_progress")),
+            "/repos/a/x/actions/runs/23/jobs": jobs(job(34)),
+            other("c/z", "queued"): runs(run(40)),
+            other("c/z", "in_progress"): runs(),
+            "/repos/c/z/actions/runs/40/jobs": jobs(job(41))}))
+        self.assertIn("; 3 other jobs were queued with the same labels in "
+                      "x, z.", self.waiting(gh, ("a/x", "c/z")))
+        self.assertLess(gh.paths.index(listing("c/z", 40)),
+                        gh.paths.index(listing("a/x", 23)))
+
+    def test_a_cap_the_first_repository_spends(self):
+        with mock.patch.object(status, "MAX_LISTINGS", 2):
+            gh = FakeGitHub(self.routes(**{
+                other("a/x", "queued"): runs(run(20), run(22)),
+                other("c/z", "queued"): runs(run(40)),
+                other("c/z", "in_progress"): runs()}))
+            got = self.waiting(gh, ("a/x", "c/z"))
+        self.assertIn("; at least 1 other job was queued with the same "
+                      "labels in x, z.", got)
+        self.assertNotIn(listing("a/x", 22), gh.paths)
+        self.assertNotIn(listing("c/z", 40), gh.paths)
+
+    def test_a_cap_this_builds_runs_spend(self):
+        with mock.patch.object(status, "MAX_LISTINGS", 1):
+            gh = FakeGitHub(self.routes(**{"actions/runs": runs(
+                run(5, "in_progress"), run(7))}))
+            self.assertEqual(self.waiting(gh), (
+                f"at 12-24 09:52 UTC, at least 2 jobs for {self.LABELS} had "
+                "waited since 12-24 09:35 UTC; at least 0 other jobs were "
+                "queued with the same labels in x."))
+        self.assertFalse([p for p in gh.paths if "a/x" in p])
+        with mock.patch.object(status, "MAX_LISTINGS", 1):
+            # Without repositories, nothing to count.
+            self.assertTrue(self.waiting(gh, ()).endswith("09:35 UTC."))
+
+    def test_a_full_page_says_at_least(self):
+        many = [run(i, "completed") for i in range(100, 199)]
+        got = self.waiting(FakeGitHub(self.routes(**{
+            "actions/runs": runs(run(5, "in_progress"), *many)})))
+        self.assertTrue(got.startswith("at 12-24 09:52 UTC, at least 2 jobs"))
+        with mock.patch.object(status, "PAGE", 3):
+            got = self.waiting(FakeGitHub(self.routes(**{
+                "/repos/a/x/actions/runs/20/jobs?filter=latest&per_page=3":
+                    jobs(job(30), job(31, "in_progress"), job(32))})))
+        self.assertIn("UTC, at least 2 jobs for", got)
+        self.assertIn("UTC; at least 2 other jobs", got)
+        with mock.patch.object(status, "RUNS", 1):
+            got = self.waiting(FakeGitHub(self.routes(**{
+                other("a/x", "queued", 1): runs(run(20)),
+                other("a/x", "in_progress", 1): runs()})))
+        self.assertIn("UTC; at least 1 other job", got)
+
+    def test_a_hostile_label_is_one_code_span(self):
+        evil = "x` @dev <b>[l](http://e)"
+        gh = FakeGitHub(self.routes(**{"actions/runs/5/jobs": jobs(
+            job(1, labels=("self-hosted", evil)))}))
+        self.assertTrue(self.waiting(gh, ()).startswith(
+            "at 12-24 09:52 UTC, 1 job for "
+            + status.code(f"[self-hosted, {evil}]") + " had"))
+
+
 class TestMain(unittest.TestCase):
     def setUp(self):
         # The open pull request at the commit, and the build before it in
@@ -436,6 +645,24 @@ class TestMain(unittest.TestCase):
             self.main(RUN, SHOW="linked",
                       LINKED_REPO="cppjit")
 
+    def test_bad_runner_repos(self):
+        for repos in ("o/r, cppjit", "o/x,p/x",
+                      ",".join(f"o/r{i}" for i in range(6))):
+            with self.assertRaisesRegex(SystemExit, "runner-repos"):
+                self.main(RUN, SHOW="waiting", RUNNER_REPOS=repos)
+
+    def test_the_waiting_step_edits_the_comment(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        with mock.patch.object(status, "GitHub", return_value=FakeGitHub(
+                TestWaiting().routes())), \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a: change(data)):
+            self.main(RUN, step="waiting", SHOW="waiting",
+                      RUNNER_REPOS="a/x")
+        self.assertRegex(data["now"]["Waiting"], r"^at \d\d-\d\d \d\d:\d\d "
+                         r"UTC, 2 jobs for .* in x\.$")
+
     def test_a_bad_show(self):
         with self.assertRaisesRegex(SystemExit, "show macOS"):
             self.main(RUN, SHOW="changes,macOS")
@@ -495,6 +722,25 @@ class TestMain(unittest.TestCase):
     def test_a_push_without_news_is_still_a_build(self):
         b, = self.record(changes="", link=("none", "no x branch"))
         self.assertEqual((b["sha"], b["changes"]), (NEW, ""))
+
+    def test_a_push_replaces_the_lines_about_now(self):
+        data = status.status_comment.empty()
+        data["now"] = {"Infra": "old", "Waiting": "w"}
+        with mock.patch.object(status, "rebuilds", return_value="r") as rb, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a: change(data)):
+            self.main(RUN, SHOW="changes,infra")
+            self.assertEqual(data["now"], {"Infra": "r"})
+            self.main(RUN, SHOW="changes")
+        rb.assert_called_once()
+        self.assertNotIn("now", data)
+
+    def test_other_steps_leave_the_lines_about_now(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        data["now"] = {"Infra": "i"}
+        status.change(data, NEW, {"notes": {"macOS": ("mac", "Mac")}})
+        self.assertEqual(data["now"], {"Infra": "i"})
 
     def test_a_first_build_has_no_changes(self):
         b, = self.record(previous=None)
