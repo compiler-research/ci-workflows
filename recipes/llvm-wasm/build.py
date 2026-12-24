@@ -2,22 +2,17 @@
 """Builds an LLVM/Clang install tree cross-compiled for wasm32 via emsdk.
 
 Recipe-specific bits live here (emsdk install/activate, source clone,
-patch application, native-tblgen bootstrap, emcmake/emmake, two
-cmake --install passes). Shared scaffolding (env validation,
-SRC_COMMIT recording, LLVM_DISTRIBUTION_COMPONENTS plumbing) comes
-from actions/lib/llvm_build.py.
+patch application, emcmake/emmake, cmake --install). Shared scaffolding
+(env validation, SRC_COMMIT recording, LLVM_DISTRIBUTION_COMPONENTS
+plumbing) comes from actions/lib/llvm_build.py.
 
 Layout shipped under OUT_DIR/install/:
-  native_build/ -- host install tree: tblgen binaries, transitive
-                   LLVM libs (LLVMSupport, LLVMTableGen, ...), cmake
-                   configs. Bootstraps the consumer's host
-                   cppinterop-tblgen via find_package(LLVM).
   build/        -- wasm install tree: clang*/LLVM* libs built for
                    wasm32-unknown-emscripten, cmake configs, headers.
                    Consumer uses for find_package(LLVM/Clang) under
                    emcmake.
 
-Both trees use cmake --install with relocatable cmake configs
+The tree is installed with relocatable cmake configs
 (LLVMTargets.cmake derives prefix from ${CMAKE_CURRENT_LIST_DIR}),
 so the asset extracts to any consumer workspace path correctly.
 
@@ -90,7 +85,7 @@ WASM_TARGETS: list[str] = ["libclang", "clangInterpreter", "clangStaticAnalyzerC
 
 # The emsdk a bare major builds with. Changing it moves every such cell's
 # key, since the key hashes this file.
-DEFAULT_EMSDK = "4.0.9"
+DEFAULT_EMSDK = "6.0.8"
 
 WINDOWS = sys.platform == "win32"
 EXE = ".exe" if WINDOWS else ""
@@ -208,19 +203,16 @@ def run_in_emsdk(tool: str, args: list[str], emsdk_dir: Path, cwd: Path,
 
 
 def _walk_built_libs(build_dir: Path) -> list[str]:
-    """Return clang*/LLVM* component names for every static library in
-    build_dir/lib/: libLLVMSupport.a from emcc, gcc and clang, and
-    LLVMSupport.lib from MSVC, which builds the Windows native stage."""
+    """Return clang*/LLVM*/lld* component names for every static library
+    in build_dir/lib/, which emcc names lib*.a on every host."""
     out: list[str] = []
     lib = build_dir / "lib"
     if not lib.is_dir():
         return out
     for f in sorted(lib.iterdir()):
-        if f.suffix not in (".a", ".lib"):
+        if f.suffix != ".a" or not f.stem.startswith("lib"):
             continue
-        base = f.stem
-        if f.suffix == ".a" and base.startswith("lib"):
-            base = base[3:]
+        base = f.stem[3:]
         # libclang.a's cmake target is `libclang` (lib prefix is part of
         # the target name). Stripping it collapses to bare `clang`, which
         # cmake then resolves to the clang-driver executable component
@@ -236,19 +228,6 @@ def _walk_built_libs(build_dir: Path) -> list[str]:
                 or base.startswith("lld") or base == "libclang"):
             out.append(base)
     return out
-
-
-def _native_dist_components(build_dir: Path) -> list[str]:
-    """Host-stage DIST: tblgens + cmake-exports + llvm-headers + every
-    built LLVM*/clang* lib. Drops `clangInterpreter` and `clang` (not
-    built on the host bootstrap) and `llvm-config` (the consumer's
-    find_package path doesn't need it).
-    """
-    return [
-        "llvm-tblgen", "clang-tblgen",
-        "cmake-exports", "llvm-headers",
-    ] + _walk_built_libs(build_dir)
-
 
 def _wasm_dist_components(build_dir: Path) -> list[str]:
     """Wasm-stage DIST: clang headers + cmake-exports + libs we built.
@@ -297,47 +276,13 @@ def main() -> int:
     apply_patches(repo, version)
 
     install_root = out_dir / "install"
-    native_install = install_root / "native_build"
     wasm_install = install_root / "build"
-
-    # Native tblgen bootstrap. emcmake's wasm clang can't build host
-    # binaries; LLVM_NATIVE_TOOL_DIR points at this directory.
-    native_build = repo / "native_build"
-    native_build.mkdir(exist_ok=True)
-    subprocess.run(
-        ["cmake",
-         "-DLLVM_ENABLE_PROJECTS=clang",
-         "-DLLVM_TARGETS_TO_BUILD=host",
-         "-DCMAKE_BUILD_TYPE=Release",
-         f"-DCMAKE_INSTALL_PREFIX={native_install}",
-         "-G", "Ninja",
-         "../llvm"],
-        check=True, cwd=native_build,
-    )
-    subprocess.run(
-        ["cmake", "--build", ".",
-         "--target", "llvm-tblgen", "clang-tblgen",
-         "--parallel", ncpus],
-        check=True, cwd=native_build,
-    )
-    # Install host tree with a tailored DIST: skip the consumer-tier
-    # components (clang, clangInterpreter) the bootstrap doesn't need.
-    # `cwd` switch is required: run_install_distribution operates on `.`.
-    os.chdir(native_build)
-    llvm_build.run_install_distribution(
-        ";".join(_native_dist_components(native_build))
-    )
-    os.chdir(work_dir)
 
     build = repo / "build"
     build.mkdir(exist_ok=True)
-    # LLVM_TABLEGEN / CLANG_TABLEGEN are explicit binary paths; setting
-    # them bypasses the nested `build/NATIVE/` sub-cmake that
-    # LLVM_NATIVE_TOOL_DIR alone doesn't always suppress. The nested
-    # configure was failing on its own RPATH-at-install rules (mirrors
-    # the issue CMAKE_BUILD_WITH_INSTALL_RPATH=ON fixes for the outer
-    # build). CROSS_TOOLCHAIN_FLAGS_NATIVE forwards the same RPATH flag
-    # as a defensive measure if any other nested configure still fires.
+    # The wasm compiler cannot build the host tblgens, so LLVM configures
+    # a nested host build for them in build/NATIVE/, which is not
+    # shipped. CROSS_TOOLCHAIN_FLAGS_NATIVE gives it the host compiler.
     native_toolchain_flags = (
         "-DCMAKE_C_COMPILER=cl;-DCMAKE_CXX_COMPILER=cl"
         if WINDOWS else

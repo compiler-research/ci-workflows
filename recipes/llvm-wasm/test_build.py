@@ -48,16 +48,14 @@ class EmsdkPlumbingTests(unittest.TestCase):
                 self.assertEqual(env.get("EM_COMPILER_WRAPPER"),
                                  "ccache" if windows else None)
 
-    def test_static_libraries_are_found_under_both_naming_schemes(self):
-        # MSVC builds the Windows native stage: LLVMSupport.lib, not
-        # libLLVMSupport.a. Missing it shipped a native tree without libs.
+    def test_static_libraries_are_named_after_their_targets(self):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "lib").mkdir()
-            for name in ("libLLVMSupport.a", "LLVMTableGen.lib", "libclang.lib",
-                         "lldWasm.lib", "libz.a", "LLVMSupport.pdb"):
+            for name in ("libLLVMSupport.a", "libclang.a", "liblldWasm.a",
+                         "libclangInterpreter.a", "libz.a", "LLVMSupport.pdb"):
                 (Path(d) / "lib" / name).touch()
             self.assertEqual(sorted(build._walk_built_libs(Path(d))),
-                             ["LLVMSupport", "LLVMTableGen", "libclang",
+                             ["LLVMSupport", "clangInterpreter", "libclang",
                               "lldWasm"])
 
 
