@@ -11,7 +11,7 @@ on:
       show:
         description: >-
           What to report, comma-separated: changes, linked, macos, codecov,
-          infra.
+          infra, waiting.
         type: string
         default: 'changes,linked,macos,codecov'
       linked-repo:
@@ -24,11 +24,17 @@ on:
         description: "'details' or 'none'."
         type: string
         default: 'details'
+      runner-repos:
+        description: >-
+          Comma-separated owner/name of at most 5 public repositories whose
+          jobs share the self-hosted runners.
+        type: string
+        default: ''
 
 jobs:
   status:
     runs-on: ubuntu-latest
-    # Its steps bound themselves, to 15 minutes at most, most of it waiting
+    # Its steps bound themselves, to 16 minutes at most, most of it waiting
     # for the build's runs to pick their macOS runner: a timed-out job would
     # fail a check.
     timeout-minutes: 20
@@ -66,3 +72,4 @@ jobs:
           show: ${{ inputs.show }}
           linked-repo: ${{ inputs.linked-repo }}
           history: ${{ inputs.history }}
+          runner-repos: ${{ inputs.runner-repos }}

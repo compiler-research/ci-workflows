@@ -3,16 +3,16 @@ description: >-
   Keep one comment on a pull request about how its CI ran: what changed
   since the build before, with a rebase left out; the branch of the same
   name in the author's fork of a linked repository; where the macOS jobs
-  ran; Codecov's results; whether ci-workflows was rebuilding its caches.
-  For the workflow_run and check_run job of
-  .github/workflows/ci-status.yml, which never runs the pull request's
-  code. See docs/ci-status.md.
+  ran; Codecov's results; whether ci-workflows was rebuilding its caches;
+  which jobs waited for a self-hosted runner. For the workflow_run and
+  check_run job of .github/workflows/ci-status.yml, which never runs the
+  pull request's code. See docs/ci-status.md.
 
 inputs:
   show:
     description: >-
       What to report, comma-separated: changes, linked, macos, codecov,
-      infra.
+      infra, waiting.
     default: 'changes,linked,macos,codecov'
   linked-repo:
     description: >-
@@ -24,6 +24,11 @@ inputs:
       'details': the latest notes and, folded, every build; 'none': the
       latest notes alone.
     default: 'details'
+  runner-repos:
+    description: >-
+      Comma-separated owner/name of at most 5 public repositories whose
+      jobs share the self-hosted runners, for the Waiting line.
+    default: ''
 
 runs:
   using: composite
@@ -48,6 +53,17 @@ runs:
         SHOW: ${{ inputs.show }}
         HISTORY: ${{ inputs.history }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" macos
+
+    # After the macOS step, by which the build's runs have shown.
+    - name: Record what waits for a self-hosted runner
+      if: ${{ !cancelled() && github.event_name == 'workflow_run' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        SHOW: ${{ inputs.show }}
+        HISTORY: ${{ inputs.history }}
+        RUNNER_REPOS: ${{ inputs.runner-repos }}
+      run: python3 "${GITHUB_ACTION_PATH}/status.py" waiting
 
     - name: Record Codecov's results
       if: github.event_name == 'check_run'
