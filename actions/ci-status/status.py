@@ -7,7 +7,8 @@ Branch names and anything else a pull request sets go into the comment in
 code spans and into git as plain arguments.
 
   status.py push    what changed since the build before (with the rebase
-                    left out) and the linked branch, if any
+                    left out), the linked branch, if any, and whether
+                    ci-workflows was rebuilding its prebuilt caches
   status.py macos   where this build's macOS jobs ran, once its runs have
                     picked
   status.py codecov Codecov's patch and project results, on its check_run
@@ -35,9 +36,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
-from status_comment import short  # noqa: E402
+from status_comment import short, stamp  # noqa: E402
 
-SHOW = {"changes", "linked", "macos", "codecov"}
+SHOW = {"changes", "linked", "macos", "codecov", "infra"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -69,6 +70,14 @@ CODECOV_TITLE = re.compile(r"[\w%.(),:+ -]{0,200}", re.ASCII)
 PATCH = re.compile(r"([\d.]+%) of diff hit \(target ([\d.]+%)\)")
 PROJECT = re.compile(r"([\d.]+%) \(([+-][\d.]+%)\) compared to ([0-9a-f]+)")
 GLYPH = {"success": " ✅", "failure": " ❌"}
+# Runs asked for in one call, one page.
+RUNS = 30
+# ci-workflows' rebuilds of its prebuilt caches.
+CI_WORKFLOWS = "compiler-research/ci-workflows"
+# In progress only: it also runs on pull requests, whose runs would push
+# an older rebuild off one page of all of them.
+REBUILDS = (f"/repos/{CI_WORKFLOWS}/actions/workflows/publish-recipe.yml/"
+            f"runs?status=in_progress&per_page={RUNS}")
 
 
 def merge_base(gh, base: str, sha: str):
@@ -183,6 +192,28 @@ def best_effort(what: str, fn, *args):
         print(f"::warning title=ci-status::no {what} note "
               f"({type(e).__name__}: {escape(str(e))[:500]})")
         return None
+
+
+def since(items: list) -> str:
+    """When the oldest of \\p items, runs or jobs, was created, as the
+    history shows a time."""
+    return stamp(min(i.get("created_at") or "" for i in items)[:16])
+
+
+def rebuilds(gh, env):
+    """The Infra line if ci-workflows was rebuilding its prebuilt caches,
+    else None."""
+    runs = [r for r in gh.call("GET", REBUILDS)["workflow_runs"]
+            if r.get("event") in ("push", "workflow_dispatch")]
+    if not runs:
+        return None
+    web = env.get("GITHUB_SERVER_URL", "https://github.com")
+    links = ", ".join(f"[run]({web}/{CI_WORKFLOWS}/actions/runs/"
+                      f"{int(r['id'])})" for r in runs)
+    return (f"at {stamp(status_comment.now())} UTC, ci-workflows was "
+            f"rebuilding prebuilt caches since {since(runs)} UTC ({links}); "
+            "a row that failed with 'no prebuilt for key' may pass when "
+            "re-run after that.")
 
 
 def push(gh, env, pr: dict, before, show: set) -> dict:
@@ -330,6 +361,15 @@ def main(argv=None) -> int:
     return 0
 
 
+def change(data: dict, sha: str, got: dict) -> bool:
+    """Applies a step's answer \\p got to the comment's data: the notes of
+    build sha and, under "now", its lines about now."""
+    got = dict(got)
+    now = got.pop("now", {})
+    news = status_comment.record(data, sha, **got)
+    return status_comment.present(data, sha, now) or news
+
+
 def record(gh, env, event: dict, step: str, show: set, history: str):
     if step == "codecov":
         sha = event["check_run"]["head_sha"]
@@ -349,15 +389,19 @@ def record(gh, env, event: dict, step: str, show: set, history: str):
         got = best_effort("macOS", macos, gh, sha)
     elif step == "codecov":
         got = best_effort("Codecov", codecov, gh, sha)
+    infra = None
+    if step == "push" and "infra" in show:
+        infra = best_effort("infra", rebuilds, gh, env)
     for pr in prs:
         if step == "push":
             before = best_effort("changes", status_comment.previous, gh,
                                  pr["number"], sha)
-            got = dict(push(gh, env, pr, before, show), push=True)
+            got = dict(push(gh, env, pr, before, show), push=True,
+                       now={"Infra": infra})
         if not got:
             continue
         best_effort("status comment", status_comment.update, gh, pr["number"],
-                    lambda data: status_comment.record(data, sha, **got),
+                    lambda data: change(data, sha, got),
                     history,
                     # Made on the first push, before most other comments.
                     step == "push")

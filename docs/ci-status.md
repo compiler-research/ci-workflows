@@ -39,6 +39,13 @@ when they change. Folded below, every push with the notes it brought:
   runners otherwise, noted when it changes back ("back on GitHub-hosted
   runners"). Until a pick has finished, the job waits up to 90 seconds for
   runs that show late, and at most 8 minutes in all.
+- **Infra** (with `infra` in `show`): whether ci-workflows'
+  `publish-recipe.yml` was running from a push or by hand, rebuilding its
+  prebuilt caches, at the push and since when (as the history dates a
+  push, `12-24 09:35 UTC`), with links to the runs: a row that failed with
+  "no prebuilt for key" may pass when re-run after that. A rebuild still
+  queued, or one that was cancelled and left a cache missing, is not
+  noticed.
 
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
@@ -65,11 +72,11 @@ GitHub cannot edit a comment conditionally, so each reads its edit back and
 makes it again until it holds, and warns when it cannot.
 
 The block can also hold lines about now (Waiting, Infra), shown under the
-notes and never in the history, which their writers replace or remove. The
-"Updated" time covers the builds and notes only; each line about now says
-when it was seen. A writer that finds the comment's body different from
-what its block renders rewrites it, news or not, so lines that a writer
-from before dropped come back.
+notes and never in the history. They are snapshots, dated in their text,
+until the next push replaces them. The "Updated" time covers the builds and
+notes only. A writer that finds the comment's body different from what its
+block renders rewrites it, news or not, so lines that a writer from before
+dropped come back.
 
 ## Why `workflow_run`
 
@@ -104,7 +111,7 @@ show late. Leave `macos` out of `show` where no build calls
 `pick-macos.yml`. It spends a few dozen of the repository's API requests,
 1000 an hour for its token, shared with every other workflow; while Actions
 is slow, a poll every 40 seconds of the runs and of each run not yet
-decided brings that to about a hundred.
+decided brings that to about a hundred. Infra adds 1.
 
 The job holds a token that can write, so the caller pins `ci-status.yml` to
 a full SHA, and the workflow runs `actions/ci-status` from a checkout of
@@ -159,7 +166,7 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos,codecov` | what to look up |
+| `show` | `changes,linked,macos,codecov` | what to look up; also `infra` |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 

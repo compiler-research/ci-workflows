@@ -42,8 +42,8 @@ class Seq:
 
 
 class FakeGitHub:
-    """Answers GETs from a dict of path (query dropped) to a value, an
-    exception to raise, or a Seq."""
+    """Answers GETs from a dict of path (with its query, or else without)
+    to a value, an exception to raise, or a Seq."""
 
     def __init__(self, routes):
         self.routes, self.paths = routes, []
@@ -54,7 +54,8 @@ class FakeGitHub:
 
     def call(self, method, path, body=None):
         self.paths.append(path)
-        got = self.routes[path.split("?")[0]]
+        got = self.routes[path if path in self.routes
+                          else path.split("?")[0]]
         if isinstance(got, Seq):
             got = got.next()
         if isinstance(got, Exception):
@@ -340,6 +341,48 @@ class TestCodecov(unittest.TestCase):
 RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW}}
 
 
+def runs(*rs):
+    return {"workflow_runs": list(rs)}
+
+
+def at(when):
+    """status_comment.now() at \\p when, HH:MM on 2026-12-24."""
+    return mock.patch.object(status.status_comment, "now",
+                             return_value=f"2026-12-24T{when}Z")
+
+
+class TestRebuilds(unittest.TestCase):
+    def rebuilds(self, *rs):
+        with at("09:52"):
+            return status.rebuilds(FakeGitHub({status.REBUILDS: runs(*rs)}),
+                                   ENV)
+
+    def test_runs_from_a_push_or_by_hand_in_progress(self):
+        web = "https://github.com/compiler-research/ci-workflows/actions/runs"
+        self.assertEqual(self.rebuilds(
+            {"id": "12", "event": "push",
+             "created_at": "2026-12-24T09:40:00Z",
+             "html_url": "https://evil.example/x"},
+            {"id": 13, "event": "workflow_dispatch",
+             "created_at": "2026-12-24T09:35:00Z"},
+            {"id": 14, "event": "schedule",
+             "created_at": "2026-12-24T08:00:00Z"},
+            {"id": 15, "event": "pull_request",
+             "created_at": "2026-12-24T08:00:00Z"}), (
+            "at 12-24 09:52 UTC, ci-workflows was rebuilding prebuilt caches "
+            f"since 12-24 09:35 UTC ([run]({web}/12), [run]({web}/13)); a row "
+            "that failed with 'no prebuilt for key' may pass when re-run "
+            "after that."))
+
+    def test_none(self):
+        self.assertIsNone(self.rebuilds(
+            {"id": 15, "event": "pull_request"}))
+
+    def test_an_id_that_is_not_a_number_gives_no_line(self):
+        with self.assertRaises(ValueError):
+            self.rebuilds({"id": "1)[x](http://e", "event": "push"})
+
+
 class TestMain(unittest.TestCase):
     def setUp(self):
         # The open pull request at the commit, and the build before it in
@@ -495,6 +538,25 @@ class TestMain(unittest.TestCase):
     def test_a_push_without_news_is_still_a_build(self):
         b, = self.record(changes="", link=("none", "no x branch"))
         self.assertEqual((b["sha"], b["changes"]), (NEW, ""))
+
+    def test_a_push_replaces_the_lines_about_now(self):
+        data = status.status_comment.empty()
+        data["now"] = {"Infra": "old", "Waiting": "w"}
+        with mock.patch.object(status, "rebuilds", return_value="r") as rb, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a: change(data)):
+            self.main(RUN, SHOW="changes,infra")
+            self.assertEqual(data["now"], {"Infra": "r", "Waiting": "w"})
+            self.main(RUN, SHOW="changes")
+        rb.assert_called_once()
+        self.assertEqual(data["now"], {"Waiting": "w"})
+
+    def test_other_steps_leave_the_lines_about_now(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        data["now"] = {"Infra": "i"}
+        status.change(data, NEW, {"notes": {"macOS": ("mac", "Mac")}})
+        self.assertEqual(data["now"], {"Infra": "i"})
 
     def test_a_first_build_has_no_changes(self):
         b, = self.record(previous=None)

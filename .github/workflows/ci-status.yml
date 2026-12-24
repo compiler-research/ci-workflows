@@ -10,7 +10,8 @@ on:
     inputs:
       show:
         description: >-
-          What to report, comma-separated: changes, linked, macos, codecov.
+          What to report, comma-separated: changes, linked, macos, codecov,
+          infra.
         type: string
         default: 'changes,linked,macos,codecov'
       linked-repo:

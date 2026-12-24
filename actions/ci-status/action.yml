@@ -3,14 +3,16 @@ description: >-
   Keep one comment on a pull request about how its CI ran: what changed
   since the build before, with a rebase left out; the branch of the same
   name in the author's fork of a linked repository; where the macOS jobs
-  ran; Codecov's results. For the workflow_run and check_run job of
+  ran; Codecov's results; whether ci-workflows was rebuilding its caches.
+  For the workflow_run and check_run job of
   .github/workflows/ci-status.yml, which never runs the pull request's
   code. See docs/ci-status.md.
 
 inputs:
   show:
     description: >-
-      What to report, comma-separated: changes, linked, macos, codecov.
+      What to report, comma-separated: changes, linked, macos, codecov,
+      infra.
     default: 'changes,linked,macos,codecov'
   linked-repo:
     description: >-
