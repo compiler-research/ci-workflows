@@ -1,0 +1,134 @@
+diff --git a/clang/lib/Interpreter/IncrementalExecutor.cpp b/clang/lib/Interpreter/IncrementalExecutor.cpp
+index d2fd639..6525676 100644
+--- a/clang/lib/Interpreter/IncrementalExecutor.cpp
++++ b/clang/lib/Interpreter/IncrementalExecutor.cpp
+@@ -14,6 +14,8 @@
+ #include "OrcIncrementalExecutor.h"
+ #ifdef __EMSCRIPTEN__
+ #include "Wasm.h"
++#include "llvm/MC/TargetRegistry.h"
++#include "llvm/Target/TargetMachine.h"
+ #endif // __EMSCRIPTEN__
+
+ #include "clang/Basic/TargetInfo.h"
+@@ -400,7 +402,20 @@ IncrementalExecutorBuilder::create(llvm::orc::ThreadSafeContext &TSC,
+   llvm::Error Err = llvm::Error::success();
+   std::unique_ptr<IncrementalExecutor> Executor;
+ #ifdef __EMSCRIPTEN__
+-  Executor = std::make_unique<WasmIncrementalExecutor>(Err, LLVMArgs);
++  std::string ErrorString;
++  const llvm::Target *Target =
++      llvm::TargetRegistry::lookupTarget(TT, ErrorString);
++  if (!Target)
++    return llvm::make_error<llvm::StringError>(
++        "Failed to create Wasm Target: " + ErrorString,
++        llvm::inconvertibleErrorCode());
++  std::unique_ptr<llvm::TargetMachine> TM(Target->createTargetMachine(
++      TT, "", "", llvm::TargetOptions(), llvm::Reloc::Model::PIC_));
++  if (!TM)
++    return llvm::make_error<llvm::StringError>(
++        "Failed to create Wasm TargetMachine", llvm::inconvertibleErrorCode());
++  Executor =
++      std::make_unique<WasmIncrementalExecutor>(Err, std::move(TM), LLVMArgs);
+ #else
+   Executor = std::make_unique<OrcIncrementalExecutor>(TSC, *JITBuilder, Err);
+ #endif
+diff --git a/clang/lib/Interpreter/Wasm.cpp b/clang/lib/Interpreter/Wasm.cpp
+index 87b9c38..ecbf971 100644
+--- a/clang/lib/Interpreter/Wasm.cpp
++++ b/clang/lib/Interpreter/Wasm.cpp
+@@ -17,7 +17,6 @@
+ #include "llvm/Support/Path.h"
+ #include <llvm/IR/LegacyPassManager.h>
+ #include <llvm/IR/Module.h>
+-#include <llvm/MC/TargetRegistry.h>
+ #include <llvm/Target/TargetMachine.h>
+
+ #include <clang/Interpreter/Interpreter.h>
+@@ -61,8 +60,9 @@ bool link(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
+ namespace clang {
+
+ WasmIncrementalExecutor::WasmIncrementalExecutor(
+-    llvm::Error &Err, std::vector<std::string> LLVMArgs)
+-    : StoredLLVMArgs(std::move(LLVMArgs)) {
++    llvm::Error &Err, std::unique_ptr<llvm::TargetMachine> TM,
++    std::vector<std::string> LLVMArgs)
++    : StoredLLVMArgs(std::move(LLVMArgs)), TM(std::move(TM)) {
+   llvm::ErrorAsOutParameter EAO(&Err);
+
+   if (Err)
+@@ -79,19 +79,7 @@ WasmIncrementalExecutor::WasmIncrementalExecutor(
+ WasmIncrementalExecutor::~WasmIncrementalExecutor() = default;
+
+ llvm::Error WasmIncrementalExecutor::addModule(PartialTranslationUnit &PTU) {
+-  std::string ErrorString;
+-
+-  const llvm::Target *Target = llvm::TargetRegistry::lookupTarget(
+-      PTU.TheModule->getTargetTriple(), ErrorString);
+-  if (!Target) {
+-    return llvm::make_error<llvm::StringError>("Failed to create Wasm Target: ",
+-                                               llvm::inconvertibleErrorCode());
+-  }
+-
+-  llvm::TargetOptions TO = llvm::TargetOptions();
+-  llvm::TargetMachine *TargetMachine = Target->createTargetMachine(
+-      PTU.TheModule->getTargetTriple(), "", "", TO, llvm::Reloc::Model::PIC_);
+-  PTU.TheModule->setDataLayout(TargetMachine->createDataLayout());
++  PTU.TheModule->setDataLayout(TM->createDataLayout());
+
+   llvm::SmallString<256> ObjectFileName(TempDir);
+   llvm::sys::path::append(ObjectFileName, PTU.TheModule->getName() + ".o");
+@@ -106,8 +94,8 @@ llvm::Error WasmIncrementalExecutor::addModule(PartialTranslationUnit &PTU) {
+     return llvm::errorCodeToError(EC);
+
+   llvm::legacy::PassManager PM;
+-  if (TargetMachine->addPassesToEmitFile(PM, ObjectFileOutput, nullptr,
+-                                         llvm::CodeGenFileType::ObjectFile)) {
++  if (TM->addPassesToEmitFile(PM, ObjectFileOutput, nullptr,
++                              llvm::CodeGenFileType::ObjectFile)) {
+     return llvm::make_error<llvm::StringError>(
+         "Wasm backend cannot produce object.", llvm::inconvertibleErrorCode());
+   }
+@@ -137,8 +125,9 @@ llvm::Error WasmIncrementalExecutor::addModule(PartialTranslationUnit &PTU) {
+
+   // lld::wasm::linkerMain calls cl::ResetAllOptionOccurrences() which wipes
+   // all global LLVM cl options, including mllvm flags set by the frontend
+-  // (e.g. -wasm-enable-eh, -wasm-enable-sjlj). Re-apply them so the next
+-  // Parse() call's WebAssemblyTargetMachine creation finds the correct state.
++  // (e.g. -wasm-enable-eh, -wasm-enable-sjlj). Re-apply them: the
++  // TargetMachine is built once, but WebAssemblyPassConfig::addIRPasses reads
++  // these options again for every module.
+   //
+   // FIXME: Remove this once library command-line options no longer rely on
+   // process-global cl::opt state. See:
+diff --git a/clang/lib/Interpreter/Wasm.h b/clang/lib/Interpreter/Wasm.h
+index 6340393..3462295 100644
+--- a/clang/lib/Interpreter/Wasm.h
++++ b/clang/lib/Interpreter/Wasm.h
+@@ -22,11 +22,17 @@
+ #include <string>
+ #include <vector>
+
++namespace llvm {
++class TargetMachine;
++} // namespace llvm
++
+ namespace clang {
+
+ class WasmIncrementalExecutor : public IncrementalExecutor {
+ public:
+-  WasmIncrementalExecutor(llvm::Error &Err, std::vector<std::string> LLVMArgs);
++  WasmIncrementalExecutor(llvm::Error &Err,
++                          std::unique_ptr<llvm::TargetMachine> TM,
++                          std::vector<std::string> LLVMArgs);
+   ~WasmIncrementalExecutor() override;
+
+   llvm::Error addModule(PartialTranslationUnit &PTU) override;
+@@ -41,6 +47,7 @@ public:
+ private:
+   llvm::SmallString<256> TempDir;
+   std::vector<std::string> StoredLLVMArgs;
++  std::unique_ptr<llvm::TargetMachine> TM;
+ };
+
+ } // namespace clang
