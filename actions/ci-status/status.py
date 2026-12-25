@@ -34,12 +34,13 @@ import tempfile
 import time
 import urllib.error
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
-from status_comment import short, stamp  # noqa: E402
+from status_comment import short  # noqa: E402
 
 SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
@@ -203,15 +204,31 @@ def best_effort(what: str, fn, *args):
         return None
 
 
-def since(items: list) -> str:
-    """When the oldest of \\p items, runs or jobs, was created, as the
-    history shows a time."""
-    return stamp(min(i.get("created_at") or "" for i in items)[:16])
+def minute(at: str) -> datetime:
+    """An ISO time in UTC, to the minute."""
+    return datetime.strptime(at[:16], "%Y-%m-%dT%H:%M")
+
+
+def since(items: list) -> datetime:
+    """When the oldest of \\p items, runs or jobs, was created."""
+    return minute(min(i["created_at"] for i in items))
+
+
+def span(m: int) -> str:
+    """\\p m minutes, as 16m or 1h05m."""
+    return f"{m // 60}h{m % 60:02}m" if m >= 60 else f"{m}m"
+
+
+def rel(t0: str, at: datetime) -> str:
+    """\\p at as an offset from \\p t0, the comment's T:
+    T+16m, T-1h05m."""
+    m = int((at - minute(t0)).total_seconds()) // 60
+    return f"T{'-+'[m >= 0]}{span(abs(m))}"
 
 
 def rebuilds(gh, env):
     """The Infra line if ci-workflows was rebuilding its prebuilt caches,
-    else None."""
+    else None; of T, as change() gives it."""
     runs = [r for r in gh.call("GET", REBUILDS)["workflow_runs"]
             if r.get("event") in ("push", "workflow_dispatch")]
     if not runs:
@@ -219,10 +236,11 @@ def rebuilds(gh, env):
     web = env.get("GITHUB_SERVER_URL", "https://github.com")
     links = ", ".join(f"[run]({web}/{CI_WORKFLOWS}/actions/runs/"
                       f"{int(r['id'])})" for r in runs)
-    return (f"at {stamp(status_comment.now())} UTC, ci-workflows was "
-            f"rebuilding prebuilt caches since {since(runs)} UTC ({links}); "
-            "a row that failed with 'no prebuilt for key' may pass when "
-            "re-run after that.")
+    start = since(runs)
+    return lambda t0: (
+        "ci-workflows was rebuilding prebuilt caches since "
+        f"{rel(t0, start)} ({links}); a row that failed with 'no prebuilt "
+        "for key' may pass when re-run after that.")
 
 
 def push(gh, env, pr: dict, before, show: set) -> dict:
@@ -315,8 +333,9 @@ def jobs(gh, run: str) -> list:
 def waiting(gh, env, sha: str, repos: list) -> dict:
     """The Waiting line of build sha: its jobs queued for a self-hosted
     runner, and the other jobs queued with the same labels in \\p repos,
-    from at most MAX_LISTINGS lists of jobs. None to remove it."""
-    at = status_comment.now()
+    from at most MAX_LISTINGS lists of jobs; of T, as change() gives it.
+    None to remove it."""
+    at = minute(status_comment.now())
     runs = runs_of(gh, sha)
     mine = [r for r in runs if r["status"] != "completed"]
     whole = len(runs) < PAGE and len(mine) <= MAX_LISTINGS
@@ -362,15 +381,15 @@ def waiting(gh, env, sha: str, repos: list) -> dict:
         shown = code("[" + ", ".join(map(str, js[0]["labels"])) + "]")
         n, m = len(js), counts[k]
         part = (f"{'' if whole else 'at least '}{n} job{'s' * (n != 1)} "
-                f"for {shown} had waited since {since(js)} UTC")
-        # A count it could not finish is shown, even at 0.
-        if repos and (m or not rest):
+                f"for {shown} had waited "
+                f"{span(max(0, int((at - since(js)).total_seconds()) // 60))}")
+        if repos and m:
             part += (f"; {'' if rest else 'at least '}{m} other "
                      f"job{'s' * (m != 1)} {'was' if m == 1 else 'were'} "
                      f"queued with the same labels in {named}")
         parts.append(part)
-    return {"now": {"Waiting": f"at {stamp(at)} UTC, " + " · ".join(parts)
-                    + "."}}
+    return {"now": {"Waiting": lambda t0: f"at {rel(t0, at)}, "
+                    + " · ".join(parts) + "."}}
 
 
 def codecov(gh, sha: str) -> dict:
@@ -456,10 +475,15 @@ def main(argv=None) -> int:
 
 def change(data: dict, sha: str, got: dict) -> bool:
     """Applies a step's answer \\p got to the comment's data: the notes of
-    build sha and, under "now", its lines about now."""
+    build sha and, under "now", its lines about now: a text, or a function
+    to one of T, when the comment noted the build, which it shows."""
     got = dict(got)
     now = got.pop("now", {})
     news = status_comment.record(data, sha, **got)
+    t0 = next((b["at"] for b in data["builds"] if b["sha"] == sha), None)
+    if t0 is None:   # Not in the comment: no lines about now of it.
+        return news
+    now = {k: t(t0) if callable(t) else t for k, t in now.items()}
     return status_comment.present(data, sha, now) or news
 
 
