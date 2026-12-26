@@ -1,0 +1,4 @@
+# Patches are applied with git apply, which needs their lines exactly as
+# written: a blank context line is an empty line, and a CRLF checkout on
+# Windows turns it into a lone carriage return that git apply rejects.
+*.patch text eol=lf
