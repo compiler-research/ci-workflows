@@ -60,6 +60,43 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual((rc, record), (0, None))
         self.assertIn("nothing to decide", text)
 
+    def test_checks_left_to_another_row(self):
+        spared = {"ran": False, "passed": None, "kind": None,
+                  "observed_elsewhere": "a"}
+        rows = [row("a", {"t": FAIL})] + [row(p, {"t": spared})
+                                          for p in "bcdefg"]
+        summary = self.dir / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary),
+                                          "FULL_LABEL": "recheck-all"}):
+            rc, text, record = self.decide(*rows)
+        self.assertEqual(rc, 0)
+        self.assertIn("observes the change on 1/1 (+6 not rechecked)", text)
+        hint = ("6 check(s) skipped as already observed elsewhere; add the "
+                "`recheck-all` label and re-run all jobs to re-check on "
+                "every platform.")
+        self.assertIn(hint, text)
+        self.assertIn(hint, summary.read_text())
+        self.assertEqual(record["tests"]["t"]["not_rechecked_on"],
+                         list("bcdefg"))
+        # A row that ran nothing is not counted as one that saw nothing.
+        self.assertEqual(record["single_platform"], [])
+        # Nothing spared, no hint.
+        shutil.rmtree(self.dir / "verdicts")
+        _, text, _ = self.decide(row("a", {"t": FAIL}), row("b", {"t": FAIL}))
+        self.assertNotIn("not rechecked", text)
+
+    def test_clad_like_lit_rows(self):
+        spared = {"ran": False, "passed": None, "kind": None,
+                  "observed_elsewhere": "ubu24-clang18"}
+        check = {**FAIL, "kind": "CHECK"}
+        rc, text, record = self.decide(
+            row("ubu24-clang18", {"test/Gradient/Loops.C": check,
+                                  "test/Jacobian/Ptr.C": PASS}),
+            row("osx15-clang17", {"test/Gradient/Loops.C": spared,
+                                  "test/Jacobian/Ptr.C": PASS}))
+        self.assertEqual((rc, record["blind"]), (1, ["test/Jacobian/Ptr.C"]))
+        self.assertIn("observes the change on 1/1 (+1 not rechecked)", text)
+
     def test_one_platform_is_enough(self):
         rc, text, record = self.decide(row("a", {"t": FAIL}),
                                        row("b", {"t": PASS}))

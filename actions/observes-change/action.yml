@@ -17,6 +17,7 @@ description: >-
 #     with:
 #       mode: revert
 #       runner: gtest
+#       platform: ${{ matrix.name }}
 #   - ...configure and build as usual; for gtest, configuring is enough...
 #   - uses: compiler-research/ci-workflows/actions/observes-change@main
 #     if: ${{ !cancelled() && env.observes_check == '1' }}
@@ -41,8 +42,8 @@ description: >-
 #     with: { mode: verdict, verdict-dir: verdicts }
 #
 # The selection inputs (runner, *-dirs, *-suffixes) are read in revert mode
-# and kept for check mode; the run inputs are read in check mode. See
-# docs/observes-change.md.
+# and kept for check mode; the run inputs are read in check mode. The rows
+# need actions: read. See docs/observes-change.md.
 inputs:
   mode:
     description: 'revert | check | verdict'
@@ -73,7 +74,10 @@ inputs:
       does not compile (`-- -k 0` with ninja).
     default: ''
   platform:
-    description: 'name of the CI row this verdict comes from (check)'
+    description: >-
+      Name of the CI row this verdict comes from, the one its artifact is
+      named observes-change-<platform> after (revert, check). Without it in
+      revert mode the row measures every touched test.
     default: ''
   verdict-dir:
     description: 'where per-platform verdicts are written or read'
@@ -133,10 +137,22 @@ inputs:
       Pull request label that turns the check off, for a change that has no
       baseline to measure against.
     default: 'no-baseline-check'
+  skip-observed:
+    description: >-
+      Leave out of a row's baseline pass the touched tests another row of
+      the same run has already seen fail there (revert). Needs actions:
+      read; any error reading the other rows' verdicts measures everything.
+    default: 'true'
+  full-label:
+    description: >-
+      Pull request label that turns skip-observed off for that pull
+      request, so that every row measures every touched test.
+    default: 'full-baseline'
   token:
     description: >-
       Reads the pull request's labels as they are now, so that adding the
-      label and re-running the job is enough.
+      label and re-running the job is enough; and, with actions: read, the
+      run's artifacts.
     default: ${{ github.token }}
 
 runs:
@@ -159,6 +175,10 @@ runs:
       TEST_SUFFIXES: ${{ inputs.test-suffixes }}
       FUNCTIONAL_DIRS: ${{ inputs.functional-dirs }}
       FUNCTIONAL_SUFFIXES: ${{ inputs.functional-suffixes }}
+      PLATFORM: ${{ inputs.platform }}
+      SKIP_OBSERVED: ${{ inputs.skip-observed }}
+      FULL_LABEL: ${{ inputs.full-label }}
+      FULL_LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.full-label) }}
     run: |
       cd "$GITHUB_WORKSPACE/$WORK_PATH"
       . "$GITHUB_ACTION_PATH/functions.sh"
@@ -195,6 +215,18 @@ runs:
       fi
       echo "Touched tests:"
       echo "$touched"
+      # One row that sees a test fail at baseline is enough, so a row that
+      # gets here after another has need not measure that test again; one
+      # left with nothing to measure need not revert at all. Rows that get
+      # here together measure everything.
+      observed_elsewhere "$RUNNER_TEMP/observes.skip"
+      if [[ "$cover" == all ]]; then
+        echo "Every touched test has been seen to fail on another row" \
+             "-- not reverting."
+        echo "observes_check=1" >> "$GITHUB_ENV"
+        echo "observes_reverted=0" >> "$GITHUB_ENV"
+        exit 0
+      fi
       # The baseline is the tree as it was everywhere but the tests being
       # measured. Reverting only the functional directories would leave the
       # build system naming files that are no longer in them: a change that
@@ -242,7 +274,7 @@ runs:
   # would make every later step test the baseline and report it as this
   # change. A cancelled run has no later steps, so it need not rebuild.
   - name: Restore the change and rebuild
-    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' }}
+    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' && env.observes_reverted != '0' }}
     shell: bash
     env:
       WORK_PATH: ${{ inputs.path }}
@@ -291,6 +323,7 @@ runs:
       GH_TOKEN: ${{ inputs.token }}
       LABEL: ${{ inputs.skip-label }}
       LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+      FULL_LABEL: ${{ inputs.full-label }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
       WORK_PATH: ${{ inputs.path }}
       VERDICT_DIR: ${{ inputs.verdict-dir }}

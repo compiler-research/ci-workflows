@@ -55,9 +55,15 @@ def main(vdir, out):
     # could not build is a new API, one that fails either way is a setup
     # that cannot tell.
     unbuilt, both = set(), set()
+    # test -> [platform] for the rows that left it to a row that had
+    # already seen it fail.
+    spared = {}
     for v in applicable:
         for name, r in v["tests"].items():
             every.add(name)
+            if r.get("observed_elsewhere"):
+                spared.setdefault(name, []).append(v["platform"])
+                continue
             # A row that skipped the test learned nothing about it.
             if not r["ran"]:
                 if r.get("kind") == "UNBUILT":
@@ -109,6 +115,12 @@ def main(vdir, out):
     # What needs a reviewer's eye, in the text report and the job summary
     # alike: a heading, the tests, and for the text report why they are
     # listed.
+    # The rows that left a test to the one that had seen it fail, whatever
+    # the verdict on it.
+    rows = [(name, s + (f" (+{len(spared[name])} not rechecked)"
+                        if name in spared else ""))
+            for name, s in rows]
+
     sections = [
         ("Evidence from a single platform",
          [f"{n} -- only {p} ({k})" for n, (p, k) in narrow],
@@ -149,9 +161,19 @@ def main(vdir, out):
     ]
     sections = [s for s in sections if s[1]]
 
+    # Said wherever the verdict is read, so that whoever doubts a row that
+    # was spared knows how to ask it after all.
+    notes = []
+    nspared = sum(map(len, spared.values()))
+    if nspared:
+        label = os.environ.get("FULL_LABEL") or "full-baseline"
+        notes.append(f"{nspared} check(s) skipped as already observed "
+                     f"elsewhere; add the `{label}` label and re-run all "
+                     f"jobs to re-check on every platform.")
+
     width = max(len(r[0]) for r in rows)
     lines = [f"Baseline pass reported by {total} platform(s), "
-             f"{len(every)} touched test(s).", ""]
+             f"{len(every)} touched test(s).", *notes, ""]
     lines += [f"  {n:<{width + 2}}{s}" for n, s in rows]
     for heading, items, why in sections:
         lines += ["", f"{heading}:", ""] + [f"  {i}" for i in items]
@@ -162,7 +184,8 @@ def main(vdir, out):
     if summary:
         title = "Tests do not observe the change" if blind else \
                 "Tests observe the change"
-        md = [f"### {title}", "", "| test | baseline |", "| --- | --- |"]
+        md = [f"### {title}", ""] + [f"{n}\n" for n in notes]
+        md += ["| test | baseline |", "| --- | --- |"]
         md += [f"| `{n}` | {s} |" for n, s in rows]
         for heading, items, _ in sections:
             md += ["", f"**{heading}**", ""] + [f"- `{i}`" for i in items]
@@ -183,6 +206,7 @@ def main(vdir, out):
                 "observed": len(seen.get(name, [])),
                 "ran_on": sorted(ran.get(name, [])),
                 "adapts_on": sorted(adapts.get(name, [])),
+                "not_rechecked_on": sorted(spared.get(name, [])),
                 "of": len(ran.get(name, [])),
             }
             for name in sorted(every)

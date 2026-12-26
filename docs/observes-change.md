@@ -19,7 +19,10 @@ On a pull request, each participating CI row:
 1. **Reverts** everything the change does outside its tests and
    `.github/` -- with a reverse patch against the base GitHub merged
    the pull request into (the merge commit's first parent), so files
-   the change adds or deletes go too -- before configuring.
+   the change adds or deletes go too -- before configuring. A touched
+   test another row of the same run has already seen fail is left
+   out (see [Measuring a test once](#measuring-a-test-once)); a row
+   left with nothing to measure does not revert at all.
 2. **Builds and runs** only the touched tests against that tree,
    and records, per test, whether it ran and whether it still
    passes.
@@ -87,6 +90,10 @@ Three modes, at three points:
 ```yaml
 jobs:
   build:
+    permissions:
+      contents: read
+      actions: read           # the other rows' verdicts
+      pull-requests: read     # the labels, as they are now
     steps:
       - uses: actions/checkout@v6
         with:
@@ -101,6 +108,9 @@ jobs:
           runner: gtest
           test-dirs: unittests
           functional-dirs: lib include
+          # The row's artifact is observes-change-<platform>: with it, the
+          # row can tell its own verdict from the other rows'.
+          platform: ${{ matrix.name }}
 
       - ...configure build/ ...
 
@@ -160,6 +170,31 @@ The restore step runs whenever the job was not cancelled, including
 after a failed baseline pass: a tree left reverted would make every
 later step test the baseline and report it as the change.
 
+## Measuring a test once
+
+One row that sees a test fail at baseline is enough for the verdict.
+So before it reverts, a row lists the verdict artifacts
+(`observes-change-*`) the other rows of the same run have uploaded,
+and leaves out every touched test one of them ran and saw fail
+against the same base. It still measures every test no row has seen
+fail yet, and records each one it left out as not rechecked, with the
+row it relied on. Rows that get there together find nothing and
+measure everything, as without this; a row that gets there after
+another has can skip its baseline build altogether.
+
+Reading the artifacts takes `actions: read` and is bounded: at most
+three pages of the listing and 50 downloads, none started after 90
+seconds. Any error -- a token without the permission, an API
+failure, an artifact that is not a verdict -- measures everything,
+with a warning. Only a test a row ran
+and saw fail counts; one that row itself left to another does not,
+and neither does the row's own verdict from an earlier attempt.
+
+`skip-observed: false` turns this off for every pull request; the
+`full-baseline` label (`full-label` renames it) for one, so that
+every row measures every touched test from then on: add it and re-run
+all jobs. Without `platform` in revert mode it is off too.
+
 ## Opting out
 
 Some changes have no baseline to measure against. One that moves the
@@ -184,7 +219,15 @@ run it repeats.
 ## Reading the verdict
 
 The job summary has a table of every touched test and how many rows
-saw it fail, followed by what needs a reviewer's eye:
+saw it fail -- `observes the change on 1/1 (+6 not rechecked)` when
+six rows relied on the one -- followed by what needs a reviewer's
+eye. Above the table it says when rows left checks to another --
+"6 check(s) skipped as already observed elsewhere; add the
+`full-baseline` label and re-run all jobs to re-check on every
+platform." Re-running only the failed jobs would leave the rows that
+skipped as they were.
+
+The sections:
 
 - **Evidence from a single platform.** One row and no other is what a
   defect confined to that row's configuration looks like -- and what
@@ -217,6 +260,10 @@ defects caught rather than lines executed.
 - The mirror question for gtest rebuilds the binary twice: once with
   the pre-change sources, once back.
 - Linux and macOS only: the steps are bash.
+- A test the other rows left to one row rests on that row alone. If
+  that row is re-run and no longer sees it fail, the others have not
+  measured it; re-run them, with the `full-baseline` label to be
+  sure.
 
 ## Testing it
 

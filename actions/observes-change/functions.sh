@@ -36,3 +36,28 @@ base_rev() {
     return 1
   fi
 }
+
+# observed_elsewhere FILE: writes to FILE the touched tests another row of
+# this run has already seen fail at baseline, and sets cover to all, some
+# or none of them. Off with skip-observed: false, on a pull request
+# labelled $FULL_LABEL, and without a platform to tell this row's own
+# verdict from the others'.
+observed_elsewhere() {
+  cover=none
+  rm -f "$1"
+  if [[ "$SKIP_OBSERVED" != true ]]; then
+    echo "skip-observed is off -- measuring every touched test."
+  elif [[ -z "$PLATFORM" ]]; then
+    echo "No platform given -- measuring every touched test."
+  elif LABEL=$FULL_LABEL LABELLED=$FULL_LABELLED labelled; then
+    echo "Labelled $FULL_LABEL -- measuring every touched test."
+  else
+    cover=$(python3 "$script" --observed-elsewhere "$1" \
+              --platform "$PLATFORM" --base-rev "$base" "${sel[@]}") || {
+      echo "::warning::could not tell what other rows observed --" \
+           "measuring every touched test"
+      cover=none
+      rm -f "$1"
+    }
+  fi
+}
