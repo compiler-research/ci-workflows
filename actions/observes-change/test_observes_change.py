@@ -77,6 +77,70 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
                          [("A", 1, 5)])
 
+    def test_a_head_in_each_branch_of_a_conditional(self):
+        # CppInterOp's InterpreterTest.cpp: two heads, one body. Each head
+        # ends where the body does, not at the end of the file.
+        src = textwrap.dedent("""\
+            #ifdef LLVM_BINARY_DIR
+            TYPED_TEST(MODE, DetectResourceDir) {
+            #ifdef __EMSCRIPTEN__
+              GTEST_SKIP();
+            #endif
+            #else
+            TYPED_TEST(MODE, DISABLED_DetectResourceDir) {
+            #endif
+              EXPECT_TRUE(true);
+            }
+
+            TEST(S, Next) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("DetectResourceDir", 2, 10),
+                          ("DISABLED_DetectResourceDir", 7, 10),
+                          ("Next", 12, 13)])
+
+    def test_a_block_opened_in_each_branch(self):
+        # Inside a body, only the first branch counts, however nested.
+        src = textwrap.dedent("""\
+            TEST(S, A) {
+            #if X
+              if (a) {
+            #  if Y
+                if (b) {
+            #  else
+                {
+            #  endif
+                }
+            #elif Z
+            #  ifdef W
+              int w;
+            #  endif
+              if (c) {
+            #else
+              while (d) {
+            #endif
+              }
+            }
+            TEST(S, B) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("A", 1, 19), ("B", 20, 21)])
+
+    def test_a_macro_defined_over_several_lines_in_a_body(self):
+        src = textwrap.dedent("""\
+            TEST(S, A) {
+            #define CHECK(x) do { \\
+                f(x); } while (0)
+              CHECK(1);
+            }
+            TEST(S, B) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("A", 1, 5), ("B", 6, 7)])
+
     def test_listing(self):
         listing = textwrap.dedent("""\
             Running main() from gtest_main.cc

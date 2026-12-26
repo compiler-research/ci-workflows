@@ -401,6 +401,56 @@ DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(\w+)[ \t]*$",
                     re.M)
 
 
+# A directive runs on over lines that end in a backslash.
+DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.M)
+OPENS = ("if", "ifdef", "ifndef")
+ALTERNATIVES = ("else", "elif", "elifdef", "elifndef")
+
+
+def past_branch(code, pos):
+    """Where the line of the #endif that closes the conditional pos is in
+    ends; the end of code if none does."""
+    depth = 0
+    for d in DIRECTIVE.finditer(code, pos):
+        if d.group(1) in OPENS:
+            depth += 1
+        elif d.group(1) == "endif":
+            if depth == 0:
+                return d.end()
+            depth -= 1
+    return len(code)
+
+
+def body_end(code, brace):
+    """The offset of the } that closes the { at brace.
+
+    Only the first branch of a conditional is read. A test can open its
+    body in each branch -- a head under #ifdef and a DISABLED_ one under
+    #else, sharing one body -- or open a block in each, and counting every
+    { would run the test on to the end of the file. An #else whose #if
+    precedes the body is skipped the same way: it holds the other head.
+    """
+    depth, j, n = 0, brace, len(code)
+    while j < n:
+        c = code[j]
+        if c == "#":
+            bol = code.rfind("\n", 0, j) + 1
+            d = DIRECTIVE.match(code, bol)
+            # A directive, not a # inside a line of code.
+            if d and not code[bol:j].strip():
+                j = (past_branch(code, d.end()) if d.group(1) in
+                     ALTERNATIVES else d.end())
+                continue
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return n
+
+
 def gtest_cases(text):
     """(macro, suite, name, first line, last line) of each test in text."""
     code = blank_literals(text)
@@ -409,15 +459,7 @@ def gtest_cases(text):
         brace = code.find("{", m.end())
         if brace < 0:
             continue
-        depth, j = 0, brace
-        while j < len(code):
-            if code[j] == "{":
-                depth += 1
-            elif code[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
+        j = body_end(code, brace)
         first = code.count("\n", 0, m.start()) + 1
         last = code.count("\n", 0, j) + 1
         cases.append((m.group(1), m.group(2), m.group(3), first, last))

@@ -281,6 +281,9 @@ defects caught rather than lines executed.
 
 - A test is matched to the change by its body. An edit to a helper
   the tests share, outside any test, selects no test.
+- A gtest body is read through the first branch of each conditional
+  in it: where each branch opens the test under its own head, both
+  heads get the one body.
 - For gtest, a source the baseline cannot compile is set aside
   whole, so every touched test in it is `UNBUILT`, including ones
   that would have compiled.
