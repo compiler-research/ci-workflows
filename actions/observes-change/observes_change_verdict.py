@@ -39,10 +39,21 @@ def load(vdir):
     return out
 
 
-def main(vdir, out):
+def main(vdir, out, touched=None):
+    """touched: the tests the pull request touches, as the rows would find
+    them; None when this job has no checkout to find them in."""
     # A row that measured nothing reports nothing, or a verdict that says
     # so; a pull request that touches no tests leaves none at all.
     applicable = [v for v in load(vdir) if v.get("applicable")]
+    if not applicable and touched:
+        # Not the same as nothing to decide: every row that would have
+        # measured stopped before its baseline pass, or never started.
+        label = os.environ.get("LABEL") or "no-baseline-check"
+        print(f"::error::{len(touched)} touched test(s), but no platform "
+              f"reported a baseline pass. Fix the rows and re-run them, or "
+              f"label the pull request {label} if it has no baseline.")
+        print("\n".join(f"  {t}" for t in touched))
+        return 1
     if not applicable:
         print("No touched tests on any platform -- nothing to decide.")
         return 0
@@ -228,5 +239,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("verdict_dir")
     ap.add_argument("--out", default="observes-change-summary.json")
+    ap.add_argument("--touched", metavar="FILE",
+                    help="the tests the pull request touches, one a line, "
+                         "as observes_change.py --list prints them")
     a = ap.parse_args()
-    sys.exit(main(a.verdict_dir, a.out))
+    touched = (Path(a.touched).read_text().split() if a.touched else None)
+    sys.exit(main(a.verdict_dir, a.out, touched))

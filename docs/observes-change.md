@@ -139,8 +139,14 @@ jobs:
     needs: [build]
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       pull-requests: read     # the labels, as they are now
     steps:
+      # To find the touched tests itself, so that no verdict at all
+      # fails when there were some.
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
       - uses: actions/download-artifact@v4
         with:
           pattern: observes-change-*
@@ -150,13 +156,18 @@ jobs:
         with:
           mode: verdict
           verdict-dir: verdicts
+          # The same selection as in revert mode.
+          runner: gtest
+          test-dirs: unittests
+          functional-dirs: lib include
 ```
 
 `revert` sets `observes_check=1` in the environment when there is
 something to measure, so every later step can be gated on it. The
 selection inputs (`runner`, `test-dirs`, `test-suffixes`,
 `functional-dirs`, `functional-suffixes`) are read in revert mode and
-kept for check mode; the run inputs (`build-dir`, `rebuild-command`,
+kept for check mode, and read again in verdict mode, which has no
+row's to read; the run inputs (`build-dir`, `rebuild-command`,
 `lit-*`, `gtest-binaries`, `pytest-*`, `timeout`) are read in check
 mode. `action.yml` lists them all, with each runner's defaults.
 
@@ -165,6 +176,12 @@ lit against it, as in clad; `lit-obj-root-key: clad_obj_root` points
 it at the tree clad's lit site config names. For pytest there is
 nothing to build for the tests themselves: build the project after
 `revert`, and give `pytest-command` and `pytest-cwd`.
+
+Without a checkout of the merge commit with its parents the verdict
+job still decides, but a run in which no row reported is then
+indistinguishable from one with nothing to measure, and passes. A run in which the rows legitimately do not run
+-- clad's runs on a `labeled` event -- should leave the checkout out
+(`if: github.event.action != 'labeled'`).
 
 The restore step runs whenever the job was not cancelled, including
 after a failed baseline pass: a tree left reverted would make every
@@ -226,6 +243,11 @@ eye. Above the table it says when rows left checks to another --
 `full-baseline` label and re-run all jobs to re-check on every
 platform." Re-running only the failed jobs would leave the rows that
 skipped as they were.
+
+No verdict at all, when the verdict job finds touched tests in the
+change, fails the check: every row stopped before its baseline pass.
+Fix the rows and re-run them, or label a change that has no baseline
+`no-baseline-check`.
 
 The sections:
 

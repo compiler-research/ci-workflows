@@ -35,15 +35,18 @@ description: >-
 #
 # and, in a job that needs the build jobs:
 #
+#   - uses: actions/checkout@v6
+#     with: { fetch-depth: 2 }
 #   - uses: actions/download-artifact@v4
 #     with: { pattern: observes-change-*, path: verdicts }
 #     continue-on-error: true
 #   - uses: compiler-research/ci-workflows/actions/observes-change@main
-#     with: { mode: verdict, verdict-dir: verdicts }
+#     with: { mode: verdict, verdict-dir: verdicts, runner: gtest }
 #
 # The selection inputs (runner, *-dirs, *-suffixes) are read in revert mode
-# and kept for check mode; the run inputs are read in check mode. The rows
-# need actions: read. See docs/observes-change.md.
+# and kept for check mode, and read again in verdict mode; the run inputs
+# are read in check mode. The rows need actions: read.
+# See docs/observes-change.md.
 inputs:
   mode:
     description: 'revert | check | verdict'
@@ -199,11 +202,7 @@ runs:
       echo "observes_base_sha=$base" >> "$GITHUB_ENV"
       # What counts as a test is decided once, here, and check mode reads it
       # back rather than trusting a second copy of the inputs to match.
-      sel=(--runner "$RUNNER_KIND")
-      [[ -n "$TEST_DIRS" ]] && sel+=(--test-dirs $TEST_DIRS)
-      [[ -n "$TEST_SUFFIXES" ]] && sel+=(--test-suffixes $TEST_SUFFIXES)
-      [[ -n "$FUNCTIONAL_DIRS" ]] && sel+=(--functional-dirs $FUNCTIONAL_DIRS)
-      [[ -n "$FUNCTIONAL_SUFFIXES" ]] && sel+=(--functional-suffixes $FUNCTIONAL_SUFFIXES)
+      selection
       printf '%s\n' "${sel[@]}" > "$RUNNER_TEMP/observes.args"
       script="$GITHUB_ACTION_PATH/observes_change.py"
       # Nothing to measure unless the change touches both tests and the
@@ -325,9 +324,17 @@ runs:
       LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
       FULL_LABEL: ${{ inputs.full-label }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ inputs.base-sha }}
       WORK_PATH: ${{ inputs.path }}
       VERDICT_DIR: ${{ inputs.verdict-dir }}
       SUMMARY_OUT: ${{ inputs.summary-out }}
+      RUNNER_KIND: ${{ inputs.runner }}
+      TEST_DIRS: ${{ inputs.test-dirs }}
+      TEST_SUFFIXES: ${{ inputs.test-suffixes }}
+      FUNCTIONAL_DIRS: ${{ inputs.functional-dirs }}
+      FUNCTIONAL_SUFFIXES: ${{ inputs.functional-suffixes }}
     run: |
       cd "$GITHUB_WORKSPACE/$WORK_PATH"
       . "$GITHUB_ACTION_PATH/functions.sh"
@@ -338,5 +345,20 @@ runs:
         echo "Labelled $LABEL -- not deciding." | tee -a "$GITHUB_STEP_SUMMARY"
         exit 0
       fi
+      # No verdict at all means nothing to measure only if the change
+      # touches no tests; otherwise every row stopped before its baseline
+      # pass. Telling the two apart takes the change itself.
+      touched=()
+      if git rev-parse -q --verify HEAD >/dev/null 2>&1 &&
+         base_rev >/dev/null; then
+        selection
+        python3 "$GITHUB_ACTION_PATH/observes_change.py" --list \
+          --base-rev "$base" "${sel[@]}" > "$RUNNER_TEMP/observes.touched"
+        touched=(--touched "$RUNNER_TEMP/observes.touched")
+      else
+        echo "::notice::No checkout of the pull request's merge commit with" \
+             "fetch-depth: 2 here, so a run in which no row reported" \
+             "cannot be told from one with nothing to measure."
+      fi
       python3 "$GITHUB_ACTION_PATH/observes_change_verdict.py" \
-        "$VERDICT_DIR" --out="$SUMMARY_OUT"
+        "$VERDICT_DIR" --out="$SUMMARY_OUT" "${touched[@]}"

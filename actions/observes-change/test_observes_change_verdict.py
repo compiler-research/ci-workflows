@@ -36,7 +36,7 @@ class VerdictTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def decide(self, *rows):
+    def decide(self, *rows, touched=None):
         vdir = self.dir / "verdicts"
         vdir.mkdir(exist_ok=True)
         for r in rows:
@@ -48,7 +48,7 @@ class VerdictTests(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), \
                 contextlib.redirect_stderr(io.StringIO()):
-            rc = ocv.main(str(vdir), str(out))
+            rc = ocv.main(str(vdir), str(out), touched)
         record = json.loads(out.read_text()) if out.exists() else None
         return rc, buf.getvalue(), record
 
@@ -59,6 +59,17 @@ class VerdictTests(unittest.TestCase):
         rc, text, record = self.decide(row("a", {}, applicable=False))
         self.assertEqual((rc, record), (0, None))
         self.assertIn("nothing to decide", text)
+
+    def test_no_verdict_when_tests_are_touched_fails(self):
+        # Every row stopped before its baseline pass: not nothing to decide.
+        rc, text, record = self.decide(touched=["test/A.C"])
+        self.assertEqual((rc, record), (1, None))
+        self.assertIn("::error::1 touched test(s), but no platform reported",
+                      text)
+        self.assertIn("no-baseline-check", text)
+        # Nothing touched, or no checkout to tell: as before.
+        self.assertEqual(self.decide(touched=[])[0], 0)
+        self.assertEqual(self.decide()[0], 0)
 
     def test_checks_left_to_another_row(self):
         spared = {"ran": False, "passed": None, "kind": None,
@@ -93,7 +104,8 @@ class VerdictTests(unittest.TestCase):
             row("ubu24-clang18", {"test/Gradient/Loops.C": check,
                                   "test/Jacobian/Ptr.C": PASS}),
             row("osx15-clang17", {"test/Gradient/Loops.C": spared,
-                                  "test/Jacobian/Ptr.C": PASS}))
+                                  "test/Jacobian/Ptr.C": PASS}),
+            touched=["test/Gradient/Loops.C", "test/Jacobian/Ptr.C"])
         self.assertEqual((rc, record["blind"]), (1, ["test/Jacobian/Ptr.C"]))
         self.assertIn("observes the change on 1/1 (+1 not rechecked)", text)
 

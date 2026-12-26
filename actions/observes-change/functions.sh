@@ -37,6 +37,17 @@ base_rev() {
   fi
 }
 
+# selection: sets sel to the arguments that say what counts as a test,
+# from the inputs.
+selection() {
+  sel=(--runner "$RUNNER_KIND")
+  [[ -n "$TEST_DIRS" ]] && sel+=(--test-dirs $TEST_DIRS)
+  [[ -n "$TEST_SUFFIXES" ]] && sel+=(--test-suffixes $TEST_SUFFIXES)
+  [[ -n "$FUNCTIONAL_DIRS" ]] && sel+=(--functional-dirs $FUNCTIONAL_DIRS)
+  [[ -n "$FUNCTIONAL_SUFFIXES" ]] && sel+=(--functional-suffixes $FUNCTIONAL_SUFFIXES)
+  return 0
+}
+
 # observed_elsewhere FILE: writes to FILE the touched tests another row of
 # this run has already seen fail at baseline, and sets cover to all, some
 # or none of them. Off with skip-observed: false, on a pull request

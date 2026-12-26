@@ -257,6 +257,13 @@ class ShellTests(unittest.TestCase):
             with self.subTest(env=env):
                 self.assertEqual(self.call("labelled", env)[0], rc)
 
+    def test_selection(self):
+        env = {"RUNNER_KIND": "gtest", "TEST_DIRS": "a b",
+               "FUNCTIONAL_SUFFIXES": ".h"}
+        self.assertEqual(
+            self.call('selection; printf "%s|" "${sel[@]}"', env),
+            (0, "--runner|gtest|--test-dirs|a|b|--functional-suffixes|.h|"))
+
     def test_run_args_pass_on_what_was_observed(self):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp)
