@@ -20,8 +20,9 @@ A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS and HISTORY; writes the
-range-diff to GITHUB_STEP_SUMMARY. See docs/ci-status.md.
+GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS, HISTORY and
+BOT_COMMANDS; writes the range-diff to GITHUB_STEP_SUMMARY. See
+docs/ci-status.md.
 """
 
 import json
@@ -61,6 +62,8 @@ BUDGET = {"push": 360, "macos": WAIT + GRACE, "waiting": 60, "codecov": 120}
 # Runs that wait for a maintainer's approval, or a deployment's, do nothing
 # meanwhile: no pick to wait for.
 STALLED = {"action_required", "waiting"}
+BASELINE_LABELS = (status_comment.FULL, status_comment.SKIP)
+ACTOR = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 # What pick-macos-runner says when it sends the macOS jobs to the Mac; when
 # it does not, they went to GitHub's runners.
 MAC_NOTICE = "macOS jobs go to the self-hosted Mac: "
@@ -214,9 +217,7 @@ def since(items: list) -> datetime:
     return minute(min(i["created_at"] for i in items))
 
 
-def span(m: int) -> str:
-    """\\p m minutes, as 16m or 1h05m."""
-    return f"{m // 60}h{m % 60:02}m" if m >= 60 else f"{m}m"
+span = status_comment.span
 
 
 def rel(t0: str, at: datetime) -> str:
@@ -447,6 +448,9 @@ def main(argv=None) -> int:
     repo = env.get("LINKED_REPO", "")
     if repo and not REPO.fullmatch(repo):
         raise SystemExit(f"error: linked-repo {repo!r} is not owner/name")
+    bot = env.get("BOT_COMMANDS") or "false"
+    if bot not in ("true", "false"):
+        raise SystemExit(f"error: bot-commands {bot!r} is not true or false")
     repos = [r.strip() for r in env.get("RUNNER_REPOS", "").split(",")
              if r.strip()]
     # Named by the part after the slash, so each once.
@@ -464,7 +468,7 @@ def main(argv=None) -> int:
         signal.alarm(BUDGET[step])
     try:
         record(GitHub(env["GITHUB_REPOSITORY"], env["GITHUB_TOKEN"]), env,
-               event, step, show, history, repos)
+               event, step, show, history, repos, bot == "true")
     except OutOfTime as e:
         print(f"::warning title=ci-status::no {step} note ({e})")
     finally:
@@ -473,13 +477,20 @@ def main(argv=None) -> int:
     return 0
 
 
-def change(data: dict, sha: str, got: dict) -> bool:
+def change(data: dict, sha: str, got: dict, settings=None,
+           by=None) -> bool:
     """Applies a step's answer \\p got to the comment's data: the notes of
     build sha and, under "now", its lines about now: a text, or a function
-    to one of T, when the comment noted the build, which it shows."""
+    to one of T, when the comment noted the build, which it shows. Settings
+    that differ from the comment's were changed by hand: they go into
+    build sha's history, as by(settings) tells, only then asked."""
     got = dict(got)
     now = got.pop("now", {})
     news = status_comment.record(data, sha, **got)
+    if settings is not None:
+        news = status_comment.settle(
+            data, sha, settings,
+            lambda: (by or seen)(settings)) or news
     t0 = next((b["at"] for b in data["builds"] if b["sha"] == sha), None)
     if t0 is None:   # Not in the comment: no lines about now of it.
         return news
@@ -487,8 +498,34 @@ def change(data: dict, sha: str, got: dict) -> bool:
     return status_comment.present(data, sha, now) or news
 
 
+def seen(settings: dict) -> tuple:
+    how = "set" if settings else "removed"
+    return (f"{status_comment.described(settings)} (label {how} by hand, "
+            "seen then)", "")
+
+
+def labelled(gh, num: int, settings: dict) -> tuple:
+    """Who changed a baseline label last, and when, from the pull
+    request's events, for its history: (text, time). As seen() when they
+    cannot be read, or the latest is not on their first page."""
+    try:
+        events = gh.call("GET", f"issues/{num}/events?per_page={PAGE}")
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        return seen(settings)
+    hits = [e for e in events if e.get("event") in ("labeled", "unlabeled")
+            and (e.get("label") or {}).get("name") in BASELINE_LABELS]
+    if not hits or len(events) >= PAGE:
+        return seen(settings)
+    e = hits[-1]
+    actor = (e.get("actor") or {}).get("login") or ""
+    actor = f"`{actor}`" if ACTOR.fullmatch(actor) else code(actor)
+    how = "set" if e["event"] == "labeled" else "removed"
+    return (f"{status_comment.described(settings)} (label {how} by {actor})",
+            (e.get("created_at") or "")[:16] + "Z")
+
+
 def record(gh, env, event: dict, step: str, show: set, history: str,
-           repos):
+           repos, bot: bool = False):
     if step == "codecov":
         sha = event["check_run"]["head_sha"]
     else:
@@ -520,11 +557,21 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
                        now={"Infra": infra, "Waiting": None})
         if not got:
             continue
-        best_effort("status comment", status_comment.update, gh, pr["number"],
-                    lambda data: change(data, sha, got),
+        # With bot commands, the settings the labels give, so that one set
+        # by hand shows too.
+        settings = status_comment.settings_of(
+            [lab.get("name") for lab in pr.get("labels") or []]) \
+            if bot else None
+        num = pr["number"]
+        best_effort("status comment", status_comment.update, gh, num,
+                    lambda data: change(data, sha, got, settings,
+                                        lambda s: labelled(gh, num, s)),
                     history,
                     # Made on the first push, before most other comments.
-                    step == "push")
+                    step == "push",
+                    # Only a repository that says so links the commands: a
+                    # ci-status without the input leaves a bot's link be.
+                    bot or None)
 
 
 if __name__ == "__main__":

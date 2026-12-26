@@ -643,6 +643,72 @@ class TestMain(unittest.TestCase):
             self.main(RUN, step="macos", SHOW="macos")
         self.assertIs(update.call_args.args[4], False)
 
+    def test_bot_commands_are_passed_on(self):
+        got = {"notes": {"macOS": ("mac", "Mac")}}
+        for value, want in (("true", True), ("", None)):
+            with mock.patch.object(status, "macos", return_value=got), \
+                    mock.patch.object(status.status_comment,
+                                      "update") as update:
+                self.main(RUN, step="macos", SHOW="macos",
+                          BOT_COMMANDS=value)
+            self.assertIs(update.call_args.args[5], want)
+        with self.assertRaisesRegex(SystemExit, "bot-commands"):
+            self.main(RUN, BOT_COMMANDS="yes")
+
+    def test_with_bot_commands_a_label_set_by_hand_is_recorded(self):
+        got = {"notes": {"macOS": ("mac", "Mac")}}
+        labelled = dict(pr(), labels=[{"name": "full-baseline"}])
+        for value, want in (("true", {"baseline": "full"}), ("", None)):
+            data = status.status_comment.empty()
+            status.status_comment.record(data, NEW, push=True)
+            with mock.patch.object(status, "macos", return_value=got), \
+                    mock.patch.object(status, "pulls_of",
+                                      return_value=[labelled]), \
+                    mock.patch.object(status.status_comment, "update",
+                                      lambda gh, n, change, *a:
+                                      change(data)):
+                self.main(RUN, step="macos", SHOW="macos",
+                          BOT_COMMANDS=value)
+            self.assertEqual(data.get("settings"), want)
+            events = data["builds"][0].get("events", [])
+            self.assertEqual([e["text"] for e in events],
+                             ["baseline full (label set by hand, seen then)"]
+                             * bool(want))
+
+    def test_a_label_removed_by_hand(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        data["settings"] = {"baseline": "skip"}
+        self.assertTrue(status.change(data, NEW, {}, {}))
+        self.assertNotIn("settings", data)
+        self.assertEqual(data["builds"][0]["events"][0]["text"],
+                         "baseline auto (label removed by hand, seen then)")
+        self.assertFalse(status.change(data, NEW, {}, {}))
+
+    def test_who_changed_a_label_from_the_events(self):
+        def gh(events):
+            g = mock.Mock()
+            g.call.side_effect = [events] if isinstance(events, list) \
+                else events
+            return g
+        ev = [{"event": "labeled", "label": {"name": "full-baseline"},
+               "actor": {"login": "x"}, "created_at": "2026-12-26T09:00:01Z"},
+              {"event": "labeled", "label": {"name": "other"},
+               "actor": {"login": "y"}, "created_at": "2026-12-26T09:30:00Z"},
+              {"event": "unlabeled", "label": {"name": "full-baseline"},
+               "actor": {"login": "z[bot]"},
+               "created_at": "2026-12-26T09:50:59Z"}]
+        self.assertEqual(status.labelled(gh(ev), 7, {}),
+                         ("baseline auto (label removed by `z[bot]`)",
+                          "2026-12-26T09:50Z"))
+        self.assertEqual(status.labelled(gh(ev[:1]), 7, {"baseline": "full"}),
+                         ("baseline full (label set by `x`)",
+                          "2026-12-26T09:00Z"))
+        seen = ("baseline full (label set by hand, seen then)", "")
+        for bad in (ev[1:2], ev * 50, missing("events")):
+            self.assertEqual(status.labelled(gh(bad), 7, {"baseline": "full"}),
+                             seen)
+
     def test_a_step_not_in_show_looks_nothing_up(self):
         with mock.patch.object(status, "macos") as macos:
             self.assertEqual(self.main(RUN, step="macos",
@@ -714,7 +780,7 @@ class TestMain(unittest.TestCase):
         data = status.status_comment.empty()
         self.created = []
         with mock.patch.object(status.status_comment, "update",
-                               lambda gh, n, change, history, create:
+                               lambda gh, n, change, history, create, bot:
                                self.created.append(create)
                                or change(data)), \
                 mock.patch.object(status, "changes", return_value=changes), \

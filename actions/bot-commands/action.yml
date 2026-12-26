@@ -1,0 +1,38 @@
+name: 'Bot commands'
+description: >-
+  Answer the /ci commands of a pull-request comment (help, rerun,
+  baseline) for the repository's CI users: the ci-users input, or the
+  ci-users-file on the default branch. For the issue_comment job of
+  .github/workflows/bot-commands.yml, which never runs the pull request's
+  code. See docs/bot-commands.md.
+
+inputs:
+  token:
+    description: >-
+      Token that reacts, replies, labels and re-runs: a GitHub App's, or
+      the job's own, whose label events start no workflow.
+    default: ${{ github.token }}
+  ci-users:
+    description: >-
+      Who may use the commands other than /ci help: logins separated by
+      spaces, commas or lines, "#" starting a comment. When it names
+      anyone, ci-users-file is not read.
+    default: ''
+  ci-users-file:
+    description: >-
+      Path, relative to the repository, of the file of logins, read from
+      the default branch, when ci-users is empty.
+    default: '.github/ci-users'
+
+runs:
+  using: composite
+  steps:
+    - name: Answer the comment's commands
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        # The status comment is the job token's, as ci-status writes it.
+        STATUS_TOKEN: ${{ github.token }}
+        CI_USERS: ${{ inputs.ci-users }}
+        CI_USERS_FILE: ${{ inputs.ci-users-file }}
+      run: python3 "${GITHUB_ACTION_PATH}/commands.py"

@@ -29,6 +29,12 @@ inputs:
       Comma-separated owner/name of at most 5 public repositories whose
       jobs share the self-hosted runners, for the Waiting line.
     default: ''
+  bot-commands:
+    description: >-
+      'true' if the repository takes bot commands
+      (.github/workflows/bot-commands.yml): the comment links their
+      documentation.
+    default: 'false'
 
 runs:
   using: composite
@@ -43,6 +49,7 @@ runs:
         SHOW: ${{ inputs.show }}
         LINKED_REPO: ${{ inputs.linked-repo }}
         HISTORY: ${{ inputs.history }}
+        BOT_COMMANDS: ${{ inputs.bot-commands }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" push
 
     - name: Record where the macOS jobs ran
@@ -52,6 +59,7 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         SHOW: ${{ inputs.show }}
         HISTORY: ${{ inputs.history }}
+        BOT_COMMANDS: ${{ inputs.bot-commands }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" macos
 
     # After the macOS step, by which the build's runs have shown.
@@ -62,6 +70,7 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         SHOW: ${{ inputs.show }}
         HISTORY: ${{ inputs.history }}
+        BOT_COMMANDS: ${{ inputs.bot-commands }}
         RUNNER_REPOS: ${{ inputs.runner-repos }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" waiting
 
@@ -72,4 +81,5 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
         SHOW: ${{ inputs.show }}
         HISTORY: ${{ inputs.history }}
+        BOT_COMMANDS: ${{ inputs.bot-commands }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" codecov
