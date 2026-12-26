@@ -312,14 +312,21 @@ class ShellTests(unittest.TestCase):
         gh.chmod(0o755)
         live = {"PR_NUMBER": "1", "GH_TOKEN": "t", "LABEL": "no-baseline-check",
                 "PATH": f"{tmp}:{os.environ['PATH']}"}
-        for env, rc in (({"LABELLED": "true"}, 0),
-                        ({**live, "PR_NUMBER": ""}, 1),
-                        ({**live, "PATH": "/nonexistent"}, 1),
-                        (live, 0),
-                        ({**live, "LABEL": "absent"}, 1),
-                        ({**live, "GH_FAIL": "1"}, 1)):
+        warned = "::warning::could not read the labels"
+        for env, rc, warns in (
+                ({"LABELLED": "true"}, 0, False),
+                ({**live, "PR_NUMBER": ""}, 1, False),
+                ({**live, "PATH": "/nonexistent"}, 1, True),
+                (live, 0, False),
+                ({**live, "LABEL": "absent"}, 1, False),
+                # Removed since the run started: the API, not the payload.
+                ({**live, "LABEL": "absent", "LABELLED": "true"}, 1, False),
+                ({**live, "GH_FAIL": "1"}, 1, True),
+                # The API cannot say: the payload.
+                ({**live, "GH_FAIL": "1", "LABELLED": "true"}, 0, True)):
             with self.subTest(env=env):
-                self.assertEqual(self.call("labelled", env)[0], rc)
+                got, out = self.call("labelled", env)
+                self.assertEqual((got, warned in out), (rc, warns))
 
     def test_selection(self):
         env = {"RUNNER_KIND": "gtest", "TEST_DIRS": "a b",

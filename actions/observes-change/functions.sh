@@ -2,19 +2,25 @@
 
 # labelled: whether the pull request carries $LABEL.
 #
-# The event payload holds the labels as they were when the run started, and
-# a re-run keeps that payload, so the labels as they are now are asked for
-# as well when gh can: adding the label and re-running is then enough.
+# Asked of the pull request as it is now: the event payload holds the
+# labels as they were when the run started, and a re-run keeps that
+# payload, so adding the label -- or removing it -- and re-running is
+# enough. Only when gh cannot ask is the payload ($LABELLED) used.
 labelled() {
-  [[ "$LABELLED" == true ]] && return 0
-  [[ -n "$PR_NUMBER" && -n "$GH_TOKEN" ]] || return 1
-  command -v gh >/dev/null || return 1
+  local names
   # Read whole, not piped to grep -q: under pipefail, grep leaving early
   # can fail gh with SIGPIPE and turn a match into a miss.
-  local names
-  names=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" \
-            --jq '.[].name' 2>/dev/null) || return 1
-  grep -Fxq -- "$LABEL" <<< "$names"
+  if [[ -n "$PR_NUMBER" && -n "$GH_TOKEN" ]] && command -v gh >/dev/null &&
+     names=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels?per_page=100" \
+               --jq '.[].name' 2>/dev/null); then
+    grep -Fxq -- "$LABEL" <<< "$names"
+    return
+  fi
+  if [[ -n "$PR_NUMBER" ]]; then
+    echo "::warning::could not read the labels of #$PR_NUMBER as they are" \
+         "now -- going by those of the event that started the run"
+  fi
+  [[ "$LABELLED" == true ]]
 }
 
 # base_rev: sets base to the revision the change is measured against --

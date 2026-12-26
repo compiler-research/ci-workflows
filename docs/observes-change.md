@@ -224,9 +224,10 @@ built against a version without a supported clang, and cmake stops
 before a test can run. Such a pull request carries the
 `no-baseline-check` label (`skip-label` renames it).
 
-The label is read from the pull request as it is now, not only from
-the event that started the run, in both revert and verdict mode, so
-adding it and re-running the failed job is enough.
+Labels are read from the pull request as it is now, not from the
+event that started the run, which a re-run keeps; so adding a label,
+or removing it, and re-running is enough. Only when they cannot be
+read is the event used, with a warning.
 
 ## Pull requests already open
 
