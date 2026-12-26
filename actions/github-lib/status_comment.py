@@ -205,9 +205,13 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     updated = max([b["at"] for b in builds]
                   + [n["at"] for b in builds for n in b["notes"].values()],
                   default="")
-    # Of the builds and notes only: the lines about now carry their time.
-    links = [f"Updated {updated[:10]} {updated[11:16]} UTC"] if updated \
-        else []
+    # The lines about now carry their time, from T; "Updated" is of the
+    # builds and notes only. A block edited by hand can keep lines about
+    # now with no build.
+    links = [f"T = {stamp(builds[0]['at'])} UTC, when this push was "
+             "noted"] if now_ and builds else []
+    if updated:
+        links.append(f"Updated {updated[:10]} {updated[11:16]} UTC")
     if checks:
         links.append(f"[all checks]({checks})")
     links.append("edited in place as results come in")

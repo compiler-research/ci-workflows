@@ -345,6 +345,10 @@ def runs(*rs):
     return {"workflow_runs": list(rs)}
 
 
+# The push's time, the comment's T.
+T0 = "2026-12-24T09:35Z"
+
+
 def at(when):
     """status_comment.now() at \\p when, HH:MM on 2026-12-24."""
     return mock.patch.object(status.status_comment, "now",
@@ -354,8 +358,9 @@ def at(when):
 class TestRebuilds(unittest.TestCase):
     def rebuilds(self, *rs):
         with at("09:52"):
-            return status.rebuilds(FakeGitHub({status.REBUILDS: runs(*rs)}),
-                                   ENV)
+            got = status.rebuilds(FakeGitHub({status.REBUILDS: runs(*rs)}),
+                                  ENV)
+        return got and got(T0)
 
     def test_runs_from_a_push_or_by_hand_in_progress(self):
         web = "https://github.com/compiler-research/ci-workflows/actions/runs"
@@ -364,15 +369,20 @@ class TestRebuilds(unittest.TestCase):
              "created_at": "2026-12-24T09:40:00Z",
              "html_url": "https://evil.example/x"},
             {"id": 13, "event": "workflow_dispatch",
-             "created_at": "2026-12-24T09:35:00Z"},
+             "created_at": "2026-12-24T09:20:00Z"},
             {"id": 14, "event": "schedule",
              "created_at": "2026-12-24T08:00:00Z"},
             {"id": 15, "event": "pull_request",
              "created_at": "2026-12-24T08:00:00Z"}), (
-            "at 12-24 09:52 UTC, ci-workflows was rebuilding prebuilt caches "
-            f"since 12-24 09:35 UTC ([run]({web}/12), [run]({web}/13)); a row "
+            "ci-workflows was rebuilding prebuilt caches since "
+            f"T-15m ([run]({web}/12), [run]({web}/13)); a row "
             "that failed with 'no prebuilt for key' may pass when re-run "
             "after that."))
+
+    def test_times_from_the_push(self):
+        for at, got in (("2026-12-24T10:40:59Z", "T+1h05m"),
+                        ("2026-12-24T08:30Z", "T-1h05m")):
+            self.assertEqual(status.rel(T0, status.minute(at)), got)
 
     def test_none(self):
         self.assertIsNone(self.rebuilds(
@@ -406,8 +416,7 @@ def listing(repo, i):
 
 class TestWaiting(unittest.TestCase):
     LABELS = status.code("[self-hosted, CUDA]")
-    OWN = (f"at 12-24 09:52 UTC, 2 jobs for {LABELS} had waited since "
-           "12-24 09:35 UTC")
+    OWN = f"at T+17m, 2 jobs for {LABELS} had waited 17m"
 
     def routes(self, **more):
         r = {"actions/runs": runs(run(5, "in_progress"), run(6, "completed")),
@@ -430,7 +439,8 @@ class TestWaiting(unittest.TestCase):
         with at("09:52"), contextlib.redirect_stdout(io.StringIO()) as out:
             got = status.waiting(gh, ENV, NEW, list(repos))
         self.out = out.getvalue()
-        return got["now"]["Waiting"]
+        w = got["now"]["Waiting"]
+        return w and w(T0)
 
     def test_own_and_others_queued_with_the_same_labels(self):
         gh = FakeGitHub(self.routes())
@@ -473,7 +483,7 @@ class TestWaiting(unittest.TestCase):
             job(1, at="09:50"),
             job(2, labels=("self-hosted", "macOS"), at="09:10"))}))
         self.assertRegex(self.waiting(gh, ()),
-                         r"^at 12-24 09:52 UTC, 1 job for .*macOS.* · 1 job "
+                         r"^at T\+17m, 1 job for .*macOS.* · 1 job "
                          r"for .*cuda")
 
     def test_label_sets_by_their_oldest_job_across_a_year(self):
@@ -515,37 +525,36 @@ class TestWaiting(unittest.TestCase):
             gh = FakeGitHub(self.routes(**{"actions/runs": runs(
                 run(5, "in_progress"), run(7))}))
             self.assertEqual(self.waiting(gh), (
-                f"at 12-24 09:52 UTC, at least 2 jobs for {self.LABELS} had "
-                "waited since 12-24 09:35 UTC; at least 0 other jobs were "
-                "queued with the same labels in x."))
+                f"at T+17m, at least 2 jobs for {self.LABELS} had waited "
+                "17m."))
         self.assertFalse([p for p in gh.paths if "a/x" in p])
         with mock.patch.object(status, "MAX_LISTINGS", 1):
             # Without repositories, nothing to count.
-            self.assertTrue(self.waiting(gh, ()).endswith("09:35 UTC."))
+            self.assertTrue(self.waiting(gh, ()).endswith("waited 17m."))
 
     def test_a_full_page_says_at_least(self):
         many = [run(i, "completed") for i in range(100, 199)]
         got = self.waiting(FakeGitHub(self.routes(**{
             "actions/runs": runs(run(5, "in_progress"), *many)})))
-        self.assertTrue(got.startswith("at 12-24 09:52 UTC, at least 2 jobs"))
+        self.assertTrue(got.startswith("at T+17m, at least 2 jobs"))
         with mock.patch.object(status, "PAGE", 3):
             got = self.waiting(FakeGitHub(self.routes(**{
                 "/repos/a/x/actions/runs/20/jobs?filter=latest&per_page=3":
                     jobs(job(30), job(31, "in_progress"), job(32))})))
-        self.assertIn("UTC, at least 2 jobs for", got)
-        self.assertIn("UTC; at least 2 other jobs", got)
+        self.assertIn("T+17m, at least 2 jobs for", got)
+        self.assertIn("17m; at least 2 other jobs", got)
         with mock.patch.object(status, "RUNS", 1):
             got = self.waiting(FakeGitHub(self.routes(**{
                 other("a/x", "queued", 1): runs(run(20)),
                 other("a/x", "in_progress", 1): runs()})))
-        self.assertIn("UTC; at least 1 other job", got)
+        self.assertIn("17m; at least 1 other job", got)
 
     def test_a_hostile_label_is_one_code_span(self):
         evil = "x` @dev <b>[l](http://e)"
         gh = FakeGitHub(self.routes(**{"actions/runs/5/jobs": jobs(
             job(1, labels=("self-hosted", evil)))}))
         self.assertTrue(self.waiting(gh, ()).startswith(
-            "at 12-24 09:52 UTC, 1 job for "
+            "at T+17m, 1 job for "
             + status.code(f"[self-hosted, {evil}]") + " had"))
 
 
@@ -660,8 +669,8 @@ class TestMain(unittest.TestCase):
                                   lambda gh, n, change, *a: change(data)):
             self.main(RUN, step="waiting", SHOW="waiting",
                       RUNNER_REPOS="a/x")
-        self.assertRegex(data["now"]["Waiting"], r"^at \d\d-\d\d \d\d:\d\d "
-                         r"UTC, 2 jobs for .* in x\.$")
+        self.assertRegex(data["now"]["Waiting"], r"^at T\+\d+m, 2 jobs for "
+                         r".* in x\.$")
 
     def test_a_bad_show(self):
         with self.assertRaisesRegex(SystemExit, "show macOS"):
@@ -741,6 +750,9 @@ class TestMain(unittest.TestCase):
         data["now"] = {"Infra": "i"}
         status.change(data, NEW, {"notes": {"macOS": ("mac", "Mac")}})
         self.assertEqual(data["now"], {"Infra": "i"})
+        # No T for a build not in the comment.
+        self.assertFalse(status.change(status.status_comment.empty(), NEW, {
+            "now": {"Waiting": lambda t0: 1 / 0}}))
 
     def test_a_first_build_has_no_changes(self):
         b, = self.record(previous=None)

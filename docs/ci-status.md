@@ -41,25 +41,25 @@ when they change. Folded below, every push with the notes it brought:
   runs that show late, and at most 8 minutes in all.
 - **Infra** (with `infra` in `show`): whether ci-workflows'
   `publish-recipe.yml` was running from a push or by hand, rebuilding its
-  prebuilt caches, at the push and since when (as the history dates a
-  push, `12-24 09:35 UTC`), with links to the runs: a row that failed with
-  "no prebuilt for key" may pass when re-run after that. A rebuild still
-  queued, or one that was cancelled and left a cache missing, is not
-  noticed.
+  prebuilt caches, at the push and since when (`T-25m`: 25 minutes before
+  T, when the push was noted), with links to the runs: a row that failed
+  with "no prebuilt for key" may pass when re-run after that. A rebuild
+  still queued, or one that was cancelled and left a cache missing, is
+  not noticed.
 - **Waiting** (with `waiting` in `show`): which of the push's jobs had
-  waited for a self-hosted runner, per set of labels, and since when, and
+  waited for a self-hosted runner, per set of labels, and how long, and
   how many other jobs were queued with the same labels in the repositories
-  `runner-repos` names, which share the runners ("at 12-24 09:52 UTC, 2
-  jobs for `[self-hosted, cuda]` had waited since 12-24 09:35 UTC; 7 other
-  jobs were queued with the same labels in cppjit, clad, CppInterOp"). It
+  `runner-repos` names, which share the runners ("at T+17m, 2 jobs for
+  `[self-hosted, cuda]` had waited 17m; 7 other jobs were queued with the
+  same labels in cppjit, clad, CppInterOp"). It
   is looked at once, after the macOS note's wait; without `macos` in
   `show`, right after the push, when the runs are usually not listed yet,
   so it usually says nothing. It stays, as a snapshot, until the next push.
   A job counts when its set of labels, lowercased, is exactly one of the
   push's; GitHub does not dispatch across repositories in order, so the
   count says what else waited, not what goes first. A count cut short by
-  the bounds below or by a failed call says "at least", even "at least 0",
-  rather than leave the other jobs out. It does not see private
+  the bounds below or by a failed call says "at least"; a count of 0 is
+  left out. It does not see private
   repositories, which the job's token cannot read, nor jobs routed by
   runner group without the `self-hosted` label.
 
@@ -88,11 +88,12 @@ GitHub cannot edit a comment conditionally, so each reads its edit back and
 makes it again until it holds, and warns when it cannot.
 
 The block can also hold lines about now (Waiting, Infra), shown under the
-notes and never in the history. They are snapshots, dated in their text,
-until the next push replaces them. The "Updated" time covers the builds and
-notes only. A writer that finds the comment's body different from what its
-block renders rewrites it, news or not, so lines that a writer from before
-dropped come back.
+notes and never in the history. They are snapshots until the next push
+replaces them, and give their times relative to T, the time the comment
+noted the push, which the line under the title shows. The "Updated" time covers
+the builds and notes only. A writer that finds the comment's body
+different from what its block renders rewrites it, news or not, so lines
+that a writer from before dropped come back.
 
 ## Why `workflow_run`
 

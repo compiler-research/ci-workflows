@@ -94,6 +94,7 @@ class TestRender(unittest.TestCase):
         with mock.patch.object(sc, "ORDER", ("macOS",)):
             body = sc.render(d, "https://c")
         top, folded = body.split("<details>")
+        # No lines about now, no T.
         self.assertIn("### CI for bbbbbbb\n<sub>Updated 2026-12-23 09:41 UTC"
                       " · [all checks](https://c) · edited in place as results "
                       "come in</sub>", top)
@@ -224,7 +225,12 @@ class TestNow(unittest.TestCase):
         return d
 
     def test_under_the_notes_outside_the_history(self):
-        top, history = sc.render(self.data()).split("<details>")
+        d = self.data()
+        d["builds"][0]["at"] = "2026-12-23T09:41Z"
+        top, history = sc.render(d).split("<details>")
+        # T, which the lines about now are timed from.
+        self.assertIn("<sub>T = 12-23 09:41 UTC, when this push was noted"
+                      " · Updated ", top)
         self.assertIn("- **macOS:** Mac\n- **Waiting:** 2 &lt;jobs&gt;\n"
                       "- **Infra:** rebuilding\n", top)
         self.assertNotIn("rebuilding", history.split("ci-status-data")[0])
