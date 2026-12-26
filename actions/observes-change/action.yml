@@ -45,7 +45,7 @@ description: >-
 #
 # The selection inputs (runner, *-dirs, *-suffixes) are read in revert mode
 # and kept for check mode, and read again in verdict mode; the run inputs
-# are read in check mode. The rows need actions: read.
+# are read in check mode. The rows and the verdict job need actions: read.
 # See docs/observes-change.md.
 inputs:
   mode:
@@ -155,7 +155,7 @@ inputs:
     description: >-
       Reads the pull request's labels as they are now, so that adding the
       label and re-running the job is enough; and, with actions: read, the
-      run's artifacts.
+      run's artifacts and jobs.
     default: ${{ github.token }}
 
 runs:

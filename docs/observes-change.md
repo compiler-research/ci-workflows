@@ -143,6 +143,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read           # the jobs that sent no verdict
       pull-requests: read     # the labels, as they are now
     steps:
       # To find the touched tests itself, so that no verdict at all
@@ -244,7 +245,8 @@ six rows relied on the one -- followed by what needs a reviewer's
 eye. Above the table it says when rows left checks to another --
 "6 check(s) skipped as already observed elsewhere; add the
 `full-baseline` label and re-run all jobs to re-check on every
-platform." Re-running only the failed jobs would leave the rows that
+platform." -- and which rows ended without succeeding and sent no
+verdict. Re-running only the failed jobs would leave the rows that
 skipped as they were.
 
 No verdict at all, when the verdict job finds touched tests in the
@@ -289,6 +291,10 @@ defects caught rather than lines executed.
   that row is re-run and no longer sees it fail, the others have not
   measured it; re-run them, with the `full-baseline` label to be
   sure.
+- Which rows sent no verdict is matched by name -- a row's job name is
+  taken to be its `platform` -- and a row is a job with every step the
+  rows that reported have in common. When no row reported, the failure
+  names every job that did not succeed instead.
 
 ## Testing it
 

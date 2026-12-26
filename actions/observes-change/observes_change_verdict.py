@@ -39,12 +39,62 @@ def load(vdir):
     return out
 
 
-def main(vdir, out, touched=None):
+# A job that ended so has sent no verdict, whatever its steps were.
+UNFINISHED = ("failure", "cancelled", "timed_out")
+
+
+def run_jobs():
+    """(name, conclusion, step names) of every job of this run, latest
+    attempt; None if the API cannot say. It is only used to name rows that
+    did not report."""
+    env = os.environ
+    token, repo, run_id = (env.get("GH_TOKEN"), env.get("GITHUB_REPOSITORY"),
+                           env.get("GITHUB_RUN_ID"))
+    if not (token and repo and run_id):
+        return None
+    try:
+        from observes_change import api_get
+        data = json.loads(api_get(f"repos/{repo}/actions/runs/{run_id}/"
+                                  "jobs?filter=latest&per_page=100", token))
+        return [(j["name"], j.get("conclusion"),
+                 [st["name"] for st in j.get("steps") or []])
+                for j in data["jobs"]]
+    except Exception as e:  # noqa: BLE001 -- only a note depends on it
+        print(f"could not list the run's jobs: {type(e).__name__}: {e}",
+              file=sys.stderr)
+        return None
+
+
+def unfinished(jobs):
+    """The jobs that ended without succeeding."""
+    return sorted(n for n, c, _ in jobs or [] if c in UNFINISHED)
+
+
+def unreported(jobs, platforms):
+    """The rows that ended without succeeding and sent no verdict.
+
+    A row is a job with every step the rows that reported have in common
+    -- the observes steps among them -- whether or not they ran: a job
+    lists the steps a failure skipped. Other jobs of the run, and rows of
+    a run in which none reported, cannot be told apart this way.
+    """
+    rows = [set(st) for n, _, st in jobs or [] if n in platforms]
+    if not rows:
+        return []
+    shared = set.intersection(*rows)
+    return sorted(n for n, c, st in jobs
+                  if c in UNFINISHED and n not in platforms
+                  and shared <= set(st))
+
+
+def main(vdir, out, touched=None, jobs=None):
     """touched: the tests the pull request touches, as the rows would find
-    them; None when this job has no checkout to find them in."""
+    them; None when this job has no checkout to find them in. jobs: what
+    run_jobs returns."""
     # A row that measured nothing reports nothing, or a verdict that says
     # so; a pull request that touches no tests leaves none at all.
     applicable = [v for v in load(vdir) if v.get("applicable")]
+    missing = unreported(jobs, {v["platform"] for v in applicable})
     if not applicable and touched:
         # Not the same as nothing to decide: every row that would have
         # measured stopped before its baseline pass, or never started.
@@ -53,6 +103,9 @@ def main(vdir, out, touched=None):
               f"reported a baseline pass. Fix the rows and re-run them, or "
               f"label the pull request {label} if it has no baseline.")
         print("\n".join(f"  {t}" for t in touched))
+        if unfinished(jobs):
+            print(f"\nJobs that did not succeed: "
+                  f"{', '.join(unfinished(jobs))}")
         return 1
     if not applicable:
         print("No touched tests on any platform -- nothing to decide.")
@@ -175,6 +228,9 @@ def main(vdir, out, touched=None):
     # Said wherever the verdict is read, so that whoever doubts a row that
     # was spared knows how to ask it after all.
     notes = []
+    if missing:
+        notes.append(f"No verdict from {len(missing)} job(s) that did not "
+                     f"succeed: {', '.join(missing)}.")
     nspared = sum(map(len, spared.values()))
     if nspared:
         label = os.environ.get("FULL_LABEL") or "full-baseline"
@@ -228,6 +284,7 @@ def main(vdir, out, touched=None):
         "fails_with_change": nobase,
         "forced": forced,
         "single_platform": [n for n, _ in narrow],
+        "unreported_jobs": missing,
         "verdict": "blind" if blind else "observed",
     }
     Path(out).write_text(json.dumps(record, indent=2))
@@ -244,4 +301,4 @@ if __name__ == "__main__":
                          "as observes_change.py --list prints them")
     a = ap.parse_args()
     touched = (Path(a.touched).read_text().split() if a.touched else None)
-    sys.exit(main(a.verdict_dir, a.out, touched))
+    sys.exit(main(a.verdict_dir, a.out, touched, run_jobs()))
