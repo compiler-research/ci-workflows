@@ -45,7 +45,7 @@ jobs:
       pull-requests: write   # the comment
     steps:
       # The job holds a token that can write, so the action runs from the
-      # commit that defines this job, the one the caller pinned this file
+      # commit that defines this job, the one the caller's ref resolved
       # to, not at whatever a `uses:` here would name. job.workflow_* say
       # which (docs.github.com/en/actions/reference/workflows-and-actions/
       # contexts); without them (GitHub Enterprise Server) the job stops
