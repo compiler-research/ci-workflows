@@ -135,10 +135,12 @@ plus the step's pull-request lookup and comment edit (about 40 in all),
 before retries, within 60 seconds, as long as one slow call may take, after
 which the line is left out with a warning; Infra adds 1.
 
-The job holds a token that can write, so the caller pins `ci-status.yml` to
-a full SHA, and the workflow runs `actions/ci-status` from a checkout of
-ci-workflows at that same commit, which `job.workflow_sha` gives: a `uses:`
-in it would name a ref of its own, which the caller's pin does not fix.
+The job holds a token that can write. A caller can use `ci-status.yml@main`;
+one that wants to review each change before it runs pins a full SHA
+instead. Either way the workflow runs `actions/ci-status` from a checkout
+of ci-workflows at the commit the caller's ref resolved to, which
+`job.workflow_sha` gives: a `uses:` in it would name a ref of its own,
+which the caller's ref does not fix.
 Where that context is missing, as on GitHub Enterprise Server, the job
 fails rather than run another commit.
 
@@ -176,7 +178,7 @@ jobs:
         github.event.workflow_run.head_repository.full_name,
         github.event.workflow_run.head_branch) }}
       cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
-    uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@<sha>
+    uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@main
     permissions:
       actions: read          # the build's runs and jobs
       checks: read           # the pick job's notice, Codecov's checks
@@ -200,7 +202,7 @@ The clang-tidy note comes from the review's post job, which keeps the
 comment's style:
 
 ```yaml
-      - uses: compiler-research/ci-workflows/actions/clang-tidy-review/post@<sha>
+      - uses: compiler-research/ci-workflows/actions/clang-tidy-review/post@main
         with:
           status: true
 ```
