@@ -54,6 +54,9 @@ pass.
 | `gtest`  | a `TEST`, `TEST_F`, `TEST_P`, `TYPED_TEST` or `TYPED_TEST_P` whose body (from the macro to its closing brace) the change adds or edits | the binary that lists it, `--gtest_filter=<every instance>` |
 | `pytest` | a `test*` function, or `test*` method of a `Test*` class, whose body or decorators the change adds or edits | `<pytest-command> <node id>`, one process per test |
 
+A gtest test or suite named `DISABLED_...` is not counted: gtest
+never runs it unless asked to, so no row could report on it.
+
 Each test runs in a process of its own, so one that crashes does not
 take the others with it. What each outcome means:
 

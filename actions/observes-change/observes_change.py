@@ -503,8 +503,13 @@ class GTestRunner(Runner):
             text = Path(f).read_text(errors="replace")
             lines, gaps = changed_lines(base_rev, f)
             for macro, suite, name, first, last in gtest_cases(text):
+                suite = self.aliases.get(suite, suite)
+                # gtest never runs these unless asked to, so no row would
+                # report one as anything but not run.
+                if name.startswith("DISABLED_") or \
+                        suite.startswith("DISABLED_"):
+                    continue
                 if touches(lines, gaps, first, last):
-                    suite = self.aliases.get(suite, suite)
                     tests.append(Test(f"{f}::{suite}.{name}", f, first,
                                       {"macro": macro, "suite": suite,
                                        "name": name}))

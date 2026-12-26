@@ -742,6 +742,14 @@ class GTestEndToEnd(unittest.TestCase):
                 TEST(Suite, Absent) {
                   // expect: absent
                 }
+
+                TEST(Suite, DISABLED_Off) {
+                  // expect: absent
+                }
+
+                TEST(DISABLED_Suite, Off) {
+                  // expect: absent
+                }
                 """,
             # The pre-change form calls what the change removes.
             "unittests/C.cpp": """\
