@@ -36,7 +36,7 @@ class VerdictTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def decide(self, *rows):
+    def decide(self, *rows, touched=None, jobs=None):
         vdir = self.dir / "verdicts"
         vdir.mkdir(exist_ok=True)
         for r in rows:
@@ -48,7 +48,7 @@ class VerdictTests(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf), \
                 contextlib.redirect_stderr(io.StringIO()):
-            rc = ocv.main(str(vdir), str(out))
+            rc = ocv.main(str(vdir), str(out), touched, jobs)
         record = json.loads(out.read_text()) if out.exists() else None
         return rc, buf.getvalue(), record
 
@@ -59,6 +59,93 @@ class VerdictTests(unittest.TestCase):
         rc, text, record = self.decide(row("a", {}, applicable=False))
         self.assertEqual((rc, record), (0, None))
         self.assertIn("nothing to decide", text)
+
+    def test_no_verdict_when_tests_are_touched_fails(self):
+        # Every row stopped before its baseline pass: not nothing to decide.
+        jobs = [("ubu24", "failure", []), ("osx26", "cancelled", []),
+                ("ubu24-vg", "success", []), ("observes", None, [])]
+        rc, text, record = self.decide(touched=["test/A.C"], jobs=jobs)
+        self.assertEqual((rc, record), (1, None))
+        self.assertIn("::error::1 touched test(s), but no platform reported",
+                      text)
+        self.assertIn("no-baseline-check", text)
+        self.assertIn("Jobs that did not succeed: osx26, ubu24", text)
+        # Nothing touched, or no checkout to tell: as before.
+        self.assertEqual(self.decide(touched=[])[0], 0)
+        self.assertEqual(self.decide(jobs=jobs)[0], 0)
+
+    def test_rows_that_did_not_report_are_named(self):
+        steps = ["Set up job", "Build", "Revert", "Upload"]
+        # a failed after it reported; d is not a row: it lacks the steps
+        # the rows that reported have in common.
+        jobs = [("a", "failure", steps), ("b", "failure", steps),
+                ("c", "timed_out", steps + ["More"]),
+                ("d", "failure", ["Set up job", "Wake"]),
+                ("e", "success", steps), ("f", "skipped", steps)]
+        rc, text, record = self.decide(row("a", {"t": FAIL}), jobs=jobs)
+        self.assertEqual(rc, 0)
+        self.assertIn("No verdict from 2 job(s) that did not succeed: b, c.",
+                      text)
+        self.assertEqual(record["unreported_jobs"], ["b", "c"])
+        # Without the jobs, the count alone.
+        _, text, _ = self.decide(row("a", {"t": FAIL}))
+        self.assertNotIn("No verdict from", text)
+
+    def test_checks_left_to_another_row(self):
+        spared = {"ran": False, "passed": None, "kind": None,
+                  "observed_elsewhere": "a"}
+        rows = [row("a", {"t": FAIL})] + [row(p, {"t": spared})
+                                          for p in "bcdefg"]
+        summary = self.dir / "summary.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary),
+                                          "FULL_LABEL": "recheck-all"}):
+            rc, text, record = self.decide(*rows)
+        self.assertEqual(rc, 0)
+        self.assertIn("observes the change on 1/1 (+6 not rechecked)", text)
+        hint = ("6 check(s) skipped as already observed elsewhere; add the "
+                "`recheck-all` label and re-run all jobs to re-check on "
+                "every platform.")
+        self.assertIn(hint, text)
+        self.assertIn(hint, summary.read_text())
+        self.assertEqual(record["tests"]["t"]["not_rechecked_on"],
+                         list("bcdefg"))
+        # A row that ran nothing is not counted as one that saw nothing.
+        self.assertEqual(record["single_platform"], [])
+        # Nothing spared, no hint.
+        shutil.rmtree(self.dir / "verdicts")
+        _, text, _ = self.decide(row("a", {"t": FAIL}), row("b", {"t": FAIL}))
+        self.assertNotIn("not rechecked", text)
+
+    def test_clad_like_lit_rows(self):
+        spared = {"ran": False, "passed": None, "kind": None,
+                  "observed_elsewhere": "ubu24-clang18"}
+        check = {**FAIL, "kind": "CHECK"}
+        rc, text, record = self.decide(
+            row("ubu24-clang18", {"test/Gradient/Loops.C": check,
+                                  "test/Jacobian/Ptr.C": PASS}),
+            row("osx15-clang17", {"test/Gradient/Loops.C": spared,
+                                  "test/Jacobian/Ptr.C": PASS}),
+            touched=["test/Gradient/Loops.C", "test/Jacobian/Ptr.C"])
+        self.assertEqual((rc, record["blind"]), (1, ["test/Jacobian/Ptr.C"]))
+        self.assertIn("observes the change on 1/1 (+1 not rechecked)", text)
+
+    def test_run_jobs(self):
+        import observes_change as oc
+        gh = {"GH_TOKEN": "x", "GITHUB_REPOSITORY": "o/r",
+              "GITHUB_RUN_ID": "1"}
+        self.assertIsNone(ocv.run_jobs())
+        with mock.patch.dict(os.environ, gh), contextlib.redirect_stderr(
+                io.StringIO()):
+            with mock.patch.object(oc, "api_get", side_effect=OSError):
+                self.assertIsNone(ocv.run_jobs())
+            with mock.patch.object(oc, "api_get", return_value=json.dumps(
+                    {"jobs": [{"name": "a", "conclusion": "failure",
+                               "steps": [{"name": "Revert"}]}]})) as api:
+                self.assertEqual(ocv.run_jobs(),
+                                 [("a", "failure", ["Revert"])])
+        self.assertEqual(api.call_args.args[0],
+                         "repos/o/r/actions/runs/1/jobs?filter=latest"
+                         "&per_page=100")
 
     def test_one_platform_is_enough(self):
         rc, text, record = self.decide(row("a", {"t": FAIL}),

@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import ast
 import glob
+import io
 import json
 import os
 import re
@@ -45,7 +46,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -397,6 +401,56 @@ DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(\w+)[ \t]*$",
                     re.M)
 
 
+# A directive runs on over lines that end in a backslash.
+DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(\w+)(?:\\\n|[^\n])*", re.M)
+OPENS = ("if", "ifdef", "ifndef")
+ALTERNATIVES = ("else", "elif", "elifdef", "elifndef")
+
+
+def past_branch(code, pos):
+    """Where the line of the #endif that closes the conditional pos is in
+    ends; the end of code if none does."""
+    depth = 0
+    for d in DIRECTIVE.finditer(code, pos):
+        if d.group(1) in OPENS:
+            depth += 1
+        elif d.group(1) == "endif":
+            if depth == 0:
+                return d.end()
+            depth -= 1
+    return len(code)
+
+
+def body_end(code, brace):
+    """The offset of the } that closes the { at brace.
+
+    Only the first branch of a conditional is read. A test can open its
+    body in each branch -- a head under #ifdef and a DISABLED_ one under
+    #else, sharing one body -- or open a block in each, and counting every
+    { would run the test on to the end of the file. An #else whose #if
+    precedes the body is skipped the same way: it holds the other head.
+    """
+    depth, j, n = 0, brace, len(code)
+    while j < n:
+        c = code[j]
+        if c == "#":
+            bol = code.rfind("\n", 0, j) + 1
+            d = DIRECTIVE.match(code, bol)
+            # A directive, not a # inside a line of code.
+            if d and not code[bol:j].strip():
+                j = (past_branch(code, d.end()) if d.group(1) in
+                     ALTERNATIVES else d.end())
+                continue
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return n
+
+
 def gtest_cases(text):
     """(macro, suite, name, first line, last line) of each test in text."""
     code = blank_literals(text)
@@ -405,15 +459,7 @@ def gtest_cases(text):
         brace = code.find("{", m.end())
         if brace < 0:
             continue
-        depth, j = 0, brace
-        while j < len(code):
-            if code[j] == "{":
-                depth += 1
-            elif code[j] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            j += 1
+        j = body_end(code, brace)
         first = code.count("\n", 0, m.start()) + 1
         last = code.count("\n", 0, j) + 1
         cases.append((m.group(1), m.group(2), m.group(3), first, last))
@@ -499,8 +545,13 @@ class GTestRunner(Runner):
             text = Path(f).read_text(errors="replace")
             lines, gaps = changed_lines(base_rev, f)
             for macro, suite, name, first, last in gtest_cases(text):
+                suite = self.aliases.get(suite, suite)
+                # gtest never runs these unless asked to, so no row would
+                # report one as anything but not run.
+                if name.startswith("DISABLED_") or \
+                        suite.startswith("DISABLED_"):
+                    continue
                 if touches(lines, gaps, first, last):
-                    suite = self.aliases.get(suite, suite)
                     tests.append(Test(f"{f}::{suite}.{name}", f, first,
                                       {"macro": macro, "suite": suite,
                                        "name": name}))
@@ -856,6 +907,124 @@ RUNNERS = {"lit": LitRunner, "gtest": GTestRunner, "pytest": PytestRunner}
 
 
 # --------------------------------------------------------------------------
+# What the other rows of this run have already seen.
+#
+# One row that sees a test fail at baseline is enough for the verdict, so a
+# row that starts its baseline pass later need not measure that test again.
+# Rows that start together find nothing to skip and measure everything, as
+# they would without this.
+
+# The prefix the caller names each row's verdict artifact with.
+ARTIFACT_PREFIX = "observes-change-"
+# Bounds on what one row asks of the API: a listing and at most this many
+# downloads, each with a timeout, and no new one after API_BUDGET seconds.
+MAX_ARTIFACTS = 50
+API_TIMEOUT = 20
+API_BUDGET = 90
+
+
+def api_get(path, token):
+    """GET path from the GitHub API; the body as bytes."""
+    api = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+    req = urllib.request.Request(f"{api}/{path}", headers={
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"})
+    # Not sent on to the storage an artifact download redirects to, which
+    # rejects a second credential.
+    req.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=API_TIMEOUT) as r:
+        return r.read()
+
+
+def zipped_verdicts(blob):
+    """The verdicts in an artifact as the API serves it: a zip."""
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        return [json.loads(z.read(n)) for n in z.namelist()
+                if n.endswith(".json")]
+
+
+def observed_elsewhere(platform, base_rev, tests, listing, fetch):
+    """{test: row} for each of tests that another row has seen fail.
+
+    listing() gives (name, id) of the run's artifacts, fetch(id) the
+    verdicts in one. Only a test that ran and failed counts: one a row
+    skipped because yet another row had seen it is no evidence of its own.
+    Neither a verdict measured against another base nor this row's own,
+    from an earlier attempt, is used.
+    """
+    want, out = set(tests), {}
+    stop = time.monotonic() + API_BUDGET
+    own = ARTIFACT_PREFIX + platform
+    names = sorted((n, i) for n, i in listing()
+                   if n.startswith(ARTIFACT_PREFIX) and n != own)
+    for _, aid in names[:MAX_ARTIFACTS]:
+        # Out of time, what was found so far is evidence all the same.
+        if want <= out.keys() or time.monotonic() > stop:
+            break
+        for v in fetch(aid):
+            if v.get("base_sha") != base_rev or \
+                    v.get("platform") in (None, platform):
+                continue
+            for tid, r in v.get("tests", {}).items():
+                if tid in want and r.get("ran") and r.get("passed") is False:
+                    out.setdefault(tid, v["platform"])
+    return out
+
+
+# Pages of the artifact listing read, at 100 artifacts each.
+MAX_PAGES = 3
+
+
+def github_listing(repo, run_id, token):
+    def listing():
+        out = []
+        for page in range(1, MAX_PAGES + 1):
+            data = json.loads(api_get(f"repos/{repo}/actions/runs/{run_id}/"
+                                      f"artifacts?per_page=100&page={page}",
+                                      token))
+            arts = data.get("artifacts", [])
+            out += [(a["name"], a["id"]) for a in arts
+                    if not a.get("expired")]
+            if len(arts) < 100:
+                break
+        return out
+
+    def fetch(aid):
+        return zipped_verdicts(api_get(
+            f"repos/{repo}/actions/artifacts/{aid}/zip", token))
+    return listing, fetch
+
+
+def write_observed(a, tests, out):
+    """Write {test: row} for the touched tests other rows have seen fail,
+    and print all, some or none.
+
+    Any error leaves the file empty, so the row measures everything: the
+    shortcut must never cost a measurement.
+    """
+    found = {}
+    env = os.environ
+    token, repo, run_id = (env.get("GH_TOKEN"), env.get("GITHUB_REPOSITORY"),
+                           env.get("GITHUB_RUN_ID"))
+    if tests and token and repo and run_id:
+        try:
+            found = observed_elsewhere(a.platform, a.base_rev,
+                                       [t.id for t in tests],
+                                       *github_listing(repo, run_id, token))
+        except Exception as e:  # noqa: BLE001 -- any failure falls back
+            print(f"::warning::could not read the other rows' verdicts "
+                  f"({type(e).__name__}: {e}) -- running every touched test",
+                  file=sys.stderr)
+            found = {}
+    Path(out).write_text(json.dumps(found, indent=2))
+    for tid, row in sorted(found.items()):
+        print(f"{tid}: observed on {row} -- not rechecked here",
+              file=sys.stderr)
+    print("all" if tests and len(found) == len(tests) else
+          "some" if found else "none")
+
+
+# --------------------------------------------------------------------------
 
 def test_from(tid, r):
     return Test(tid, r.get("file", tid), r.get("line", 1), r.get("extra", {}))
@@ -959,12 +1128,27 @@ def baseline(a, runner, tests):
     if not tests:
         print("No touched tests to check.")
         return verdict
+    skip = (json.loads(Path(a.skip_observed).read_text())
+            if a.skip_observed else {})
+    width = max(len(t.id) for t in tests)
+    if skip:
+        print(f"Not rechecking {len(skip)} test(s) another row has already "
+              f"seen fail at baseline:\n")
+    for t in tests:
+        if t.id in skip:
+            verdict["tests"][t.id] = record(t, ran=False, passed=None,
+                                            kind=None,
+                                            observed_elsewhere=skip[t.id])
+            print(f"{t.id:<{width + 2}}{'OBSERVED':<13}on {skip[t.id]} -- "
+                  f"not rechecked here")
+    tests = [t for t in tests if t.id not in skip]
+    if not tests:
+        return verdict
     runner.setup()
     try:
         pre = runner.prepare(tests)
         print(f"Running {len(tests)} touched test(s) against the build from "
               f"{a.base_rev}:\n")
-        width = max(len(t.id) for t in tests)
         print(f"{'test':<{width + 2}}{'at baseline':<13}evidence")
         print("-" * (width + 55))
         for t in tests:
@@ -1036,6 +1220,12 @@ def parse_args(argv=None):
                     help="probe the tests the baseline pass did not explain, "
                          "against a build that has the change (run after the "
                          "hunks are restored and rebuilt)")
+    ap.add_argument("--observed-elsewhere", metavar="OUT",
+                    help="write the touched tests another row of this run "
+                         "has seen fail, as {test: row}, and exit")
+    ap.add_argument("--skip-observed", metavar="FILE",
+                    help="what --observed-elsewhere wrote: tests not to "
+                         "measure again")
     ap.add_argument("--test-dirs", nargs="+")
     ap.add_argument("--test-suffixes", nargs="+")
     ap.add_argument("--functional-dirs", nargs="+")
@@ -1088,6 +1278,9 @@ def main(argv=None):
     tests = runner.touched(files, a.base_rev) if functional else []
     if a.list:
         print("\n".join(t.id for t in tests))
+        return 0
+    if a.observed_elsewhere:
+        write_observed(a, tests, a.observed_elsewhere)
         return 0
     verdict = baseline(a, runner, tests)
     Path(a.verdict).parent.mkdir(parents=True, exist_ok=True)

@@ -4,6 +4,7 @@ on a small repository whose change is reverted the way action.yml does it."""
 from __future__ import annotations
 
 import contextlib
+import http.server
 import io
 import json
 import os
@@ -12,7 +13,9 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
+import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
@@ -73,6 +76,70 @@ class ScanTests(unittest.TestCase):
         src = "TEST(S, A) {\n  if (x) {\n  }\nTEST(S, B)\n"
         self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
                          [("A", 1, 5)])
+
+    def test_a_head_in_each_branch_of_a_conditional(self):
+        # CppInterOp's InterpreterTest.cpp: two heads, one body. Each head
+        # ends where the body does, not at the end of the file.
+        src = textwrap.dedent("""\
+            #ifdef LLVM_BINARY_DIR
+            TYPED_TEST(MODE, DetectResourceDir) {
+            #ifdef __EMSCRIPTEN__
+              GTEST_SKIP();
+            #endif
+            #else
+            TYPED_TEST(MODE, DISABLED_DetectResourceDir) {
+            #endif
+              EXPECT_TRUE(true);
+            }
+
+            TEST(S, Next) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("DetectResourceDir", 2, 10),
+                          ("DISABLED_DetectResourceDir", 7, 10),
+                          ("Next", 12, 13)])
+
+    def test_a_block_opened_in_each_branch(self):
+        # Inside a body, only the first branch counts, however nested.
+        src = textwrap.dedent("""\
+            TEST(S, A) {
+            #if X
+              if (a) {
+            #  if Y
+                if (b) {
+            #  else
+                {
+            #  endif
+                }
+            #elif Z
+            #  ifdef W
+              int w;
+            #  endif
+              if (c) {
+            #else
+              while (d) {
+            #endif
+              }
+            }
+            TEST(S, B) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("A", 1, 19), ("B", 20, 21)])
+
+    def test_a_macro_defined_over_several_lines_in_a_body(self):
+        src = textwrap.dedent("""\
+            TEST(S, A) {
+            #define CHECK(x) do { \\
+                f(x); } while (0)
+              CHECK(1);
+            }
+            TEST(S, B) {
+            }
+            """)
+        self.assertEqual([c[2:] for c in oc.gtest_cases(src)],
+                         [("A", 1, 5), ("B", 6, 7)])
 
     def test_listing(self):
         listing = textwrap.dedent("""\
@@ -245,14 +312,67 @@ class ShellTests(unittest.TestCase):
         gh.chmod(0o755)
         live = {"PR_NUMBER": "1", "GH_TOKEN": "t", "LABEL": "no-baseline-check",
                 "PATH": f"{tmp}:{os.environ['PATH']}"}
-        for env, rc in (({"LABELLED": "true"}, 0),
-                        ({**live, "PR_NUMBER": ""}, 1),
-                        ({**live, "PATH": "/nonexistent"}, 1),
-                        (live, 0),
-                        ({**live, "LABEL": "absent"}, 1),
-                        ({**live, "GH_FAIL": "1"}, 1)):
+        warned = "::warning::could not read the labels"
+        for env, rc, warns in (
+                ({"LABELLED": "true"}, 0, False),
+                ({**live, "PR_NUMBER": ""}, 1, False),
+                ({**live, "PATH": "/nonexistent"}, 1, True),
+                (live, 0, False),
+                ({**live, "LABEL": "absent"}, 1, False),
+                # Removed since the run started: the API, not the payload.
+                ({**live, "LABEL": "absent", "LABELLED": "true"}, 1, False),
+                ({**live, "GH_FAIL": "1"}, 1, True),
+                # The API cannot say: the payload.
+                ({**live, "GH_FAIL": "1", "LABELLED": "true"}, 0, True)):
             with self.subTest(env=env):
-                self.assertEqual(self.call("labelled", env)[0], rc)
+                got, out = self.call("labelled", env)
+                self.assertEqual((got, warned in out), (rc, warns))
+
+    def test_selection(self):
+        env = {"RUNNER_KIND": "gtest", "TEST_DIRS": "a b",
+               "FUNCTIONAL_SUFFIXES": ".h"}
+        self.assertEqual(
+            self.call('selection; printf "%s|" "${sel[@]}"', env),
+            (0, "--runner|gtest|--test-dirs|a|b|--functional-suffixes|.h|"))
+
+    def test_run_args_pass_on_what_was_observed(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        (tmp / "observes.args").write_text("--runner\nlit\n")
+        script = (f'. "{HERE / "run-args.sh"}"; '
+                  'printf "%s|" "${args[@]}" '
+                  '| grep -o "skip-observed[^|]*|[^|]*" || echo none')
+        env = {"RUNNER_TEMP": str(tmp)}
+        self.assertEqual(self.call(script, env), (0, "none\n"))
+        (tmp / "observes.skip").write_text("{}")
+        self.assertEqual(self.call(script, env),
+                         (0, f"skip-observed|{tmp}/observes.skip\n"))
+
+    def test_observed_elsewhere_switches(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        fake = tmp / "fake.py"
+        fake.write_text('import sys\n'
+                        'if "fail" in sys.argv: sys.exit(1)\n'
+                        'open(sys.argv[2], "w").write("{}")\n'
+                        'print("all")\n')
+        script = (f'script={fake}; base=b; sel=(--runner gtest); '
+                  f'observed_elsewhere {tmp}/skip; echo "cover=$cover"')
+        on = {"SKIP_OBSERVED": "true", "PLATFORM": "me",
+              "FULL_LABEL": "full-baseline", "FULL_LABELLED": "false"}
+        for env, said in (
+                (on, "cover=all"),
+                ({**on, "SKIP_OBSERVED": "false"}, "skip-observed is off"),
+                ({**on, "PLATFORM": ""}, "No platform given"),
+                ({**on, "FULL_LABELLED": "true"}, "Labelled full-baseline"),
+                ({**on, "PLATFORM": "fail"}, "::warning::could not tell")):
+            with self.subTest(env=env):
+                rc, out = self.call(script, env)
+                self.assertEqual(rc, 0, out)
+                self.assertIn(said, out)
+                if said != "cover=all":
+                    self.assertIn("cover=none", out)
+                    self.assertFalse((tmp / "skip").exists())
 
     def test_base_of_a_shallow_merge_commit(self):
         tmp = Path(tempfile.mkdtemp())
@@ -287,6 +407,177 @@ class ShellTests(unittest.TestCase):
         self.assertEqual(
             self.call(BASE, {**env, "PR_HEAD_SHA": ""}, repo.root),
             (0, f"base={old}\n"))
+
+
+def zipped(*verdicts):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for i, v in enumerate(verdicts):
+            z.writestr(f"v{i}.json", json.dumps(v))
+    return buf.getvalue()
+
+
+def verdict_of(platform, tests, base="b"):
+    return {"platform": platform, "base_sha": base, "tests": tests}
+
+
+FAILED = {"ran": True, "passed": False, "kind": "ASSERT"}
+PASSED = {"ran": True, "passed": True, "kind": None}
+
+
+class ObservedElsewhereTests(unittest.TestCase):
+    def find(self, artifacts, tests=("t", "u"), platform="me"):
+        """artifacts: {name: [verdict]}. Returns what was found and the
+        artifacts downloaded."""
+        ids = {name: i for i, name in enumerate(sorted(artifacts))}
+        fetched = []
+
+        def fetch(aid):
+            name = next(n for n, i in ids.items() if i == aid)
+            fetched.append(name)
+            return oc.zipped_verdicts(zipped(*artifacts[name]))
+        found = oc.observed_elsewhere(platform, "b", list(tests),
+                                      lambda: list(ids.items()), fetch)
+        return found, fetched
+
+    def test_only_what_ran_and_failed_elsewhere_counts(self):
+        found, fetched = self.find({
+            "observes-change-a": [verdict_of("a", {"t": FAILED, "u": PASSED})],
+            # A row that itself relied on another is no evidence.
+            "observes-change-b": [verdict_of("b", {
+                "u": {"ran": False, "passed": None,
+                      "observed_elsewhere": "x"}})],
+            # Measured against another base.
+            "observes-change-c": [verdict_of("c", {"u": FAILED}, base="old")],
+            # This row's own, from an earlier attempt, and under another
+            # name.
+            "observes-change-me": [verdict_of("me", {"u": FAILED})],
+            "observes-change-renamed": [verdict_of("me", {"u": FAILED})],
+            # What clad names the decision job's record: no platform.
+            "observes-change-summary": [{"platforms": ["a"], "base_sha": "b",
+                                         "tests": {"u": FAILED}}],
+            "observes-summary": [verdict_of("s", {"u": FAILED})],
+        })
+        self.assertEqual(found, {"t": "a"})
+        self.assertNotIn("observes-change-me", fetched)
+        self.assertNotIn("observes-summary", fetched)
+
+    def test_lit_ids(self):
+        # clad's rows: lit test files, CHECK failures.
+        test = "test/Gradient/Loops.C"
+        found, _ = self.find({"observes-change-ubu24-clang18": [verdict_of(
+            "ubu24-clang18", {test: {**FAILED, "kind": "CHECK"}})]},
+            tests=(test, "test/Jacobian/Pointers.C"))
+        self.assertEqual(found, {test: "ubu24-clang18"})
+
+    def test_stops_once_everything_is_found(self):
+        found, fetched = self.find({
+            f"observes-change-{c}": [verdict_of(c, {"t": FAILED,
+                                                    "u": FAILED})]
+            for c in "abcd"})
+        self.assertEqual((found, fetched),
+                         ({"t": "a", "u": "a"}, ["observes-change-a"]))
+
+    def test_downloads_are_bounded(self):
+        artifacts = {f"observes-change-{c}":
+                     [verdict_of(c, {"t": FAILED} if c == "a" else {})]
+                     for c in "abcd"}
+        with mock.patch.object(oc, "MAX_ARTIFACTS", 2):
+            self.assertEqual(len(self.find(artifacts)[1]), 2)
+        # Out of time: no download, nothing skipped.
+        with mock.patch.object(oc, "API_BUDGET", -1):
+            self.assertEqual(self.find(artifacts), ({}, []))
+
+    def write(self, env, tests=("t",)):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        out = tmp / "skip.json"
+        a = oc.parse_args(["--runner", "gtest", "--platform", "me",
+                           "--base-rev", "b"])
+        err, buf = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), \
+                contextlib.redirect_stdout(buf), \
+                contextlib.redirect_stderr(err):
+            oc.write_observed(a, [oc.Test(t, "f") for t in tests], out)
+        return json.loads(out.read_text()), buf.getvalue(), err.getvalue()
+
+    GH = {"GH_TOKEN": "x", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "1"}
+
+    def test_any_api_error_measures_everything(self):
+        with mock.patch.object(oc, "api_get",
+                               side_effect=OSError("403 Forbidden")):
+            found, out, err = self.write(self.GH)
+        self.assertEqual((found, out), ({}, "none\n"))
+        self.assertIn("::warning::could not read", err)
+        # A zip that is not one, a verdict that is not an object.
+        listing = json.dumps({"artifacts": [
+            {"name": "observes-change-a", "id": 1}]})
+        for blob in (b"junk", zipped(["a list"])):
+            with self.subTest(blob=blob[:4]), mock.patch.object(
+                    oc, "api_get", side_effect=[listing, blob]):
+                self.assertEqual(self.write(self.GH)[:2], ({}, "none\n"))
+
+    def test_the_listing_is_paged_and_bounded(self):
+        page = {"artifacts": [{"name": f"x{i}", "id": i}
+                              for i in range(100)]}
+        with mock.patch.object(oc, "api_get",
+                               return_value=json.dumps(page)) as api:
+            listing, _ = oc.github_listing("o/r", "1", "t")
+            self.assertEqual(len(listing()), 100 * oc.MAX_PAGES)
+        self.assertEqual(api.call_count, oc.MAX_PAGES)
+        self.assertTrue(api.call_args.args[0].endswith(
+            f"&page={oc.MAX_PAGES}"))
+
+    def test_without_a_token_nothing_is_asked(self):
+        with mock.patch.object(oc, "api_get") as api:
+            self.assertEqual(self.write({})[:2], ({}, "none\n"))
+        api.assert_not_called()
+
+    def test_all_some_none(self):
+        listing = json.dumps({"artifacts": [
+            {"name": "observes-change-a", "id": 7},
+            {"name": "observes-change-old", "id": 8, "expired": True}]})
+        blob = zipped(verdict_of("a", {"t": FAILED}))
+        for tests, said in ((("t",), "all"), (("t", "u"), "some"),
+                            (("u",), "none")):
+            with self.subTest(tests=tests), mock.patch.object(
+                    oc, "api_get", side_effect=[listing, blob]) as api:
+                _, out, _ = self.write(self.GH, tests)
+                self.assertEqual(out, said + "\n")
+                self.assertEqual(api.call_args_list[1].args[0],
+                                 "repos/o/r/actions/artifacts/7/zip")
+
+
+class ApiTests(unittest.TestCase):
+    def test_the_token_does_not_follow_a_redirect(self):
+        seen = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen[self.path] = self.headers.get("Authorization")
+                if self.path.startswith("/api/"):
+                    self.send_response(302)
+                    self.send_header("Location", "/blob")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "3")
+                self.end_headers()
+                self.wfile.write(b"zip")
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api"
+        with mock.patch.dict(os.environ, {"GITHUB_API_URL": url}):
+            self.assertEqual(oc.api_get("a/zip", "secret"), b"zip")
+        self.assertEqual(seen, {"/api/a/zip": "Bearer secret", "/blob": None})
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +813,14 @@ class GTestEndToEnd(unittest.TestCase):
                 TEST(Suite, Absent) {
                   // expect: absent
                 }
+
+                TEST(Suite, DISABLED_Off) {
+                  // expect: absent
+                }
+
+                TEST(DISABLED_Suite, Off) {
+                  // expect: absent
+                }
                 """,
             # The pre-change form calls what the change removes.
             "unittests/C.cpp": """\
@@ -653,6 +952,44 @@ class GTestEndToEnd(unittest.TestCase):
             oc.main(self.args("--adapt", rebuild="exit 1"))
         self.assertTrue(self.repo.clean())
 
+    def skip_file(self, observed):
+        p = self.tmp / "observes.skip"
+        p.write_text(json.dumps(observed))
+        return str(p)
+
+    def test_everything_observed_elsewhere_builds_nothing(self):
+        with inside(self.repo.root):
+            touched = run_main(["--runner", "gtest", "--base-rev", self.base,
+                                "--list"])[1].split()
+            # Nothing may be built or run.
+            built = self.tmp / "built"
+            rc, out = run_main(self.args(
+                "--skip-observed",
+                self.skip_file(dict.fromkeys(touched, "mac")),
+                rebuild=f"touch {built}; exit 1"))
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(built.exists())
+        self.assertEqual({t: (r["ran"], r.get("observed_elsewhere"))
+                          for t, r in self.measured().items()},
+                         {t: (False, "mac") for t in touched})
+        self.assertIn("not rechecked here", out)
+
+    def test_what_another_row_observed_is_not_measured_again(self):
+        self.repo.revert(self.base, "unittests")
+        edited = "unittests/A.cpp::Suite.Edited"
+        with inside(self.repo.root):
+            rc, out = run_main(self.args(
+                "--skip-observed", self.skip_file({edited: "mac"})))
+        self.assertEqual(rc, 0, out)
+        tests = self.measured()
+        self.assertEqual((tests[edited]["ran"],
+                          tests[edited]["observed_elsewhere"]), (False, "mac"))
+        # The rest are measured as without it.
+        self.assertEqual(tests["unittests/A.cpp::Fix.Crashes"]["kind"],
+                         "CRASH")
+        self.assertEqual(tests["unittests/B.cpp::Other.UsesNew"]["kind"],
+                         "UNBUILT")
+
     @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
     def test_binaries_from_ctest(self):
         # As CppInterOp registers them: enable_testing() in a subdirectory,
@@ -770,6 +1107,20 @@ class LitEndToEnd(unittest.TestCase):
         self.assertTrue(tests["test/Adapted.C"]["adapts"])
         self.assertNotIn("adapts", tests["test/Blind.C"])
         self.assertTrue(self.repo.clean())
+
+    def test_a_file_another_row_observed_is_not_run(self):
+        self.repo.revert(self.base, "test")
+        skip = self.tmp / "skip.json"
+        skip.write_text(json.dumps({"test/New.C": "osx15-clang17",
+                                    "test/Api.C": "osx15-clang17"}))
+        with inside(self.repo.root):
+            rc, out = run_main(self.argv + ["--skip-observed", str(skip)])
+        self.assertEqual(rc, 0, out)
+        tests = json.loads(self.verdict.read_text())["tests"]
+        self.assertEqual(tests["test/New.C"]["observed_elsewhere"],
+                         "osx15-clang17")
+        self.assertFalse(tests["test/Api.C"]["ran"])
+        self.assertEqual(tests["test/Blind.C"]["passed"], True)
 
     def test_nothing_left_to_ask(self):
         self.verdict.write_text(json.dumps({"tests": {

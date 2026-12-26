@@ -2,19 +2,25 @@
 
 # labelled: whether the pull request carries $LABEL.
 #
-# The event payload holds the labels as they were when the run started, and
-# a re-run keeps that payload, so the labels as they are now are asked for
-# as well when gh can: adding the label and re-running is then enough.
+# Asked of the pull request as it is now: the event payload holds the
+# labels as they were when the run started, and a re-run keeps that
+# payload, so adding the label -- or removing it -- and re-running is
+# enough. Only when gh cannot ask is the payload ($LABELLED) used.
 labelled() {
-  [[ "$LABELLED" == true ]] && return 0
-  [[ -n "$PR_NUMBER" && -n "$GH_TOKEN" ]] || return 1
-  command -v gh >/dev/null || return 1
+  local names
   # Read whole, not piped to grep -q: under pipefail, grep leaving early
   # can fail gh with SIGPIPE and turn a match into a miss.
-  local names
-  names=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" \
-            --jq '.[].name' 2>/dev/null) || return 1
-  grep -Fxq -- "$LABEL" <<< "$names"
+  if [[ -n "$PR_NUMBER" && -n "$GH_TOKEN" ]] && command -v gh >/dev/null &&
+     names=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels?per_page=100" \
+               --jq '.[].name' 2>/dev/null); then
+    grep -Fxq -- "$LABEL" <<< "$names"
+    return
+  fi
+  if [[ -n "$PR_NUMBER" ]]; then
+    echo "::warning::could not read the labels of #$PR_NUMBER as they are" \
+         "now -- going by those of the event that started the run"
+  fi
+  [[ "$LABELLED" == true ]]
 }
 
 # base_rev: sets base to the revision the change is measured against --
@@ -34,5 +40,41 @@ base_rev() {
          "pull request's merge commit with fetch-depth: 2, or fetch the" \
          "history"
     return 1
+  fi
+}
+
+# selection: sets sel to the arguments that say what counts as a test,
+# from the inputs.
+selection() {
+  sel=(--runner "$RUNNER_KIND")
+  [[ -n "$TEST_DIRS" ]] && sel+=(--test-dirs $TEST_DIRS)
+  [[ -n "$TEST_SUFFIXES" ]] && sel+=(--test-suffixes $TEST_SUFFIXES)
+  [[ -n "$FUNCTIONAL_DIRS" ]] && sel+=(--functional-dirs $FUNCTIONAL_DIRS)
+  [[ -n "$FUNCTIONAL_SUFFIXES" ]] && sel+=(--functional-suffixes $FUNCTIONAL_SUFFIXES)
+  return 0
+}
+
+# observed_elsewhere FILE: writes to FILE the touched tests another row of
+# this run has already seen fail at baseline, and sets cover to all, some
+# or none of them. Off with skip-observed: false, on a pull request
+# labelled $FULL_LABEL, and without a platform to tell this row's own
+# verdict from the others'.
+observed_elsewhere() {
+  cover=none
+  rm -f "$1"
+  if [[ "$SKIP_OBSERVED" != true ]]; then
+    echo "skip-observed is off -- measuring every touched test."
+  elif [[ -z "$PLATFORM" ]]; then
+    echo "No platform given -- measuring every touched test."
+  elif LABEL=$FULL_LABEL LABELLED=$FULL_LABELLED labelled; then
+    echo "Labelled $FULL_LABEL -- measuring every touched test."
+  else
+    cover=$(python3 "$script" --observed-elsewhere "$1" \
+              --platform "$PLATFORM" --base-rev "$base" "${sel[@]}") || {
+      echo "::warning::could not tell what other rows observed --" \
+           "measuring every touched test"
+      cover=none
+      rm -f "$1"
+    }
   fi
 }

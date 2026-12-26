@@ -17,6 +17,7 @@ description: >-
 #     with:
 #       mode: revert
 #       runner: gtest
+#       platform: ${{ matrix.name }}
 #   - ...configure and build as usual; for gtest, configuring is enough...
 #   - uses: compiler-research/ci-workflows/actions/observes-change@main
 #     if: ${{ !cancelled() && env.observes_check == '1' }}
@@ -34,15 +35,18 @@ description: >-
 #
 # and, in a job that needs the build jobs:
 #
+#   - uses: actions/checkout@v6
+#     with: { fetch-depth: 2 }
 #   - uses: actions/download-artifact@v4
 #     with: { pattern: observes-change-*, path: verdicts }
 #     continue-on-error: true
 #   - uses: compiler-research/ci-workflows/actions/observes-change@main
-#     with: { mode: verdict, verdict-dir: verdicts }
+#     with: { mode: verdict, verdict-dir: verdicts, runner: gtest }
 #
 # The selection inputs (runner, *-dirs, *-suffixes) are read in revert mode
-# and kept for check mode; the run inputs are read in check mode. See
-# docs/observes-change.md.
+# and kept for check mode, and read again in verdict mode; the run inputs
+# are read in check mode. The rows and the verdict job need actions: read.
+# See docs/observes-change.md.
 inputs:
   mode:
     description: 'revert | check | verdict'
@@ -73,7 +77,10 @@ inputs:
       does not compile (`-- -k 0` with ninja).
     default: ''
   platform:
-    description: 'name of the CI row this verdict comes from (check)'
+    description: >-
+      Name of the CI row this verdict comes from, the one its artifact is
+      named observes-change-<platform> after (revert, check). Without it in
+      revert mode the row measures every touched test.
     default: ''
   verdict-dir:
     description: 'where per-platform verdicts are written or read'
@@ -133,10 +140,22 @@ inputs:
       Pull request label that turns the check off, for a change that has no
       baseline to measure against.
     default: 'no-baseline-check'
+  skip-observed:
+    description: >-
+      Leave out of a row's baseline pass the touched tests another row of
+      the same run has already seen fail there (revert). Needs actions:
+      read; any error reading the other rows' verdicts measures everything.
+    default: 'true'
+  full-label:
+    description: >-
+      Pull request label that turns skip-observed off for that pull
+      request, so that every row measures every touched test.
+    default: 'full-baseline'
   token:
     description: >-
       Reads the pull request's labels as they are now, so that adding the
-      label and re-running the job is enough.
+      label and re-running the job is enough; and, with actions: read, the
+      run's artifacts and jobs.
     default: ${{ github.token }}
 
 runs:
@@ -159,6 +178,10 @@ runs:
       TEST_SUFFIXES: ${{ inputs.test-suffixes }}
       FUNCTIONAL_DIRS: ${{ inputs.functional-dirs }}
       FUNCTIONAL_SUFFIXES: ${{ inputs.functional-suffixes }}
+      PLATFORM: ${{ inputs.platform }}
+      SKIP_OBSERVED: ${{ inputs.skip-observed }}
+      FULL_LABEL: ${{ inputs.full-label }}
+      FULL_LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.full-label) }}
     run: |
       cd "$GITHUB_WORKSPACE/$WORK_PATH"
       . "$GITHUB_ACTION_PATH/functions.sh"
@@ -179,11 +202,7 @@ runs:
       echo "observes_base_sha=$base" >> "$GITHUB_ENV"
       # What counts as a test is decided once, here, and check mode reads it
       # back rather than trusting a second copy of the inputs to match.
-      sel=(--runner "$RUNNER_KIND")
-      [[ -n "$TEST_DIRS" ]] && sel+=(--test-dirs $TEST_DIRS)
-      [[ -n "$TEST_SUFFIXES" ]] && sel+=(--test-suffixes $TEST_SUFFIXES)
-      [[ -n "$FUNCTIONAL_DIRS" ]] && sel+=(--functional-dirs $FUNCTIONAL_DIRS)
-      [[ -n "$FUNCTIONAL_SUFFIXES" ]] && sel+=(--functional-suffixes $FUNCTIONAL_SUFFIXES)
+      selection
       printf '%s\n' "${sel[@]}" > "$RUNNER_TEMP/observes.args"
       script="$GITHUB_ACTION_PATH/observes_change.py"
       # Nothing to measure unless the change touches both tests and the
@@ -195,6 +214,18 @@ runs:
       fi
       echo "Touched tests:"
       echo "$touched"
+      # One row that sees a test fail at baseline is enough, so a row that
+      # gets here after another has need not measure that test again; one
+      # left with nothing to measure need not revert at all. Rows that get
+      # here together measure everything.
+      observed_elsewhere "$RUNNER_TEMP/observes.skip"
+      if [[ "$cover" == all ]]; then
+        echo "Every touched test has been seen to fail on another row" \
+             "-- not reverting."
+        echo "observes_check=1" >> "$GITHUB_ENV"
+        echo "observes_reverted=0" >> "$GITHUB_ENV"
+        exit 0
+      fi
       # The baseline is the tree as it was everywhere but the tests being
       # measured. Reverting only the functional directories would leave the
       # build system naming files that are no longer in them: a change that
@@ -242,7 +273,7 @@ runs:
   # would make every later step test the baseline and report it as this
   # change. A cancelled run has no later steps, so it need not rebuild.
   - name: Restore the change and rebuild
-    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' }}
+    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' && env.observes_reverted != '0' }}
     shell: bash
     env:
       WORK_PATH: ${{ inputs.path }}
@@ -291,10 +322,19 @@ runs:
       GH_TOKEN: ${{ inputs.token }}
       LABEL: ${{ inputs.skip-label }}
       LABELLED: ${{ contains(github.event.pull_request.labels.*.name, inputs.skip-label) }}
+      FULL_LABEL: ${{ inputs.full-label }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_SHA: ${{ inputs.base-sha }}
       WORK_PATH: ${{ inputs.path }}
       VERDICT_DIR: ${{ inputs.verdict-dir }}
       SUMMARY_OUT: ${{ inputs.summary-out }}
+      RUNNER_KIND: ${{ inputs.runner }}
+      TEST_DIRS: ${{ inputs.test-dirs }}
+      TEST_SUFFIXES: ${{ inputs.test-suffixes }}
+      FUNCTIONAL_DIRS: ${{ inputs.functional-dirs }}
+      FUNCTIONAL_SUFFIXES: ${{ inputs.functional-suffixes }}
     run: |
       cd "$GITHUB_WORKSPACE/$WORK_PATH"
       . "$GITHUB_ACTION_PATH/functions.sh"
@@ -305,5 +345,20 @@ runs:
         echo "Labelled $LABEL -- not deciding." | tee -a "$GITHUB_STEP_SUMMARY"
         exit 0
       fi
+      # No verdict at all means nothing to measure only if the change
+      # touches no tests; otherwise every row stopped before its baseline
+      # pass. Telling the two apart takes the change itself.
+      touched=()
+      if git rev-parse -q --verify HEAD >/dev/null 2>&1 &&
+         base_rev >/dev/null; then
+        selection
+        python3 "$GITHUB_ACTION_PATH/observes_change.py" --list \
+          --base-rev "$base" "${sel[@]}" > "$RUNNER_TEMP/observes.touched"
+        touched=(--touched "$RUNNER_TEMP/observes.touched")
+      else
+        echo "::notice::No checkout of the pull request's merge commit with" \
+             "fetch-depth: 2 here, so a run in which no row reported" \
+             "cannot be told from one with nothing to measure."
+      fi
       python3 "$GITHUB_ACTION_PATH/observes_change_verdict.py" \
-        "$VERDICT_DIR" --out="$SUMMARY_OUT"
+        "$VERDICT_DIR" --out="$SUMMARY_OUT" "${touched[@]}"
