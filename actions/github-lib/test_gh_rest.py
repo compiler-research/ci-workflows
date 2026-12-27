@@ -24,7 +24,7 @@ class TestCode(unittest.TestCase):
 
 
 class TestCall(unittest.TestCase):
-    def call(self, method, *answers):
+    def call(self, method, *answers, safe=False):
         """GitHub.call with urlopen answering in turn; the calls made."""
         made = []
 
@@ -43,7 +43,7 @@ class TestCall(unittest.TestCase):
         with mock.patch.object(gh_rest.urllib.request, "urlopen", urlopen), \
                 mock.patch.object(gh_rest.time, "sleep") as sleep:
             try:
-                got = gh_rest.GitHub("o/r", "t").call(method, "x")
+                got = gh_rest.GitHub("o/r", "t").call(method, "x", safe=safe)
             except urllib.error.HTTPError as e:
                 got = e.code
             except OSError as e:
@@ -65,6 +65,14 @@ class TestCall(unittest.TestCase):
 
     def test_no_retry_for_a_post_a_refusal_or_a_long_wait(self):
         self.assertEqual(self.call("POST", 502)[:2], (502, ["POST"]))
+        # Unless it is safe to make twice; still once only, and not for a
+        # refusal.
+        self.assertEqual(self.call("POST", 502, 502, safe=True)[:2],
+                         (502, ["POST", "POST"]))
+        self.assertEqual(self.call("POST", (403, {"Retry-After": "2"}),
+                                   b"[4]", safe=True)[0], [4])
+        self.assertEqual(self.call("POST", 404, safe=True)[:2],
+                         (404, ["POST"]))
         self.assertEqual(self.call("GET", 404)[:2], (404, ["GET"]))
         self.assertEqual(self.call("GET", (403, {}))[:2], (403, ["GET"]))
         self.assertEqual(self.call("GET", (429, {"Retry-After": "120"}))[:2],

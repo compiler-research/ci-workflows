@@ -30,6 +30,12 @@ on:
           jobs share the self-hosted runners.
         type: string
         default: ''
+      bot-commands:
+        description: >-
+          Whether the repository takes bot commands, whose documentation
+          the comment then links.
+        type: boolean
+        default: false
 
 jobs:
   status:
@@ -73,3 +79,4 @@ jobs:
           linked-repo: ${{ inputs.linked-repo }}
           history: ${{ inputs.history }}
           runner-repos: ${{ inputs.runner-repos }}
+          bot-commands: ${{ inputs.bot-commands }}

@@ -507,6 +507,10 @@ jobs:
         shell: bash
         working-directory: actions/ci-status
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: actions/bot-commands unit tests
+        shell: bash
+        working-directory: actions/bot-commands
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: bin/ CLI tests
         shell: bash
         working-directory: bin

@@ -7,6 +7,10 @@ note is recorded only when it differs from the last one of its kind. Under
 the notes and outside the history, the lines about now, of NOW, which
 their writers replace. See docs/ci-status.md.
 
+Above the notes, the pull request's settings (from its labels); in each
+build's history, what changed its CI after the push (bot commands, a
+setting changed by hand), with times from the push's.
+
 The comment carries its own history in a hidden block at its end. Only the
 bot and the repository's maintainers can edit it, but what is read back is
 checked, and no text in it keeps an angle bracket, so neither the block nor
@@ -31,7 +35,9 @@ VERSION = 1
 # A note's kind is what the comment calls it. The known kinds come first,
 # in this order; any other after them.
 KIND = re.compile(r"[\w -]{1,30}", re.ASCII)
-ORDER = ("Coverage", "clang-tidy", "Built with", "macOS")
+ORDER = ("Commands", "Coverage", "clang-tidy", "Built with", "macOS")
+# Kinds whose notes the history leaves out: its events say it all.
+LIVE = ("Commands",)
 # What things looked like when last seen, not what a build brought: the
 # block's optional "now", of kind to text, added within VERSION 1.
 NOW = ("Waiting", "Infra")
@@ -45,6 +51,20 @@ SHA = re.compile(r"[0-9a-f]{40}")
 WHEN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ")
 ATTEMPTS = 3
 SERVER = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+# Linked under the title when the repository takes bot commands: the
+# block's optional "commands", added within VERSION 1.
+COMMANDS_DOCS = ("https://github.com/compiler-research/ci-workflows/blob/"
+                 "main/docs/bot-commands.md")
+# The pull request's settings, from its labels: the block's optional
+# "settings", of a name to a value, shown on top; none is the default. The
+# labels are observes-change's full-label and skip-label; skip wins, as
+# it turns the check off.
+FULL, SKIP = "full-baseline", "no-baseline-check"
+SETTING = re.compile(r"[a-z-]{1,20}")
+# What changed a build's CI after its push, in order: a build's optional
+# "events", each a time, a key and a text, added within VERSION 1. Writers
+# from before keep them, as they write back the whole block.
+MAX_EVENTS = 30
 
 
 def now() -> str:
@@ -81,6 +101,19 @@ def checked(data) -> bool:
                     and text(n.get("text")) and text(n.get("at"))
                     and WHEN.fullmatch(n["at"])):
                 return False
+        events = b.get("events", [])
+        if not (isinstance(events, list) and all(
+                isinstance(e, dict) and text(e.get("at"))
+                and WHEN.fullmatch(e["at"]) and text(e.get("key"))
+                and text(e.get("text")) for e in events)):
+            return False
+    if not isinstance(data.get("commands", False), bool):
+        return False
+    settings = data.get("settings", {})
+    if not (isinstance(settings, dict) and all(
+            text(v) and SETTING.fullmatch(k) and SETTING.fullmatch(v)
+            for k, v in settings.items())):
+        return False
     now = data.get("now", {})
     return isinstance(now, dict) and all(
         k in NOW and text(t) for k, t in now.items())
@@ -114,6 +147,8 @@ def load(body: str):
         b["changes"] = clean(b["changes"])
         for n in b["notes"].values():
             n["text"] = clean(n["text"])
+        for e in b.get("events", []):
+            e["text"] = clean(e["text"])
     if "now" in data:
         data["now"] = {k: clean(t) for k, t in data["now"].items()}
     return data
@@ -158,6 +193,62 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
     return new
 
 
+def settings_of(labels) -> dict:
+    """The settings the pull request's \\p labels give."""
+    if SKIP in labels:
+        return {"baseline": "skip"}
+    return {"baseline": "full"} if FULL in labels else {}
+
+
+def described(settings: dict) -> str:
+    return ", ".join(f"{k} {v}" for k, v in sorted(settings.items())) \
+        or "baseline auto"
+
+
+def event(data: dict, sha: str, key: str, text: str, at: str = "") -> bool:
+    """Adds to build \\p sha's history what changed its CI, once per
+    \\p key, at \\p at (of WHEN; default now); the build is made if the
+    comment does not have it. Whether it is new."""
+    build = next((b for b in data["builds"] if b["sha"] == sha), None)
+    if build is None:
+        build = {"sha": sha, "at": now(), "changes": "", "notes": {}}
+        data["builds"].insert(0, build)
+    events = build.setdefault("events", [])
+    if any(e["key"] == key for e in events):
+        return False
+    events.append({"at": at if WHEN.fullmatch(at) else now(), "key": key,
+                   "text": clean(text)})
+    del events[:-MAX_EVENTS]
+    return True
+
+
+def settle(data: dict, sha: str, settings: dict, text, at: str = "") -> bool:
+    """Sets the settings; when they change, adds to build \\p sha's history
+    \\p text, or what \\p text() gives, at \\p at. Whether anything is
+    new."""
+    if settings == data.get("settings", {}):
+        return False
+    data.pop("settings", None)
+    if settings:
+        data["settings"] = dict(settings)
+    if callable(text):
+        text, at = text()
+    return event(data, sha, f"settings {at or now()} {text}", text, at)
+
+
+def span(m: int) -> str:
+    """\\p m minutes, as 16m or 1h05m."""
+    return f"{m // 60}h{m % 60:02}m" if m >= 60 else f"{m}m"
+
+
+def rel(t0: str, at: str) -> str:
+    """\\p at as an offset from \\p t0, both of WHEN: T+16m, T-1h05m."""
+    def minute(w):
+        return datetime.strptime(w, "%Y-%m-%dT%H:%MZ")
+    m = int((minute(at) - minute(t0)).total_seconds()) // 60
+    return f"T{'-+'[m >= 0]}{span(abs(m))}"
+
+
 def present(data: dict, sha: str, lines: dict) -> bool:
     """Sets the lines about now, of kind to text, if build \\p sha is the
     newest; a None text removes one. Whether any changed."""
@@ -193,6 +284,9 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     def since(b):
         return "" if b["sha"] == head else f" · _since {short(b['sha'])}_"
     top = []
+    if data.get("settings"):
+        top.append("- **Settings:** " + ", ".join(
+            f"{k}: {v}" for k, v in sorted(data["settings"].items())))
     b = next((b for b in builds if b["changes"]), None)
     if b:
         top.append(f"- **Changes:** {b['changes']}{since(b)}")
@@ -203,7 +297,8 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     now_ = data.get("now", {})
     top += [f"- **{k}:** {now_[k]}" for k in NOW if k in now_]
     updated = max([b["at"] for b in builds]
-                  + [n["at"] for b in builds for n in b["notes"].values()],
+                  + [n["at"] for b in builds for n in b["notes"].values()]
+                  + [e["at"] for b in builds for e in b.get("events", [])],
                   default="")
     # The lines about now carry their time, from T; "Updated" is of the
     # builds and notes only. A block edited by hand can keep lines about
@@ -214,6 +309,8 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
         links.append(f"Updated {updated[:10]} {updated[11:16]} UTC")
     if checks:
         links.append(f"[all checks]({checks})")
+    if data.get("commands"):
+        links.append(f"[bot commands]({COMMANDS_DOCS})")
     links.append("edited in place as results come in")
     lines = [MARKER,
              f"### CI for {short(head)}" if head else "### CI",
@@ -229,7 +326,10 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
                          + (f" · {b['changes']}" if b["changes"] else ""))
             lines += [f"  - {k}: {n['text']}"
                       for k, n in sorted(b["notes"].items(),
-                                         key=lambda kn: rank(kn[0]))]
+                                         key=lambda kn: rank(kn[0]))
+                      if k not in LIVE]
+            lines += [f"  - {rel(b['at'], e['at'])} · {e['text']}"
+                      for e in b.get("events", [])]
         lines += ["", "</details>"]
     blob = base64.b64encode(json.dumps(data, separators=(",", ":"))
                             .encode()).decode()
@@ -266,11 +366,13 @@ def previous(gh, pr: int, sha: str):
 
 
 def update(gh, pr: int, change, history: str = "",
-           create: bool = False) -> None:
+           create: bool = False, commands=None) -> None:
     """Applies change(data) -> bool to the comment. Only with \\p create
     is the comment made, news or not: any other writer only adds to it.
     With \\p history, the comment's history is shown that way from now on;
-    without, as it was.
+    without, as it was. A bool \\p commands says from now on whether the
+    repository takes bot commands, which links their documentation; None
+    leaves it as it was.
 
     GitHub cannot edit a comment conditionally. As a best effort against a
     writer racing this one, the comment is read back, and change applied
@@ -291,6 +393,11 @@ def update(gh, pr: int, change, history: str = "",
         news = change(data)
         if history and data["history"] != history:
             data["history"], news = history, True
+        if commands is not None and data.get("commands", False) != commands:
+            data.pop("commands", None)
+            if commands:
+                data["commands"] = True
+            news = True
         body = fit(data, f"{SERVER}/{gh.repo}/pull/{pr}/checks")
         if (not (c or create)) or (c and not news and c["body"] == body):
             return

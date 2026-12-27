@@ -328,6 +328,25 @@ class TestUpdate(unittest.TestCase):
         sc.update(gh, 7, lambda d: False, "details")
         self.assertIn("<details>", gh.comments[0]["body"])
 
+    def test_bot_commands_are_linked_once_said(self):
+        gh = FakeGitHub()
+        link = f"[bot commands]({sc.COMMANDS_DOCS})"
+        sc.update(gh, 7, lambda d: sc.record(d, A, push=True), create=True)
+        self.assertNotIn(link, gh.comments[0]["body"])
+        sc.update(gh, 7, lambda d: False, commands=True)
+        self.assertIn(link, gh.comments[0]["body"])
+        # A writer that does not say keeps it; False takes it away.
+        sc.update(gh, 7, self.mac())
+        self.assertIn(link, gh.comments[0]["body"])
+        sc.update(gh, 7, lambda d: False, commands=False)
+        self.assertNotIn(link, gh.comments[0]["body"])
+        self.assertNotIn("commands", sc.load(gh.comments[0]["body"]))
+
+    def test_a_bad_commands_flag_does_not_check_out(self):
+        d = sc.empty()
+        self.assertTrue(sc.checked(dict(d, commands=True)))
+        self.assertFalse(sc.checked(dict(d, commands="yes")))
+
     def test_creates_then_edits_the_bot_comment(self):
         other = {"id": 9, "user": {"login": "someone"}, "body": sc.MARKER}
         gh = FakeGitHub([other])
@@ -365,6 +384,96 @@ class TestUpdate(unittest.TestCase):
             sc.update(gh, 7, self.mac())
         self.assertEqual(gh.writes, sc.ATTEMPTS)
         self.assertIn("::warning", out.getvalue())
+
+
+class TestSettingsAndEvents(unittest.TestCase):
+    def test_settings_from_labels(self):
+        self.assertEqual(sc.settings_of(["x"]), {})
+        self.assertEqual(sc.settings_of([sc.FULL]), {"baseline": "full"})
+        self.assertEqual(sc.settings_of([sc.FULL, sc.SKIP]),
+                         {"baseline": "skip"})
+
+    def test_settings_render_on_top(self):
+        d = sc.empty()
+        sc.record(d, A, changes="[c](u)", notes={"Commands": ("1", "x"),
+                                                 "Coverage": ("c", "y")})
+        d["settings"] = {"baseline": "full"}
+        body = sc.render(d)
+        self.assertIn("\n- **Settings:** baseline: full\n- **Changes:** "
+                      "[c](u)\n- **Commands:** x\n- **Coverage:** y\n", body)
+
+    def test_events_in_the_history_in_order_bounded(self):
+        d = sc.empty()
+        with mock.patch.object(sc, "now", return_value="2026-12-26T10:00Z"):
+            sc.record(d, A, push=True)
+        times = ["2026-12-26T10:42Z", "2026-12-26T11:50Z"]
+        for i, t in enumerate(times):
+            with mock.patch.object(sc, "now", return_value=t):
+                self.assertTrue(sc.event(d, A, f"k{i}", f"e{i}"))
+        self.assertFalse(sc.event(d, A, "k0", "again"))
+        body = sc.render(d)
+        self.assertIn("  - T+42m · e0\n  - T+1h50m · e1\n", body)
+        sc.record(d, A, notes={"Commands": ("1", "live only")})
+        self.assertEqual(sc.render(d).count("live only"), 1)
+        self.assertIn("Updated 2026-12-26 11:50 UTC", body)
+        for i in range(2, sc.MAX_EVENTS + 5):
+            sc.event(d, A, f"k{i}", f"e{i}")
+        events = d["builds"][0]["events"]
+        self.assertEqual(len(events), sc.MAX_EVENTS)
+        self.assertEqual(events[-1]["text"], f"e{sc.MAX_EVENTS + 4}")
+
+    def test_an_event_makes_its_build(self):
+        d = sc.empty()
+        sc.record(d, A, push=True)
+        sc.event(d, B, "k", "e")
+        self.assertEqual([b["sha"] for b in d["builds"]], [B, A])
+
+    def test_settle_records_a_change_once_asking_only_then(self):
+        d = sc.empty()
+        asked = []
+
+        def who():
+            asked.append(1)
+            return "baseline skip (label set by `x`)", "2026-12-26T09:05Z"
+        self.assertFalse(sc.settle(d, A, {}, who))
+        self.assertTrue(sc.settle(d, A, {"baseline": "skip"}, who))
+        self.assertFalse(sc.settle(d, A, {"baseline": "skip"}, who))
+        self.assertEqual(asked, [1])
+        e = d["builds"][0]["events"][0]
+        self.assertEqual((e["text"], e["at"]),
+                         ("baseline skip (label set by `x`)",
+                          "2026-12-26T09:05Z"))
+        sc.settle(d, A, {}, "baseline auto", "not a time")
+        self.assertRegex(d["builds"][0]["events"][1]["at"], sc.WHEN)
+
+    def test_round_trip_and_checks(self):
+        d = sc.empty()
+        sc.record(d, A, push=True)
+        sc.event(d, A, "k", "e")
+        # As a hand edit of the block could leave it.
+        d["builds"][0]["events"][0]["text"] = "<b>e</b>"
+        d["settings"] = {"baseline": "full"}
+        back = sc.load(sc.render(d))
+        self.assertEqual(back["settings"], {"baseline": "full"})
+        self.assertEqual(back["builds"][0]["events"][0]["text"],
+                         "&lt;b&gt;e&lt;/b&gt;")
+        for bad in ({"baseline": "Full!"}, {"baseline": 1}, []):
+            self.assertFalse(sc.checked(dict(d, settings=bad)))
+        b = dict(d["builds"][0], events=[{"at": "x", "key": "k", "text": "t"}])
+        self.assertFalse(sc.checked(dict(d, builds=[b])))
+
+    def test_a_writer_that_knows_neither_keeps_both(self):
+        # What a writer from before does: load, record a note, write back
+        # the whole block; the new keys ride along.
+        d = sc.empty()
+        sc.record(d, A, push=True)
+        sc.event(d, A, "k", "e")
+        d["settings"] = {"baseline": "skip"}
+        old = sc.load(sc.render(d))
+        sc.record(old, A, notes={"macOS": ("mac", "Mac")})
+        again = sc.load(sc.render(old))
+        self.assertEqual(again["settings"], {"baseline": "skip"})
+        self.assertEqual(again["builds"][0]["events"][0]["text"], "e")
 
 
 if __name__ == "__main__":

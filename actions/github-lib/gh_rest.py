@@ -1,7 +1,8 @@
 """GitHub REST calls and the escaping that text from a pull request needs
 before it goes into a comment or a workflow command.
 
-Used by actions/clang-tidy-review/post.py and actions/ci-status.
+Used by actions/clang-tidy-review/post.py, actions/ci-status and
+actions/bot-commands.
 """
 
 import json
@@ -17,7 +18,8 @@ API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 BOT = "github-actions[bot]"
 MAX_TEXT = 1000       # characters of one message or note
 # GitHub's answers worth asking again, once: it is busy or limiting rate.
-# Only for calls that do the same when made twice: a POST is not retried.
+# Only for calls that do the same when made twice: a POST is not retried
+# unless its caller says it is safe to make twice.
 RETRY = {429, 500, 502, 503, 504}
 IDEMPOTENT = {"GET", "PATCH"}
 # A wait GitHub asks for beyond this is not waited out: the job has better
@@ -67,7 +69,9 @@ class GitHub:
     def __init__(self, repo: str, token: str):
         self.repo, self.token = repo, token
 
-    def call(self, method: str, path: str, body=None, retry=True):
+    def call(self, method: str, path: str, body=None, retry=True,
+             safe=False):
+        """\\p safe: made twice, the call does what it does once."""
         url = API + (path if path.startswith("/")
                      else f"/repos/{self.repo}/{path}")
         req = urllib.request.Request(
@@ -80,7 +84,8 @@ class GitHub:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 return json.loads(resp.read() or b"null")
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            wait = retry_after(e) if retry and method in IDEMPOTENT else None
+            wait = retry_after(e) if retry and (
+                safe or method in IDEMPOTENT) else None
             if wait is None:
                 raise
             time.sleep(wait)

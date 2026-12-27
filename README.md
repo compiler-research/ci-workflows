@@ -341,6 +341,7 @@ actions/
   setup-clang-tidy/    provision the LLVM recipe, the matching clang-tidy wheel and a compilation database with CUDA/OpenMP commands
   clang-tidy-review/   run clang-tidy on a pull request's changed lines; post/ posts the review from a workflow_run job; see docs/clang-tidy-review.md
   ci-status/           keep a pull request's status comment: changes per build without the rebase, linked branch, macOS runner, Codecov; see docs/ci-status.md
+  bot-commands/        carry out /ci rerun and /ci baseline from pull-request comments for the repository's CI users (inline or .github/ci-users); see docs/bot-commands.md
   observes-change/     revert a pull request's functional hunks and check that its touched lit, gtest or pytest tests fail without it; see docs/observes-change.md
   github-lib/          python helpers for actions that talk to GitHub: gh_rest.py (calls, escaping), status_comment.py (the status comment)
   lib/                 python helpers: cache_io.py (scheme-aware probe/download/upload), llvm_build.py (shared LLVM build flow)

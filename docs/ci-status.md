@@ -63,6 +63,21 @@ when they change. Folded below, every push with the notes it brought:
   repositories, which the job's token cannot read, nor jobs routed by
   runner group without the `self-hosted` label.
 
+- **Settings** (with [bot commands](bot-commands.md)): on top, what
+  the pull request's labels set, `baseline: full` (`full-baseline`) or
+  `baseline: skip` (`no-baseline-check`, which wins); left out when
+  neither. With `bot-commands: true`, each step reads it from the pull
+  request's labels and records a change in the push's history as made
+  by hand: "T+50m · baseline skip (label set by `login`)", from the
+  pull request's events, or "(label set by hand, seen then)" when they
+  cannot be read.
+- **Commands**: what the latest three comments with
+  [bot commands](bot-commands.md) asked and what was done, written by
+  `bot-commands.yml`, which makes the comment if there is none yet; each
+  also goes into the push's history, with its time from T. With
+  `bot-commands: true`, the line under the title links the commands'
+  documentation, as it does once a command was noted.
+
 The comment is made on the first push the job sees, usually before other
 comments; a bot that answers the opening of a pull request at once, or a
 slow start of Actions, can come first. The other notes only add to it.
@@ -197,6 +212,7 @@ jobs:
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 | `runner-repos` | empty | up to 5 `owner/name`, names distinct |
+| `bot-commands` | `false` | `true`: link the [bot commands](bot-commands.md), keep the Settings line from the labels and record label changes made by hand |
 
 The clang-tidy note comes from the review's post job, which keeps the
 comment's style:
