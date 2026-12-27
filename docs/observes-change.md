@@ -56,6 +56,11 @@ pass.
 
 A gtest test or suite named `DISABLED_...` is not counted: gtest
 never runs it unless asked to, so no row could report on it.
+A gtest test whose code the change leaves as it was, editing only its
+comments or layout, still counts. If it is then blind, the verdict says
+so, at the line of that edit: move the edit out of the change, or label
+the pull request `no-baseline-check`. String literals count as code,
+since test sources embed C++ in them.
 
 Each test runs in a process of its own, so one that crashes does not
 take the others with it. What each outcome means:

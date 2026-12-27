@@ -70,6 +70,51 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([c[3:] for c in cases], [(2, 11), (13, 14)])
         self.assertEqual(oc.DEFINE.findall(src), [("MODE", "Fix")])
 
+    def test_code_without_comments_and_layout(self):
+        def same(a, b):
+            return oc.comments_only(("TEST", "S", "A"), b, oc.gtest_cases(b),
+                                    a, oc.gtest_cases(a))
+        before = 'TEST(S, A) {\n  f("// not a comment"); // old\n}\n'
+        self.assertTrue(same(before, 'TEST(S, A) {\n  // new\n'
+                                     '  f("// not a comment");\n}\n'))
+        # Literals are code, spacing in them too: test sources embed C++.
+        self.assertFalse(same(before, before.replace("not a", "a")))
+        self.assertFalse(same(before, before.replace("not a", "not  a")))
+        raw = 'TEST(S, A) {\n  g(u\'a\'); f(R"(\n  // a\n)");\n}\n'
+        self.assertFalse(same(raw, raw.replace("// a", "// b")))
+        # A backslash continues a // comment onto the next line.
+        cont = 'TEST(S, A) {\n  // note \\\n  EXPECT_EQ(f(), 1);\n}\n'
+        self.assertFalse(same(cont, cont.replace(" \\\n", "\n")))
+        # A line break ends a directive; a backslash, spaces after it or
+        # not, continues a comment.
+        define = 'TEST(S, A) {\n#define V 1\n  EXPECT_EQ(V, 1);\n}\n'
+        self.assertFalse(same(define, define.replace("1\n  E", "1  E")))
+        spaced = 'TEST(S, A) {\n  // note \\ \n  EXPECT_EQ(f(), 1);\n}\n'
+        self.assertFalse(same(spaced, spaced.replace(" \\ ", "")))
+        # Space next to a literal can change its tokens: L'a', L 'a'.
+        self.assertFalse(same("TEST(S, A) { f(L'a'); }\n",
+                              "TEST(S, A) { f(L 'a'); }\n"))
+        # .5'0 is a number, not the start of a character literal.
+        self.assertEqual(
+            [c[3:] for c in oc.gtest_cases(
+                "TEST(S, A) {\n  double d = .5'0; f('}');\n}\n"
+                "TEST(S, B) {\n}\n")], [(1, 3), (4, 5)])
+        # Of two tests of one name, an edit to the second is not hidden by
+        # the first being as it was.
+        twice = ('#ifdef X\nTEST(S, A) { f(1); }\n#else\n'
+                 'TEST(S, A) { f(2); }\n#endif\n')
+        self.assertFalse(same(twice, twice.replace("f(2)", "f(3)")))
+
+    @unittest.skipUnless(POSIX, "the action runs under bash, with git")
+    def test_a_base_that_is_not_utf8_is_read(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        repo = Repo(tmp)
+        (tmp / "t.cpp").write_bytes(b"// caf\xe9\nTEST(S, A) {}\n")
+        base = repo.commit("base")
+        with inside(tmp):
+            self.assertIn("TEST(S, A)", oc.git_show(base, "t.cpp"))
+
     def test_truncated_source(self):
         # An unterminated test runs to the end; a macro with no body after
         # it is no test.
@@ -767,6 +812,17 @@ class GTestEndToEnd(unittest.TestCase):
                 TEST(Suite, Untouched) {
                   // expect: pass
                 }
+
+                TEST(Suite, Reworded) {
+                  // expect: pass
+                  int z = 0;  // only this comment and the layout change
+                }
+
+                TEST(Suite, Trimmed) {
+                  // expect: pass
+                  // a comment the change deletes
+                  int t = 0;
+                }
                 """,
             "unittests/C.cpp": """\
                 TEST(Third, Forced) {
@@ -821,6 +877,17 @@ class GTestEndToEnd(unittest.TestCase):
                 TEST(DISABLED_Suite, Off) {
                   // expect: absent
                 }
+
+                TEST(Suite, Reworded) {
+                  // expect: pass
+                  // only this comment, reworded, and the layout change
+                  int z =  0;
+                }
+
+                TEST(Suite, Trimmed) {
+                  // expect: pass
+                  int t = 0;
+                }
                 """,
             # The pre-change form calls what the change removes.
             "unittests/C.cpp": """\
@@ -861,6 +928,8 @@ class GTestEndToEnd(unittest.TestCase):
             "unittests/A.cpp::Suite.Edited", "unittests/A.cpp::Suite.Adapted",
             "unittests/A.cpp::Fix.Crashes", "unittests/A.cpp::Suite.Blind",
             "unittests/A.cpp::Suite.Skipped", "unittests/A.cpp::Suite.Absent",
+            "unittests/A.cpp::Suite.Reworded",
+            "unittests/A.cpp::Suite.Trimmed",
             "unittests/B.cpp::Other.UsesNew", "unittests/C.cpp::Third.Forced"])
 
     def test_no_functional_change_measures_nothing(self):
@@ -887,11 +956,23 @@ class GTestEndToEnd(unittest.TestCase):
             "unittests/A.cpp::Suite.Blind": (True, True, None),
             "unittests/A.cpp::Suite.Skipped": (False, None, None),
             "unittests/A.cpp::Suite.Absent": (False, None, None),
+            "unittests/A.cpp::Suite.Reworded": (True, True, None),
+            "unittests/A.cpp::Suite.Trimmed": (True, True, None),
             "unittests/B.cpp::Other.UsesNew": (False, None, "UNBUILT"),
             "unittests/C.cpp::Third.Forced": (True, True, None),
         })
         self.assertEqual(tests["unittests/A.cpp::Fix.Crashes"]["extra"]
                          ["names"], ["Fix/InProc.Crashes", "Fix/OOP.Crashes"])
+        # Still measured; only labelled, at its first edited line.
+        reworded = tests["unittests/A.cpp::Suite.Reworded"]["extra"]
+        self.assertEqual((reworded["edits"], reworded["edited_line"]),
+                         ("comments", 45))
+        self.assertNotIn("edits", tests["unittests/C.cpp::Third.Forced"]
+                         ["extra"])
+        # Only deleted: the line the deletion ends before.
+        trimmed = tests["unittests/A.cpp::Suite.Trimmed"]["extra"]
+        self.assertEqual((trimmed["edits"], trimmed["edited_line"]),
+                         ("comments", 51))
         self.assertIn("::warning file=unittests/A.cpp,line=23::Passes on "
                       "linux with this change reverted", out)
         # The sources set aside to build the baseline are the change's again.

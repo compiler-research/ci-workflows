@@ -122,9 +122,16 @@ def main(vdir, out, touched=None, jobs=None):
     # test -> [platform] for the rows that left it to a row that had
     # already seen it fail.
     spared = {}
+    # test -> (file, line) of an edit that touches only its comments or
+    # layout: a hint for a test that turns out blind, never a verdict.
+    comments = {}
     for v in applicable:
         for name, r in v["tests"].items():
             every.add(name)
+            extra = r.get("extra") or {}
+            if extra.get("edits") == "comments":
+                comments[name] = (r.get("file", name),
+                                  extra.get("edited_line", r.get("line", 1)))
             if r.get("observed_elsewhere"):
                 spared.setdefault(name, []).append(v["platform"])
                 continue
@@ -222,6 +229,14 @@ def main(vdir, out, touched=None, jobs=None):
          "does not reach the changed code, or they pin behavior this change "
          "does not affect -- in which case they belong in their own "
          "commit."),
+        ("Of these, only comments or layout changed",
+         [f"{n} -- {comments[n][0]}:{comments[n][1]}" for n in blind
+          if n in comments],
+         "Their code is as it was: the change edits only a comment or the "
+         "layout at that line. Move that edit out of the change, or label "
+         "the pull request " + (os.environ.get("LABEL") or
+                                "no-baseline-check") +
+         " if it is all that fails this check."),
     ]
     sections = [s for s in sections if s[1]]
 
@@ -246,6 +261,12 @@ def main(vdir, out, touched=None, jobs=None):
         lines += ["", f"{heading}:", ""] + [f"  {i}" for i in items]
         lines += [""] + textwrap.wrap(why, 76)
     print("\n".join(lines))
+    for n in blind:
+        if n in comments:
+            f, line = comments[n]
+            print(f"::notice file={f},line={line}::Only a comment or the "
+                  f"layout of this test changes here, so it cannot observe "
+                  f"the change.")
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -279,6 +300,7 @@ def main(vdir, out, touched=None, jobs=None):
             for name in sorted(every)
         },
         "blind": blind,
+        "comments_only": [n for n in blind if n in comments],
         "unrun": unrun,
         "unbuilt": nobuild,
         "fails_with_change": nobase,

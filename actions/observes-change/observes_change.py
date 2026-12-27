@@ -91,7 +91,8 @@ def git(*args):
 def git_show(rev, path):
     """The file at rev, None if it does not exist there."""
     p = subprocess.run(["git", "show", f"{rev}:{path}"],
-                       capture_output=True, text=True, check=False)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", check=False)
     return p.stdout if p.returncode == 0 else None
 
 
@@ -344,8 +345,14 @@ def raw_string_at(text, i):
     return start == 0 or not IDENT.match(text[start - 1])
 
 
-def blank_literals(text):
-    """text with comments and string and character literals blanked out.
+# The end of a number with digit separators so far: a ' after it is one more.
+PP_NUMBER_END = re.compile(r"(?<![A-Za-z0-9_'.])\.?[0-9][A-Za-z0-9_'.]*$")
+
+
+def blank_literals(text, strings=True, literals=None):
+    """text with comments and string and character literals blanked out;
+    with strings=False, the comments alone. The literals' spans go into
+    literals if given.
 
     Line breaks stay where they were, so offsets and line numbers still
     hold. Raw strings matter here: test sources embed C++ in R"(...)" with
@@ -362,7 +369,10 @@ def blank_literals(text):
     while i < n:
         c = text[i]
         if text.startswith("//", i):
+            # A backslash at the end of the line continues the comment.
             j = text.find("\n", i)
+            while 0 < j and text[i:j].rstrip(" \t").endswith("\\"):
+                j = text.find("\n", j + 1)
             j = n if j < 0 else j
             blank(i, j)
             i = j
@@ -376,18 +386,25 @@ def blank_literals(text):
             delim = text[i + 1:paren] if paren >= 0 else ""
             end = text.find(")" + delim + '"', paren) if paren >= 0 else -1
             j = n if end < 0 else end + len(delim) + 2
-            blank(i + 1, j - 1 if end >= 0 else j)
+            if literals is not None:
+                literals.append((i, j))
+            if strings:
+                blank(i + 1, j - 1 if end >= 0 else j)
             i = j
         elif c in "\"'":
-            # 1'000 is a digit separator, not a character literal.
-            if c == "'" and i > 0 and text[i - 1].isalnum() and \
-                    i + 1 < n and text[i + 1].isalnum():
+            # 1'000 is a digit separator, not a character literal; u'a' is
+            # one, with a prefix.
+            if c == "'" and i + 1 < n and text[i + 1].isalnum() and \
+                    PP_NUMBER_END.search(text, max(0, i - 128), i):
                 i += 1
                 continue
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
                 j += 2 if text[j] == "\\" else 1
-            blank(i + 1, min(j, n))
+            if literals is not None:
+                literals.append((i, min(j + 1, n)))
+            if strings:
+                blank(i + 1, min(j, n))
             i = j + 1
         else:
             i += 1
@@ -464,6 +481,40 @@ def gtest_cases(text):
         last = code.count("\n", 0, j) + 1
         cases.append((m.group(1), m.group(2), m.group(3), first, last))
     return cases
+
+
+def comments_only(key, text, cases, base, base_cases):
+    """Whether the test key, once in text and once in base, has the same
+    code in both: the change edits only its comments or layout."""
+    now = [c for c in cases if c[:3] == key]
+    was = [c for c in base_cases if c[:3] == key]
+    if len(now) != 1 or len(was) != 1:
+        return False
+    return test_code(text, *now[0][3:]) == test_code(base, *was[0][3:])
+
+
+def test_code(text, first, last):
+    """Lines first to last of text without comments, blank lines and
+    the whitespace that does not separate tokens: what an edit has to
+    change for the test to change. Literals are kept whole, and line
+    breaks too, which end a preprocessor directive."""
+    spans = []
+    code = blank_literals(text, strings=False, literals=spans)
+    lines = code.split("\n")
+    start = sum(len(line) + 1 for line in lines[:first - 1])
+    end = start + len("\n".join(lines[first - 1:last]))
+
+    def squeeze(seg):
+        seg = re.sub(r"[ \t\f\v]*\n\s*", "\n", seg)
+        return re.sub(r"[ \t\f\v]+", " ", seg)
+
+    parts, i = [], start
+    for a, b in spans:
+        a, b = max(a, start), min(b, end)
+        if a < b:
+            parts += [squeeze(code[i:a]), code[a:b]]
+            i = b
+    return "".join(parts + [squeeze(code[i:end])]).strip()
 
 
 def suite_aliases(test_dirs):
@@ -544,7 +595,9 @@ class GTestRunner(Runner):
         for f in files:
             text = Path(f).read_text(errors="replace")
             lines, gaps = changed_lines(base_rev, f)
-            for macro, suite, name, first, last in gtest_cases(text):
+            cases, base = gtest_cases(text), None
+            for macro, suite, name, first, last in cases:
+                key = (macro, suite, name)
                 suite = self.aliases.get(suite, suite)
                 # gtest never runs these unless asked to, so no row would
                 # report one as anything but not run.
@@ -552,9 +605,18 @@ class GTestRunner(Runner):
                         suite.startswith("DISABLED_"):
                     continue
                 if touches(lines, gaps, first, last):
+                    extra = {"macro": macro, "suite": suite, "name": name}
+                    if base is None:
+                        base = git_show(base_rev, f) or ""
+                        base_cases = gtest_cases(base)
+                    # Only a hint: the test still counts as touched.
+                    edited = [n for n in sorted(lines) if first <= n <= last]
+                    edited += [b for a, b in gaps if first <= a and b <= last]
+                    if comments_only(key, text, cases, base, base_cases):
+                        extra["edits"] = "comments"
+                        extra["edited_line"] = (edited or [first])[0]
                     tests.append(Test(f"{f}::{suite}.{name}", f, first,
-                                      {"macro": macro, "suite": suite,
-                                       "name": name}))
+                                      extra))
         return tests
 
     def existed(self, t, base_rev):
