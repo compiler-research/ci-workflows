@@ -163,6 +163,22 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(record["blind"], ["t"])
         self.assertEqual(record["verdict"], "blind")
 
+    def test_a_comment_only_edit_is_a_hint_not_a_pass(self):
+        hint = {"file": "t.cpp", "line": 3,
+                "extra": {"edits": "comments", "edited_line": 5}}
+        rc, text, record = self.decide(row("a", {
+            "t.cpp::S.Reworded": dict(PASS, **hint),
+            "t.cpp::S.Other": dict(FAIL, **hint),
+        }))
+        # The blind test still fails the check; the hint says why.
+        self.assertEqual(rc, 1)
+        self.assertEqual(record["comments_only"], ["t.cpp::S.Reworded"])
+        self.assertIn("t.cpp::S.Reworded -- t.cpp:5", text)
+        self.assertIn("::notice file=t.cpp,line=5::Only a comment", text)
+        # A test that observes the change gets no hint.
+        self.assertNotIn("S.Other -- t.cpp", text)
+        self.assertEqual(text.count("::notice file=t.cpp"), 1)
+
     def test_skipped_rows_are_not_counted(self):
         rc, text, record = self.decide(row("a", {"t": SKIP}),
                                        row("b", {"t": FAIL}))

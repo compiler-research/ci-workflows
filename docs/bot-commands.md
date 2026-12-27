@@ -193,10 +193,10 @@ tests), `skip` wherever it has `skip-label`.
 
 ## Workflows
 
-`.github/workflows/bot-commands.yml` in the repository:
+`.github/workflows/ci-bot.yml` in the repository:
 
 ```yaml
-name: Bot commands
+name: CI bot
 on:
   issue_comment:
     types: [created]
@@ -253,7 +253,7 @@ To set it up, once per organization:
 
 ## Operating it
 
-- **Turn it off**: `gh workflow disable bot-commands.yml -R <owner/repo>`
+- **Turn it off**: `gh workflow disable ci-bot.yml -R <owner/repo>`
   (and `enable` to turn it back on), or empty the CI users list: every
   command but `/ci help` is then refused with 😕.
 - **Roll back**: the caller can pin `bot-commands.yml@<full sha>` of a
