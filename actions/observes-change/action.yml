@@ -223,7 +223,6 @@ runs:
         echo "Every touched test has been seen to fail on another row" \
              "-- not reverting."
         echo "observes_check=1" >> "$GITHUB_ENV"
-        echo "observes_reverted=0" >> "$GITHUB_ENV"
         exit 0
       fi
       # The baseline is the tree as it was everywhere but the tests being
@@ -242,6 +241,7 @@ runs:
       git diff --binary "$base" HEAD -- $dirs > "$RUNNER_TEMP/observes.diff"
       if [[ -s "$RUNNER_TEMP/observes.diff" ]] && git apply -R "$RUNNER_TEMP/observes.diff"; then
         echo "observes_check=1" >> "$GITHUB_ENV"
+        echo "observes_reverted=1" >> "$GITHUB_ENV"
         echo "Reverted $(git diff --name-only "$base" HEAD -- $dirs | wc -l) file(s)."
       else
         echo "Could not revert cleanly -- skipping the baseline pass."
@@ -272,8 +272,10 @@ runs:
   # Must run even if the baseline pass failed: leaving the tree reverted
   # would make every later step test the baseline and report it as this
   # change. A cancelled run has no later steps, so it need not rebuild.
+  # Test for '1', not against '0': an unset variable is null, which an
+  # expression compares to '0' as the number 0, so != '0' never held.
   - name: Restore the change and rebuild
-    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' && env.observes_reverted != '0' }}
+    if: ${{ !cancelled() && inputs.mode == 'check' && env.observes_check == '1' && env.observes_reverted == '1' }}
     shell: bash
     env:
       WORK_PATH: ${{ inputs.path }}
