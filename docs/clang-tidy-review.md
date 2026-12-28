@@ -24,9 +24,9 @@ with inline comments.
    from the repository, branch and commit that run built, and posts one
    review: an inline comment per finding, up to `max-comments`, with the
    fix `clang-tidy --fix --fix-notes` would apply: as a suggestion when it
-   rewrites only changed lines, the finding's among them, else as a diff
-   to read. Comments it posted before are not repeated. Findings outside
-   the changed lines and files with no checks enabled are listed in the
+   rewrites only changed lines near the finding, else as a diff to read.
+   Comments it posted before are not repeated. Findings outside the
+   changed lines and files with no checks enabled are listed in the
    review's summary, which is posted on its own when there is no new
    comment and it differs from the last one. If GitHub refuses the review,
    `post` logs why and posts the summary alone.

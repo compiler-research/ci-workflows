@@ -314,6 +314,22 @@ class TestSuggestion(FileCase):
         s = self.run_one(self.diag(2, 4, [(o, 2, " ")]), [[2, 2]])
         self.assertEqual(s["text"], "int b ;\n")
 
+    def test_a_fix_after_the_diagnosed_line_widens_the_suggestion(self):
+        # modernize-unary-static-assert: the warning is on the statement's
+        # first line, the fix on its last.
+        o = self.offset(3, 5)
+        s = self.run_one(self.diag(2, 1, [(o, 1, "z")]), [[2, 3]])
+        self.assertEqual(s, {"start_line": 2, "line": 3,
+                             "text": "int  b ;\nint z;\n"})
+
+    def test_a_suggestion_longer_than_max_span_is_shown_instead(self):
+        text = "".join(f"int v{n};\n" for n in range(1, 25))
+        self.file.write_bytes(text.encode())
+        d = self.diag(1, 1, [(0, len(text), "")])
+        d["DiagnosticMessage"]["FileOffset"] = 0
+        [f] = review.findings([d], self.dir, {"lib/a.cpp": [[1, 24]]})
+        self.assertIsNone(f["suggestion"])
+
     def test_a_fix_far_from_the_diagnosed_line_is_shown_instead(self):
         text = "".join(f"int v{n};\n" for n in range(1, 12))
         self.file.write_bytes(text.encode())

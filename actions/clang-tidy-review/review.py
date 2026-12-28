@@ -97,8 +97,14 @@ class Source:
         return self.starts[first - 1], end
 
 
+# Lines one suggestion may rewrite: more is a refactoring to run, not a
+# change to read in a comment.
+MAX_SPAN = 20
 MAX_FIXES = 5     # hunks a fix shown as a diff may have
 MAX_ROWS = 40     # rows of that diff: a header per hunk, old and new lines
+# Unchanged lines a suggestion may span to reach the diagnosed line; from
+# further away, the fix is shown instead of restating the lines between.
+MAX_REACH = 5
 
 
 def fix_of(diag: dict) -> list[dict]:
@@ -115,14 +121,16 @@ def fix_of(diag: dict) -> list[dict]:
     return noted[0] if len(noted) == 1 else []
 
 
-def rewrite(src: Source, reps: list[dict]) -> tuple[int, int, bytes, bytes]:
-    """The lines reps touch, first and last, before and after.
+def rewrite(src: Source, reps: list[dict], first: int = 0,
+            last: int = 0) -> tuple[int, int, bytes, bytes]:
+    """Lines first..last, widened to those reps touch, before and after.
 
     reps are one file's, sorted by offset, not overlapping.
     """
     end = reps[-1]["Offset"] + reps[-1]["Length"]
-    first = src.line_col(reps[0]["Offset"])[0]
-    last = src.line_col(max(end - 1, reps[-1]["Offset"]))[0]
+    a = src.line_col(reps[0]["Offset"])[0]
+    b = src.line_col(max(end - 1, reps[-1]["Offset"]))[0]
+    first, last = min(a, first or a), max(b, last)
     lo, hi = src.line_span(first, last)
     old = text = src.data[lo:hi]
     for r in reversed(reps):
@@ -153,13 +161,17 @@ def suggestion(path: str, line: int, reps: list[dict], src: Source,
     """The lines a fix rewrites and their new text, if a comment can hold it.
 
     GitHub's suggestion replaces whole lines of the comment's range, so the
-    fix has to stay in the diagnosed file, touch only lines the pull request
-    changed, and contain the diagnosed line.
+    fix has to stay in the diagnosed file and touch only lines the pull
+    request changed. The range is widened to the diagnosed line, near it:
+    modernize-unary-static-assert's fix is on the statement's last line.
     """
     if any(r["FilePath"] != path for r in reps):
         return None
-    first, last, old, text = rewrite(src, reps)
-    if not first <= line <= last:
+    first, last, _, _ = rewrite(src, reps)
+    if not first - MAX_REACH <= line <= last + MAX_REACH:
+        return None
+    first, last, old, text = rewrite(src, reps, line, line)
+    if last - first >= MAX_SPAN:
         return None
     if not all(in_ranges(n, ranges) for n in range(first, last + 1)):
         return None
