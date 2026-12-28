@@ -103,6 +103,22 @@ class TestFindings(FileCase):
         self.assertEqual((f["path"], f["line"], f["column"], f["in_diff"]),
                          ("lib/a.cpp", 2, 5, True))
 
+    def test_a_finding_and_its_notes_keep_their_lines_text(self):
+        d = self.diag(2, 5)
+        d["Notes"] = [{"FilePath": str(self.file),
+                       "FileOffset": self.offset(3, 2), "Message": "here"}]
+        self.file.write_bytes(self.TEXT.replace("int c;", "int c;" + "x" * 500,
+                                                1).replace("\n", "\r\n", 1)
+                              .encode())
+        d["DiagnosticMessage"]["FileOffset"] += 1
+        d["Notes"][0]["FileOffset"] += 1
+        [f] = review.findings([d], self.dir, {"lib/a.cpp": [[2, 2]]})
+        self.assertEqual((f["source"], f["column"]), ("int  b ;", 5))
+        n = f["notes"][0]
+        self.assertEqual((n["line"], n["column"], len(n["source"])),
+                         (3, 2, review.MAX_SOURCE))
+        self.assertTrue(n["source"].startswith("int c;x"))
+
     def test_the_same_finding_from_two_units_is_kept_once(self):
         # A header's finding comes back from every unit that includes it.
         found = review.findings([self.diag(2, 5), self.diag(2, 5)], self.dir,
@@ -124,7 +140,8 @@ class TestFindings(FileCase):
         d["Notes"] = [{"FilePath": "/usr/include/x.h", "FileOffset": 0,
                        "Message": "declared here"}]
         [f] = review.findings([d], self.dir, {})
-        self.assertEqual(f["notes"], [{"path": "", "line": 0,
+        self.assertEqual(f["notes"], [{"path": "", "line": 0, "column": 0,
+                                       "source": "",
                                        "message": "declared here"}])
 
 

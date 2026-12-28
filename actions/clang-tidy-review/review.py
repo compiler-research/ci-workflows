@@ -36,6 +36,9 @@ INCLUDE = ("*.c", "*.cc", "*.cpp", "*.cxx", "*.h", "*.hh", "*.hpp", "*.hxx",
            "*.cu", "*.cuh")
 HEADERS = (".h", ".hh", ".hpp", ".hxx", ".cuh")
 
+# Characters of a source line review.json shows a finding or note on.
+MAX_SOURCE = 400
+
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -90,6 +93,12 @@ class Source:
     def line_col(self, offset: int) -> tuple[int, int]:
         i = bisect.bisect_right(self.starts, offset) - 1
         return i + 1, offset - self.starts[i] + 1
+
+    def text(self, line: int) -> str:
+        """Line \\p line, without its line ending, cut at MAX_SOURCE."""
+        lo, hi = self.line_span(line, line)
+        text = self.data[lo:hi].decode(errors="replace").rstrip("\r\n")
+        return text[:MAX_SOURCE]
 
     def line_span(self, first: int, last: int) -> tuple[int, int]:
         """Byte range of lines first..last, with the final newline."""
@@ -232,7 +241,8 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
     only those can carry an inline comment. Others -- a finding in a header
     the change does not touch, say -- are kept for the summary. Findings
     outside the repository are dropped, and so are note locations there:
-    nothing the pull request can act on, and no path to show.
+    nothing the pull request can act on, and no path to show. Each keeps
+    the text of its line, for post.py to show under it.
     """
     sources: dict[str, Source | None] = {}
 
@@ -268,8 +278,10 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
         for note in diag.get("Notes") or []:
             npath = relative(note.get("FilePath") or "")
             nsrc = source(note["FilePath"]) if npath else None
-            nline = nsrc.line_col(note["FileOffset"])[0] if nsrc else 0
-            notes.append({"path": npath, "line": nline,
+            nline, ncol = (nsrc.line_col(note["FileOffset"]) if nsrc
+                           else (0, 0))
+            notes.append({"path": npath, "line": nline, "column": ncol,
+                          "source": nsrc.text(nline) if nsrc else "",
                           "message": note["Message"]})
         in_diff = bool(src) and in_ranges(line, ranges)
         sug, fixes = None, []
@@ -280,6 +292,7 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
             fixes = [] if sug else shown_fixes(files, relative, source)
         out.append({
             "path": rel, "line": line, "column": col,
+            "source": src.text(line) if src else "",
             "check": diag["DiagnosticName"],
             "level": diag.get("Level", "Warning").lower(),
             "message": msg["Message"], "notes": notes, "in_diff": in_diff,

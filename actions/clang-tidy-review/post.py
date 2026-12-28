@@ -15,10 +15,11 @@ enforced here:
   characters other than tab and newline; a fix is a diff block every line
   of which starts with @@, - or +, so none closes it.
 - Inline comments go only on files the pull request changes.
-- Messages and notes are shown in code spans, without control or format
-  characters, so they cannot mention, link, reference, format or reorder;
-  artifact text is printed under stop-commands. Every body is built to stay
-  under GitHub's limit.
+- Messages and notes are shown as gh_rest.inert() writes them, so they
+  cannot mention, link, reference, format or reorder; a source line is
+  shown in a code block no backtick run in it can close, without hidden
+  characters. Artifact text is printed under stop-commands. Every body
+  is built to stay under GitHub's limit.
 - Comments and reviews are deduplicated only against this token's bot's.
 
 A fork can still put any finding it likes on its own pull request.
@@ -39,11 +40,12 @@ import os
 import re
 import secrets
 import sys
+import unicodedata
 import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
-from gh_rest import BOT, GitHub, code, escape, hidden  # noqa: E402
+from gh_rest import BOT, GitHub, escape, hidden, inert  # noqa: E402
 import status_comment  # noqa: E402
 
 MAX_REVIEW = 16 << 20
@@ -55,6 +57,7 @@ MAX_NOTES = 10
 MAX_FIXES = 5         # hunks of a fix shown as a diff
 MAX_FIX_LINES = 40    # rows of them; review.py's MAX_ROWS
 MAX_LISTED = 20       # summary items per list
+MAX_SOURCE = 400      # characters of a source line, as review.py cuts it
 
 # clang-analyzer-core.NullDereference: analyzer checks have capitals.
 CHECK = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.,_-]{0,127}")
@@ -91,19 +94,70 @@ def diff(fixes: list[dict]) -> str:
         "\n".join(rows) + "\n```"
 
 
-def comment(f: dict) -> dict:
-    """The inline comment for a finding, notes and suggestion as they fit."""
-    body = (f"**clang-tidy** {f['level']} `[{f['check']}]`: "
-            f"{code(f['message'])}")
+def check(name: str) -> str:
+    """A validated check name, as the old action wrote it."""
+    return f"[{inert(name)}]"
+
+
+def heading(f: dict) -> str:
+    """A finding's first line, as ZedThree/clang-tidy-review wrote it."""
+    return f"{f['level']}: {inert(f['message'])} {check(f['check'])}"
+
+
+def pad(c: str) -> str:
+    """What goes under c to keep a caret below it aligned."""
+    if c == "\t":
+        return c
+    if hidden(c) or unicodedata.combining(c):
+        return ""
+    return "  " if unicodedata.east_asian_width(c) in "WF" else " "
+
+
+def excerpt(line: str, column: int) -> str:
+    """A source line as a block, with a caret under the byte column."""
+    line = line[:MAX_SOURCE]
+    before = line.encode()[:max(column - 1, 0)].decode(errors="ignore")
+    keep = [c for c in line if not hidden(c) or c == "\t"]
+    if not "".join(keep).strip():
+        return ""
+    caret = "".join(pad(c) for c in before) + "^"
+    if column < 1 or len(line.encode()) < column - 1:
+        caret = ""  # past the line, as review.py cut it
+    fence = "`" * max([3, *(len(r) + 1 for r in re.findall("`+", line))])
+    rows = [fence + "cpp", "".join(keep), *[caret] * bool(caret), fence]
+    return "\n" + "\n".join(rows)
+
+
+def notes(f: dict, room: int) -> str:
+    """f's notes, folded, each as ZedThree/clang-tidy-review showed it, in
+    at most room bytes."""
+    if not f["notes"]:
+        return ""
+    n = len(f["notes"])
+    text = f"\n\n<details>\n<summary>{n} note{'s' * (n != 1)}</summary>\n"
+    end = "\n</details>"
     for i, note in enumerate(f["notes"]):
-        where = f" (`{note['path']}:{note['line']}`)" if note["path"] else ""
-        item = f"\n\nnote: {code(note['message'])}{where}"
-        if i == MAX_NOTES or size(body + item) > MAX_BODY - RESERVE:
-            body += "\n\n… truncated"
+        where = (f"**{inert(note['path'])}:{note['line']}:** "
+                 if note["path"] else "")
+        item = f"\n{where}{inert(note['message'])}" + excerpt(
+            note.get("source", ""), note.get("column", 0))
+        if i == MAX_NOTES or size(text + item + end) > room - RESERVE:
+            text += "\n… truncated"
             break
-        body += item
-    c = {"path": f["path"], "side": "RIGHT", "line": f["line"]}
+        text += item + "\n"
+    return text + end
+
+
+def comment(f: dict) -> dict:
+    """The inline comment for a finding: its line with a caret or the fix,
+    then its notes, as they fit."""
+    body = heading(f)
     s = f["suggestion"]
+    fixes = "" if s else diff(f.get("fixes") or [])
+    if not s and not fixes:
+        body += excerpt(f.get("source", ""), f["column"])
+    body += notes(f, MAX_BODY - size(body))
+    c = {"path": f["path"], "side": "RIGHT", "line": f["line"]}
     # text is whole lines, each ending in a newline; empty deletes them. One
     # that does not fit, or would hide characters, is left out.
     if s and source(s["text"]):
@@ -113,9 +167,8 @@ def comment(f: dict) -> dict:
             c["line"] = s["line"]
             if s["start_line"] != s["line"]:
                 c["start_line"], c["start_side"] = s["start_line"], "RIGHT"
-    elif not s and (item := diff(f.get("fixes") or [])):
-        if size(body + item) <= MAX_BODY:
-            body += item
+    elif fixes and size(body + fixes) <= MAX_BODY:
+        body += fixes
     c["body"] = body
     return c
 
@@ -170,8 +223,7 @@ def summary(review: dict, outside: list, counts: dict, posted: int,
     if outside:
         text += (f"\n\n{len(outside)} more outside the changed lines, "
                  "reported by the files this change touches:\n")
-        text = listed(text, [f"`{f['path']}:{f['line']}` {f['level']} "
-                             f"`[{f['check']}]`: {code(f['message'])}"
+        text = listed(text, [f"`{f['path']}:{f['line']}` {heading(f)}"
                              for f in outside])
     if review["unchecked"]:
         text += ("\n\nNot analysed, as the .clang-tidy that applies enables "
@@ -232,7 +284,10 @@ def validate(review: dict) -> tuple[dict, list[str]]:
                 text(f["check"]) and CHECK.fullmatch(f["check"]),
                 f["level"] in LEVELS, text(f["message"]),
                 all(text(n["path"]) and num(n["line"]) and text(n["message"])
+                    and text(n.get("source", "")) and num(n.get("column", 0))
                     for n in f["notes"]),
+                # Optional: a review.py from before it wrote none.
+                text(f.get("source", "")), num(f["column"]),
                 # GitHub replaces the lines with what is between the fences,
                 # so it is whole lines, or nothing to delete them.
                 s is None or (text(s["text"]) and "```" not in s["text"]

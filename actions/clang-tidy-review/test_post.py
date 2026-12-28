@@ -54,12 +54,6 @@ class TestComment(unittest.TestCase):
                                                 "text": "int x;\n"}))
         self.assertNotIn("start_line", c)
 
-    def test_notes_are_in_the_body(self):
-        f = finding(4)
-        f["notes"] = [{"path": "lib/b.h", "line": 9, "message": "declared"}]
-        self.assertIn("note: ` declared ` (`lib/b.h:9`)",
-                      post.comment(f)["body"])
-
     def test_a_fix_no_suggestion_holds_is_shown_as_a_diff(self):
         body = post.comment(finding(4, fixes=[hunk()]))["body"]
         self.assertIn("```diff\n@@ lib/a.cpp:1 @@\n-int a;\n"
@@ -69,6 +63,100 @@ class TestComment(unittest.TestCase):
         c = post.comment(finding(4, suggestion={"start_line": 4, "line": 4,
                                                 "text": "\tint x;\n"}))
         self.assertIn("```suggestion\n\tint x;\n```", c["body"])
+
+    def test_the_first_line_is_the_old_actions(self):
+        f = dict(finding(4), check="misc-include-cleaner",
+                 message="no header providing \"Cpp::Foo\" is directly "
+                         "included")
+        self.assertEqual(
+            post.comment(f)["body"],
+            'warning: no header providing "Cpp::Foo" is directly included '
+            "[misc-include-cleaner]")
+
+    def test_the_message_is_inert(self):
+        msg = "@admin fixes #1 [x](https://e) <img src=x> :x: GH-2 `'y'`"
+        f = dict(finding(4), message=msg)
+        self.assertTrue(post.comment(f)["body"].startswith(
+            f"warning: {post.inert(msg)} ["))
+        self.assertIn(f"`lib/a.cpp:4` warning: {post.inert(msg)} [",
+                      post.summary(review(), [f], {"total": 0}, 0))
+
+    def test_the_line_is_shown_with_a_caret_under_the_column(self):
+        f = dict(finding(4), source="\tint  b;", column=6)
+        self.assertIn("\n```cpp\n\tint  b;\n\t    ^\n```",
+                      post.comment(f)["body"])
+
+    def test_the_caret_counts_bytes_and_hidden_characters_go(self):
+        f = dict(finding(4), source="é\u202ex", column=6)
+        self.assertIn("\n```cpp\néx\n ^\n```", post.comment(f)["body"])
+
+    def test_the_caret_is_aligned_by_display_width(self):
+        # A wide character takes two columns, a combining one none.
+        for line, caret in [("漢x", "  ^"), ("e\u0301x", " ^")]:
+            f = dict(finding(4), source=line, column=4)
+            self.assertIn(f"\n```cpp\n{line}\n{caret}\n```",
+                          post.comment(f)["body"])
+
+    def test_no_backtick_run_in_the_line_closes_its_block(self):
+        f = dict(finding(4), source="a ```` b", column=1)
+        self.assertIn("\n`````cpp\na ```` b\n^\n`````",
+                      post.comment(f)["body"])
+
+    def test_a_source_line_cannot_leave_its_block(self):
+        # A line break is a control character: the line stays one.
+        f = dict(finding(4), source="a\n```\n@x\r\n<b>", column=1)
+        self.assertIn("\n````cpp\na```@x<b>\n^\n````",
+                      post.comment(f)["body"])
+
+    def test_a_column_past_the_line_has_no_caret(self):
+        f = dict(finding(4), source="ab", column=9)
+        self.assertIn("\n```cpp\nab\n```", post.comment(f)["body"])
+
+    def test_a_fix_replaces_the_line(self):
+        f = dict(finding(4, fixes=[hunk()]), source="int x;")
+        self.assertNotIn("```cpp", post.comment(f)["body"])
+        f = dict(finding(4, suggestion={"start_line": 4, "line": 4,
+                                        "text": "x\n"}), source="int x;")
+        self.assertNotIn("```cpp", post.comment(f)["body"])
+
+    def test_notes_are_folded_each_as_the_old_action_showed_it(self):
+        f = finding(4)
+        f["notes"] = [{"path": "lib/b.h", "line": 9, "column": 3,
+                       "source": "#define X", "message": "expanded from 'X'"},
+                      {"path": "", "line": 0, "message": "in a system header"}]
+        self.assertIn("\n\n<details>\n<summary>2 notes</summary>\n\n"
+                      "**lib/b.h:9:** expanded from 'X'\n```cpp\n#define X\n"
+                      "  ^\n```\n\nin a system header\n\n</details>",
+                      post.comment(f)["body"])
+
+    def test_a_notes_text_is_inert_and_its_line_cut(self):
+        msg = "expanded from @admin's #1 [x](https://e)"
+        f = finding(4)
+        f["notes"] = [{"path": "lib/__x__.h", "line": 9, "column": 1,
+                       "source": "y" * 5000, "message": msg}]
+        body = post.comment(f)["body"]
+        self.assertIn(f"**lib/\\_\\_x\\_\\_.h:9:** {post.inert(msg)}\n",
+                      body)
+        self.assertIn("\n" + "y" * post.MAX_SOURCE + "\n^", body)
+        self.assertNotIn("y" * (post.MAX_SOURCE + 1), body)
+
+    def test_one_note(self):
+        f = dict(finding(4), notes=[{"path": "", "line": 0, "message": "n"}])
+        self.assertIn("<summary>1 note</summary>", post.comment(f)["body"])
+
+    def test_many_notes_are_cut_inside_the_fold(self):
+        f = finding(4)
+        f["notes"] = [{"path": "", "line": 0, "message": f"step {n}"}
+                      for n in range(30)]
+        body = post.comment(f)["body"]
+        self.assertIn("<summary>30 notes</summary>", body)
+        self.assertIn("\nstep 9\n\n… truncated\n</details>", body)
+
+
+class TestCheck(unittest.TestCase):
+    def test_a_name_cannot_format(self):
+        self.assertEqual(post.check("my_plugin-x_y_"),
+                         "[my\\_plugin-x\\_y\\_]")
 
 
 class TestBudget(unittest.TestCase):
@@ -179,7 +267,12 @@ class TestValidate(unittest.TestCase):
                            ("fixes", {"path": "lib/a.cpp"}),
                            ("fixes", [hunk()] * 6),
                            ("fixes", [hunk(line=0)]),
-                           ("fixes", [dict(hunk(), new=None)])]:
+                           ("fixes", [dict(hunk(), new=None)]),
+                           ("source", 1), ("column", "1"),
+                           ("notes", [{"path": "", "line": 0, "message": "m",
+                                       "column": -1}]),
+                           ("notes", [{"path": "", "line": 0, "message": "m",
+                                       "source": None}])]:
             bad = review(finding(1))
             bad["findings"][0][key] = value
             with self.assertRaises(SystemExit, msg=(key, value)):
