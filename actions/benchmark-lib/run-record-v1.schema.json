@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/compiler-research/ci-workflows/actions/benchmark-lib/run-record-v1.schema.json",
+  "title": "Benchmark run record, schema 1",
+  "description": "One commit's measurements on one environment label. bench_record.check() enforces the same rules with the standard library; test_bench_record.py keeps the two in step.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "commit", "date", "env", "results"],
+  "properties": {
+    "schema": {"const": 1},
+    "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+    "date": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z$",
+             "description": "UTC, minute precision"},
+    "env": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,39}$",
+            "description": "<class>-<arch>-<os>-r<N>: machine, OS, runner image"},
+    "provenance": {
+      "type": "object", "maxProperties": 8,
+      "propertyNames": {"pattern": "^[\\x21-\\x7e][\\x20-\\x7e]{0,199}$"},
+      "additionalProperties": {"type": "string", "maxLength": 120},
+      "properties": {"role": {"enum": ["reference", "rebuild"]}}
+    },
+    "load": {"type": "array", "minItems": 3, "maxItems": 3,
+             "items": {"type": "number", "minimum": 0}},
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "metric"],
+        "properties": {
+          "name": {"type": "string", "pattern": "^[\\x21-\\x7e][\\x20-\\x7e]{0,199}$"},
+          "metric": {"enum": ["ir", "instructions", "allocs", "text_size",
+                              "real_time", "cpu_time", "cycles",
+                              "alloc_bytes", "peak_rss"]},
+          "samples": {"type": "array", "minItems": 1,
+                      "items": {"type": "number", "minimum": 0}},
+          "value": {"type": "number", "minimum": 0}
+        },
+        "if": {"properties": {"metric": {"enum": ["text_size"]}}},
+        "then": {"required": ["value"], "not": {"required": ["samples"]}},
+        "else": {
+          "if": {"required": ["value"],
+                 "properties": {"metric": {"enum": ["peak_rss"]}}},
+          "then": {"not": {"required": ["samples"]}},
+          "else": {
+            "required": ["samples"], "not": {"required": ["value"]},
+            "if": {"properties": {"metric": {"enum": ["ir"]}}},
+            "else": {"properties": {"samples": {"minItems": 3}}}
+          }
+        }
+      }
+    }
+  }
+}
