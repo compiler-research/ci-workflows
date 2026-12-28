@@ -23,11 +23,11 @@ with inline comments.
    was a pull request's and that the pull request the artifact names comes
    from the repository, branch and commit that run built, and posts one
    review: an inline comment per finding, up to `max-comments`, in the
-   form ZedThree/clang-tidy-review gave them: the message and check, the
-   line with a caret under the column, the notes, folded, and the fix
-   `clang-tidy --fix --fix-notes` would apply in place of the line: as a
-   suggestion when it rewrites only changed lines near the finding, else
-   as a diff to read.
+   form ZedThree/clang-tidy-review gave them: the message with the check
+   linked to its documentation, the line with a caret under the column,
+   the notes, folded, and the fix `clang-tidy --fix --fix-notes` would
+   apply in place of the line: as a suggestion when it rewrites only
+   changed lines near the finding, else as a diff to read.
    Comments it posted before are not repeated. Findings outside the
    changed lines and files with no checks enabled are listed in the
    review's summary, which is posted on its own when there is no new

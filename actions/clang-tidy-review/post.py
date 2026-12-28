@@ -18,8 +18,10 @@ enforced here:
 - Messages and notes are shown as gh_rest.inert() writes them, so they
   cannot mention, link, reference, format or reorder; a source line is
   shown in a code block no backtick run in it can close, without hidden
-  characters. Artifact text is printed under stop-commands. Every body
-  is built to stay under GitHub's limit.
+  characters. A check's documentation link is built from its validated
+  name alone, for the modules clang-tidy documents. Artifact text is
+  printed under stop-commands. Every body is built to stay under GitHub's
+  limit.
 - Comments and reviews are deduplicated only against this token's bot's.
 
 A fork can still put any finding it likes on its own pull request.
@@ -65,6 +67,19 @@ LEVELS = {"warning", "error", "note", "remark"}
 SHA = re.compile(r"[0-9a-f]{40}")
 PATH = re.compile(r"[\w.+-]+(?:/[\w.+-]+)*", re.ASCII)
 VERSION = re.compile(r"[\w.+~-]{1,64}", re.ASCII)
+DOCS = "https://clang.llvm.org/extra/clang-tidy/checks"
+# The modules clang-tidy's documentation has a directory for.
+MODULES = {"abseil", "altera", "android", "boost", "bugprone", "cert",
+           "concurrency", "cppcoreguidelines", "darwin", "fuchsia", "google",
+           "hicpp", "linuxkernel", "llvm", "llvmlibc", "misc", "modernize",
+           "mpi", "objc", "openmp", "performance", "portability",
+           "readability", "zircon"}
+TIDY = re.compile(r"([a-z]+)-([a-z0-9]+(?:-[a-z0-9]+)*)")
+# clang-analyzer-core.NullDereference is clang-analyzer/core.NullDereference;
+# alpha checkers have no page.
+ANALYZER = re.compile(r"clang-analyzer-((?!alpha\.)[a-z]+(?:\.[A-Za-z0-9]+)+)")
+# A compiler warning's -W flag; clang-diagnostic-error has none.
+WARNING = re.compile(r"clang-diagnostic-((?!error$)[a-z0-9]+(?:-[a-z0-9]+)*)")
 
 
 def size(text: str) -> int:
@@ -95,8 +110,17 @@ def diff(fixes: list[dict]) -> str:
 
 
 def check(name: str) -> str:
-    """A validated check name, as the old action wrote it."""
-    return f"[{inert(name)}]"
+    """A validated check name, linked to its documentation if it has any."""
+    if m := ANALYZER.fullmatch(name):
+        url = f"{DOCS}/clang-analyzer/{m[1]}.html"
+    elif m := WARNING.fullmatch(name):
+        url = ("https://clang.llvm.org/docs/DiagnosticsReference.html"
+               f"#w{m[1]}")
+    elif (m := TIDY.fullmatch(name)) and m[1] in MODULES:
+        url = f"{DOCS}/{m[1]}/{m[2]}.html"
+    else:
+        return f"[{inert(name)}]"
+    return f"[[{name}]({url})]"
 
 
 def heading(f: dict) -> str:

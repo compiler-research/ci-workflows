@@ -71,7 +71,8 @@ class TestComment(unittest.TestCase):
         self.assertEqual(
             post.comment(f)["body"],
             'warning: no header providing "Cpp::Foo" is directly included '
-            "[misc-include-cleaner]")
+            "[[misc-include-cleaner](https://clang.llvm.org/extra/"
+            "clang-tidy/checks/misc/include-cleaner.html)]")
 
     def test_the_message_is_inert(self):
         msg = "@admin fixes #1 [x](https://e) <img src=x> :x: GH-2 `'y'`"
@@ -154,7 +155,26 @@ class TestComment(unittest.TestCase):
 
 
 class TestCheck(unittest.TestCase):
-    def test_a_name_cannot_format(self):
+    def test_links_to_the_page_of_each_kind_of_check(self):
+        for name, url in [
+                ("readability-container-contains",
+                 "https://clang.llvm.org/extra/clang-tidy/checks/readability/"
+                 "container-contains.html"),
+                ("clang-analyzer-optin.core.EnumCastOutOfRange",
+                 "https://clang.llvm.org/extra/clang-tidy/checks/"
+                 "clang-analyzer/optin.core.EnumCastOutOfRange.html"),
+                ("clang-diagnostic-unused-variable",
+                 "https://clang.llvm.org/docs/DiagnosticsReference.html"
+                 "#wunused-variable")]:
+            self.assertEqual(post.check(name), f"[[{name}]({url})]")
+
+    def test_a_name_without_a_page_is_not_linked(self):
+        for name in ["clang-diagnostic-error", "clang-analyzer-alpha.x.Y",
+                     "plugin-check", "a,b", "Misc-x", "misc-X", "nohyphen",
+                     "clang-diagnostic-a--b"]:
+            self.assertEqual(post.check(name), f"[{post.inert(name)}]")
+
+    def test_an_unlinked_name_cannot_format(self):
         self.assertEqual(post.check("my_plugin-x_y_"),
                          "[my\\_plugin-x\\_y\\_]")
 
