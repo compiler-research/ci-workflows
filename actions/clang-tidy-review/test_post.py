@@ -555,10 +555,21 @@ class TestMain(unittest.TestCase):
         update = lambda gh, pr, change: news.append(change(data))
         self.status(review(finding(1, False)), update)
         self.assertEqual(data["builds"][0]["notes"]["clang-tidy"]["text"],
-                         "no findings on changed lines (1 elsewhere)")
+                         "✅ no findings on changed lines (1 elsewhere)")
         self.status(review(finding(1, False)), update)
         self.status(review(), update)
         self.assertEqual(news, [True, False, True])
+
+    def test_status_notes_a_clean_first_run(self):
+        # The note says the review ran, not only that it found something.
+        data = post.status_comment.empty()
+        news = []
+        update = lambda gh, pr, change: news.append(change(data))  # noqa
+        self.status(review(), update)
+        self.status(review(), update)
+        self.assertEqual(data["builds"][0]["notes"]["clang-tidy"]["text"],
+                         "✅ no findings on changed lines")
+        self.assertEqual(news, [True, False])
 
     def test_status_counts_one_in_the_singular(self):
         data = post.status_comment.empty()

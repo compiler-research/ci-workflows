@@ -298,7 +298,8 @@ def status_text(changed: int, outside: int, unchecked: int) -> str:
     """The counts as the status comment shows them: zeros left out."""
     def n(k, what):
         return f"{k} {what}{'s' * (k != 1)}"
-    text = (f"⚠️ {n(changed, 'finding')}" if changed else "no findings") + \
+    text = (f"⚠️ {n(changed, 'finding')}" if changed
+            else "✅ no findings") + \
         " on changed lines"
     more = [f"{outside} elsewhere"] * bool(outside) + \
         [f"{n(unchecked, 'file')} not analysed"] * bool(unchecked)
@@ -482,8 +483,7 @@ def main(argv=None) -> int:
         try:
             status_comment.update(gh, pr, lambda data: status_comment.record(
                 data, run[2], notes={"clang-tidy": ("%d/%d/%d" % note,
-                                                    status_text(*note))},
-                default={"clang-tidy": "0/0/0"}))
+                                                    status_text(*note))}))
         except Exception as e:  # noqa: BLE001 -- the review is posted.
             print("::warning title=clang-tidy-review::no status note "
                   f"({type(e).__name__})")
