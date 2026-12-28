@@ -9,8 +9,11 @@ enforced here:
   commit are the triggering run's, and only if it was made at that commit.
 - The fields used are validated: check names and levels against fixed
   patterns, line numbers as integers, the head as a full SHA, suggestions as
-  whole lines free of code fences. A finding whose path is not a plain
-  repository-relative one is left out and counted.
+  whole lines free of code fences. A finding whose path, or a note's or
+  fix's, is not a plain repository-relative one is left out and counted.
+- Suggestions and fixes are shown only without control or format
+  characters other than newline; a fix is a diff block every line
+  of which starts with @@, - or +, so none closes it.
 - Inline comments go only on files the pull request changes.
 - Messages and notes are shown in code spans, without control or format
   characters, so they cannot mention, link, reference, format or reorder;
@@ -49,6 +52,8 @@ MAX_REVIEW = 16 << 20
 MAX_BODY = 65000
 RESERVE = 1000
 MAX_NOTES = 10
+MAX_FIXES = 5         # hunks of a fix shown as a diff
+MAX_FIX_LINES = 40    # rows of them; review.py's MAX_ROWS
 MAX_LISTED = 20       # summary items per list
 
 # clang-analyzer-core.NullDereference: analyzer checks have capitals.
@@ -61,6 +66,27 @@ VERSION = re.compile(r"[\w.+~-]{1,64}", re.ASCII)
 
 def size(text: str) -> int:
     return len(text.encode())
+
+
+def source(text: str) -> bool:
+    """Source text to put in a code block: nothing hidden in it."""
+    return not any(hidden(ch) for ch in text.replace("\n", ""))
+
+
+def diff(fixes: list[dict]) -> str:
+    """The hunks of a fix no suggestion holds, as a diff to read.
+
+    Every line starts with - or +, so none closes the block.
+    """
+    rows = []
+    for h in fixes:
+        rows.append(f"@@ {h['path']}:{h['line']} @@")
+        rows += [f"-{r}" for r in h["old"].splitlines()]
+        rows += [f"+{r}" for r in h["new"].splitlines()]
+    if not rows or len(rows) > MAX_FIX_LINES or not source("\n".join(rows)):
+        return ""
+    return "\n\nThe fix, which no suggestion here can hold:\n```diff\n" + \
+        "\n".join(rows) + "\n```"
 
 
 def comment(f: dict) -> dict:
@@ -78,13 +104,16 @@ def comment(f: dict) -> dict:
     s = f["suggestion"]
     # text is whole lines, each ending in a newline; empty deletes them. One
     # that does not fit, or would hide characters, is left out.
-    if s and not any(hidden(ch) for ch in s["text"].replace("\n", "")):
+    if s and source(s["text"]):
         item = f"\n\n```suggestion\n{s['text']}```"
         if size(body + item) <= MAX_BODY:
             body += item
             c["line"] = s["line"]
             if s["start_line"] != s["line"]:
                 c["start_line"], c["start_side"] = s["start_line"], "RIGHT"
+    elif not s and (item := diff(f.get("fixes") or [])):
+        if size(body + item) <= MAX_BODY:
+            body += item
     c["body"] = body
     return c
 
@@ -192,6 +221,9 @@ def validate(review: dict) -> tuple[dict, list[str]]:
         ]
         for f in review["findings"]:
             s = f["suggestion"]
+            # Optional: a review.py from before it, at another pin, wrote
+            # none.
+            fixes = f.get("fixes", [])
             checks += [
                 text(f["path"]), num(f["line"]), type(f["in_diff"]) is bool,
                 not f["in_diff"] or f["line"] > 0,
@@ -206,6 +238,9 @@ def validate(review: dict) -> tuple[dict, list[str]]:
                                    or s["text"].endswith("\n"))
                               and num(s["start_line"]) and num(s["line"])
                               and 0 < s["start_line"] <= s["line"]),
+                type(fixes) is list and len(fixes) <= MAX_FIXES,
+                all(text(h["path"]) and num(h["line"]) and h["line"] > 0
+                    and text(h["old"]) and text(h["new"]) for h in fixes),
             ]
     except (KeyError, TypeError) as e:
         raise SystemExit(f"error: review.json is malformed ({e!r})")
@@ -221,7 +256,8 @@ def validate(review: dict) -> tuple[dict, list[str]]:
 
     review["findings"] = [
         f for f in review["findings"]
-        if keep([f["path"], *(n["path"] for n in f["notes"] if n["path"])])]
+        if keep([f["path"], *(n["path"] for n in f["notes"] if n["path"]),
+                 *(h["path"] for h in f.get("fixes", []))])]
     review["unchecked"] = [p for p in review["unchecked"] if keep([p])]
     return review, skipped
 

@@ -314,6 +314,104 @@ class TestSuggestion(FileCase):
         s = self.run_one(self.diag(2, 4, [(o, 2, " ")]), [[2, 2]])
         self.assertEqual(s["text"], "int b ;\n")
 
+    def test_a_fix_far_from_the_diagnosed_line_is_shown_instead(self):
+        text = "".join(f"int v{n};\n" for n in range(1, 12))
+        self.file.write_bytes(text.encode())
+        d = self.diag(1, 1, [(0, 0, "#include <x>\n")])
+        d["DiagnosticMessage"]["FileOffset"] = text.index("int v10")
+        [f] = review.findings([d], self.dir, {"lib/a.cpp": [[1, 11]]})
+        self.assertIsNone(f["suggestion"])
+        self.assertEqual(f["fixes"][0]["line"], 1)
+
+    def test_a_fix_on_a_note_is_the_fix_when_it_is_the_only_one(self):
+        # clang-tidy --fix-notes.
+        d = self.diag(2, 1)
+        note = self.diag(2, 1, [(self.offset(2, 4), 2, " ")])
+        d["Notes"] = [note["DiagnosticMessage"]]
+        self.assertEqual(self.run_one(d, [[2, 2]])["text"], "int b ;\n")
+
+    def test_fixes_on_two_notes_are_alternatives_not_the_fix(self):
+        # -Wparentheses: "place parentheses ..." or "use '=='".
+        d = self.diag(2, 1)
+        d["Notes"] = [self.diag(2, 1, [(self.offset(2, 4), 2, t)])
+                      ["DiagnosticMessage"] for t in (" ", "  ")]
+        [f] = review.findings([d], self.dir, {"lib/a.cpp": [[2, 2]]})
+        self.assertEqual((f["suggestion"], f["fixes"]), (None, []))
+
+
+class TestShownFixes(FileCase):
+    def run_one(self, diag, ranges):
+        [f] = review.findings([diag], self.dir, {"lib/a.cpp": ranges})
+        return f["suggestion"], f["fixes"]
+
+    def test_a_fix_on_an_unchanged_line_is_shown(self):
+        # misc-include-cleaner adds the missing #include at the top.
+        s, fixes = self.run_one(self.diag(3, 1, [(0, 0, "#include <x>\n")]),
+                                [[3, 3]])
+        self.assertIsNone(s)
+        self.assertEqual(fixes, [{"path": "lib/a.cpp", "line": 1,
+                                  "old": "int a;\n",
+                                  "new": "#include <x>\nint a;\n"}])
+
+    def test_a_fix_in_another_file_of_the_tree_is_shown(self):
+        other = self.dir / "lib" / "b.h"
+        other.write_bytes(b"int b;\n")
+        d = self.diag(2, 1, [(4, 1, "c")])
+        d["DiagnosticMessage"]["Replacements"][0]["FilePath"] = str(other)
+        _, fixes = self.run_one(d, [[1, 4]])
+        self.assertEqual(fixes, [{"path": "lib/b.h", "line": 1,
+                                  "old": "int b;\n", "new": "int c;\n"}])
+
+    def test_a_fix_reaching_outside_the_tree_is_not_shown_in_part(self):
+        other = Path(tempfile.mkdtemp()) / "x.h"
+        self.addCleanup(shutil.rmtree, other.parent)
+        other.write_bytes(b"int x;\n")
+        d = self.diag(2, 1, [(0, 1, ""), (self.offset(1, 1), 1, "")])
+        d["DiagnosticMessage"]["Replacements"][0]["FilePath"] = str(other)
+        self.assertEqual(self.run_one(d, [[2, 2]]), (None, []))
+
+    def test_hunks_on_lines_apart_are_shown_apart(self):
+        d = self.diag(2, 1, [(0, 3, "long"), (self.offset(4, 1), 3, "char")])
+        _, fixes = self.run_one(d, [[2, 2]])
+        self.assertEqual([(h["line"], h["new"]) for h in fixes],
+                         [(1, "long a;\n"), (4, "char d;\n")])
+
+    def test_a_fix_that_changes_nothing_is_not_shown(self):
+        self.assertEqual(self.run_one(self.diag(2, 1, [(0, 3, "int")]),
+                                      [[2, 2]]), (None, []))
+
+    def test_a_fix_past_the_end_of_the_file_is_dropped(self):
+        # A stale export: the file is not what clang-tidy read.
+        d = self.diag(2, 1, [(len(self.TEXT) - 1, 3, "")])
+        self.assertEqual(self.run_one(d, [[2, 2]]), (None, []))
+
+    def test_a_fix_of_too_many_hunks_is_not_shown(self):
+        text = "".join(f"int v{n};\n\n" for n in range(1, 7))
+        self.file.write_bytes(text.encode())
+        reps = [(text.index(f"v{n};"), 1, "w") for n in range(1, 7)]
+
+        def fixes(reps):
+            d = self.diag(2, 1, reps)
+            d["DiagnosticMessage"]["FileOffset"] = 8  # line 2, empty
+            [f] = review.findings([d], self.dir, {"lib/a.cpp": [[2, 2]]})
+            return f["fixes"]
+        self.assertEqual(len(fixes(reps[:5])), 5)
+        self.assertEqual(fixes(reps), [])
+
+    def test_a_fix_longer_than_post_shows_is_not_recorded(self):
+        # post.py's MAX_FIX_LINES: a header row, old rows and new rows.
+        d = self.diag(3, 1, [(0, 0, "x\n" * 38)])
+        self.assertEqual(self.run_one(d, [[3, 3]]), (None, []))
+        d = self.diag(3, 1, [(0, 0, "x\n" * 37)])
+        self.assertEqual(len(self.run_one(d, [[3, 3]])[1]), 1)
+
+    def test_offsets_are_bytes_of_utf8(self):
+        self.file.write_bytes("// é\nint  b ;\n".encode())
+        d = self.diag(2, 1, [(9, 2, " ")])  # é is two bytes
+        d["DiagnosticMessage"]["FileOffset"] = 6
+        s, _ = self.run_one(d, [[2, 2]])
+        self.assertEqual(s["text"], "int b ;\n")
+
 
 if __name__ == "__main__":
     unittest.main()

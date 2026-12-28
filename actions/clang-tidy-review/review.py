@@ -97,38 +97,75 @@ class Source:
         return self.starts[first - 1], end
 
 
-def suggestion(diag: dict, src: Source, ranges) -> dict | None:
+MAX_FIXES = 5     # hunks a fix shown as a diff may have
+MAX_ROWS = 40     # rows of that diff: a header per hunk, old and new lines
+
+
+def fix_of(diag: dict) -> list[dict]:
+    """The replacements clang-tidy --fix --fix-notes applies for diag.
+
+    Its own, or without them those of its one note that has any: a
+    diagnostic with several such notes offers alternatives, and none is the
+    fix.
+    """
+    if reps := diag["DiagnosticMessage"].get("Replacements"):
+        return reps
+    noted = [n["Replacements"] for n in diag.get("Notes") or []
+             if n.get("Replacements")]
+    return noted[0] if len(noted) == 1 else []
+
+
+def rewrite(src: Source, reps: list[dict]) -> tuple[int, int, bytes, bytes]:
+    """The lines reps touch, first and last, before and after.
+
+    reps are one file's, sorted by offset, not overlapping.
+    """
+    end = reps[-1]["Offset"] + reps[-1]["Length"]
+    first = src.line_col(reps[0]["Offset"])[0]
+    last = src.line_col(max(end - 1, reps[-1]["Offset"]))[0]
+    lo, hi = src.line_span(first, last)
+    old = text = src.data[lo:hi]
+    for r in reversed(reps):
+        o = r["Offset"] - lo
+        text = (text[:o] + r["ReplacementText"].encode()
+                + text[o + r["Length"]:])
+    return first, last, old, text
+
+
+def by_file(reps: list[dict], source) -> dict[str, list[dict]] | None:
+    """reps per file, sorted; None when two overlap or one is out of its
+    file, as a stale or malformed fix is."""
+    out: dict[str, list[dict]] = {}
+    for r in sorted(reps, key=lambda r: (r["FilePath"], r["Offset"])):
+        src = source(r["FilePath"])
+        if (not src or r["Offset"] < 0 or r["Length"] < 0
+                or r["Offset"] + r["Length"] > len(src.data)):
+            return None
+        same = out.setdefault(r["FilePath"], [])
+        if same and same[-1]["Offset"] + same[-1]["Length"] > r["Offset"]:
+            return None
+        same.append(r)
+    return out
+
+
+def suggestion(path: str, line: int, reps: list[dict], src: Source,
+               ranges) -> dict | None:
     """The lines a fix rewrites and their new text, if a comment can hold it.
 
     GitHub's suggestion replaces whole lines of the comment's range, so the
     fix has to stay in the diagnosed file, touch only lines the pull request
     changed, and contain the diagnosed line.
     """
-    msg = diag["DiagnosticMessage"]
-    reps = msg.get("Replacements") or []
-    if not reps or any(r["FilePath"] != msg["FilePath"] for r in reps):
+    if any(r["FilePath"] != path for r in reps):
         return None
-    reps = sorted(reps, key=lambda r: r["Offset"])
-    for a, b in zip(reps, reps[1:]):
-        if a["Offset"] + a["Length"] > b["Offset"]:
-            return None
-    first = src.line_col(reps[0]["Offset"])[0]
-    end = reps[-1]["Offset"] + reps[-1]["Length"]
-    last = src.line_col(max(end - 1, reps[-1]["Offset"]))[0]
-    diag_line = src.line_col(msg["FileOffset"])[0]
-    if not first <= diag_line <= last:
+    first, last, old, text = rewrite(src, reps)
+    if not first <= line <= last:
         return None
     if not all(in_ranges(n, ranges) for n in range(first, last + 1)):
         return None
-    lo, hi = src.line_span(first, last)
-    old = src.data[lo:hi]
     if not old.endswith(b"\n"):
         old += b"\n"  # the file's last line
-    text = old
-    for r in reversed(reps):
-        o = r["Offset"] - lo
-        text = (text[:o] + r["ReplacementText"].encode()
-                + text[o + r["Length"]:])
+        text += b"\n"
     new = text.decode(errors="replace")
     # The suggestion replaces whole lines, newlines included: empty deletes
     # them. A fix that eats the last newline joins the next line, which is
@@ -136,6 +173,40 @@ def suggestion(diag: dict, src: Source, ranges) -> dict | None:
     if text == old or (new and not new.endswith("\n")) or "```" in new:
         return None
     return {"start_line": first, "line": last, "text": new}
+
+
+def hunks(reps: list[dict], src: Source) -> list[tuple]:
+    """rewrite() of each run of reps on the same or adjacent lines."""
+    runs: list[list[dict]] = []
+    prev = 0
+    for r in reps:
+        line = src.line_col(r["Offset"])[0]
+        if runs and line <= prev + 1:
+            runs[-1].append(r)
+        else:
+            runs.append([r])
+        prev = src.line_col(max(r["Offset"] + r["Length"] - 1,
+                                r["Offset"]))[0]
+    return [rewrite(src, run) for run in runs]
+
+
+def shown_fixes(files: dict, relative, source) -> list[dict]:
+    """A fix no suggestion can hold, as hunks to show: whole lines before
+    and after. Nothing when a part of it is
+    outside the repository or it is larger than a comment should show: half
+    a fix would mislead."""
+    out, rows = [], 0
+    for path, reps in files.items():
+        rel = relative(path)
+        if not rel:
+            return []
+        for line, _, old, new in hunks(reps, source(path)):
+            if old == new:
+                continue
+            old, new = (t.decode(errors="replace") for t in (old, new))
+            rows += 1 + len(old.splitlines()) + len(new.splitlines())
+            out.append({"path": rel, "line": line, "old": old, "new": new})
+    return out if len(out) <= MAX_FIXES and rows <= MAX_ROWS else []
 
 
 def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
@@ -185,12 +256,18 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
             notes.append({"path": npath, "line": nline,
                           "message": note["Message"]})
         in_diff = bool(src) and in_ranges(line, ranges)
+        sug, fixes = None, []
+        files = by_file(fix_of(diag), source) if in_diff else None
+        if files:
+            sug = suggestion(path, line, [r for rs in files.values()
+                                          for r in rs], src, ranges)
+            fixes = [] if sug else shown_fixes(files, relative, source)
         out.append({
             "path": rel, "line": line, "column": col,
             "check": diag["DiagnosticName"],
             "level": diag.get("Level", "Warning").lower(),
             "message": msg["Message"], "notes": notes, "in_diff": in_diff,
-            "suggestion": suggestion(diag, src, ranges) if in_diff else None,
+            "suggestion": sug, "fixes": fixes,
         })
     return out
 

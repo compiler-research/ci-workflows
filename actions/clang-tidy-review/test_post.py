@@ -19,10 +19,17 @@ FILES = {"lib/a.cpp"}
 SHA = "a" * 40
 
 
-def finding(line, in_diff=True, suggestion=None, check="readability-x"):
+def finding(line, in_diff=True, suggestion=None, check="readability-x",
+            fixes=()):
     return {"path": "lib/a.cpp", "line": line, "column": 1, "check": check,
             "level": "warning", "message": f"msg {line}", "notes": [],
-            "in_diff": in_diff, "suggestion": suggestion}
+            "in_diff": in_diff, "suggestion": suggestion,
+            "fixes": list(fixes)}
+
+
+def hunk(line=1, old="int a;\n", new="#include <x>\nint a;\n",
+         path="lib/a.cpp"):
+    return {"path": path, "line": line, "old": old, "new": new}
 
 
 def review(*found, unchecked=()):
@@ -53,6 +60,11 @@ class TestComment(unittest.TestCase):
         self.assertIn("note: ` declared ` (`lib/b.h:9`)",
                       post.comment(f)["body"])
 
+    def test_a_fix_no_suggestion_holds_is_shown_as_a_diff(self):
+        body = post.comment(finding(4, fixes=[hunk()]))["body"]
+        self.assertIn("```diff\n@@ lib/a.cpp:1 @@\n-int a;\n"
+                      "+#include <x>\n+int a;\n```", body)
+
 
 class TestBudget(unittest.TestCase):
     def test_a_suggestion_that_does_not_fit_is_left_out(self):
@@ -65,6 +77,14 @@ class TestBudget(unittest.TestCase):
         c = post.comment(finding(4, suggestion={"start_line": 4, "line": 4,
                                                 "text": "int\u202e x;\n"}))
         self.assertNotIn("```suggestion", c["body"])
+
+    def test_a_fix_with_hidden_characters_is_left_out(self):
+        body = post.comment(finding(4, fixes=[hunk(new="int\u202e a;\n")]))
+        self.assertNotIn("```diff", body["body"])
+
+    def test_a_fix_too_long_to_read_is_left_out(self):
+        body = post.comment(finding(4, fixes=[hunk(new="x\n" * 40)]))
+        self.assertNotIn("```diff", body["body"])
 
     def test_the_summary_stays_under_githubs_limit(self):
         f = [dict(finding(n, False), message="\u4e00" * 2000)
@@ -131,7 +151,15 @@ class TestValidate(unittest.TestCase):
                                                     "line": 1, "text": "x\n"}),
                              finding(2, suggestion={"start_line": 2,
                                                     "line": 2, "text": ""}),
-                             finding(3, check="clang-analyzer-core.Null")))
+                             finding(3, check="clang-analyzer-core.Null"),
+                             finding(4, fixes=[hunk()])))
+
+    def test_accepts_a_review_from_before_fixes(self):
+        # The post job's pin can be newer than the review job's.
+        f = finding(1)
+        del f["fixes"]
+        post.validate(review(f))
+        self.assertNotIn("```diff", post.comment(f)["body"])
 
     def test_rejects_what_review_does_not_write(self):
         # The artifact comes from a run a fork controls.
@@ -142,7 +170,11 @@ class TestValidate(unittest.TestCase):
                            ("suggestion", {"start_line": 1, "line": 1,
                                            "text": "no newline"}),
                            ("suggestion", {"start_line": 2, "line": 1,
-                                           "text": "x\n"})]:
+                                           "text": "x\n"}),
+                           ("fixes", {"path": "lib/a.cpp"}),
+                           ("fixes", [hunk()] * 6),
+                           ("fixes", [hunk(line=0)]),
+                           ("fixes", [dict(hunk(), new=None)])]:
             bad = review(finding(1))
             bad["findings"][0][key] = value
             with self.assertRaises(SystemExit, msg=(key, value)):
@@ -159,10 +191,12 @@ class TestValidate(unittest.TestCase):
                                         "message": "m"}])
         r, skipped = post.validate(review(
             finding(1), dict(finding(3), path="/etc/passwd"), note,
+            finding(4, fixes=[hunk(path="../x.h")]),
             unchecked=["ok.cpp", "t/\u202ex.cpp"]))
         self.assertEqual([f["line"] for f in r["findings"]], [1])
         self.assertEqual(r["unchecked"], ["ok.cpp"])
-        self.assertEqual(skipped, ["/etc/passwd", "a/../b", "t/\u202ex.cpp"])
+        self.assertEqual(skipped, ["/etc/passwd", "a/../b", "../x.h",
+                                   "t/\u202ex.cpp"])
 
 
 class TestMain(unittest.TestCase):
