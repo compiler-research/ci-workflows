@@ -22,7 +22,10 @@ enforced here:
   name alone, for the modules clang-tidy documents. Artifact text is
   printed under stop-commands. Every body is built to stay under GitHub's
   limit.
-- Comments and reviews are deduplicated only against this token's bot's.
+- Comments and reviews are deduplicated only against this token's bot's,
+  and only the bot's comments are edited. github-actions[bot] is every
+  workflow's that posts with github.token, so a comment is taken for this
+  action's only by a first line exactly as it writes one.
 
 A fork can still put any finding it likes on its own pull request.
 
@@ -47,7 +50,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
-from gh_rest import BOT, GitHub, escape, hidden, inert  # noqa: E402
+from gh_rest import BOT, GitHub, code, escape, hidden, inert  # noqa: E402
 import status_comment  # noqa: E402
 
 MAX_REVIEW = 16 << 20
@@ -197,25 +200,57 @@ def comment(f: dict) -> dict:
     return c
 
 
+def legacy(f: dict) -> str:
+    """f's first line as post.py wrote it before heading(), to not post it
+    again."""
+    return (f"**clang-tidy** {f['level']} `[{f['check']}]`: "
+            f"{code(f['message'])}")
+
+
+def first_line(c: dict) -> str:
+    return (c.get("body") or "").split("\n", 1)[0]
+
+
+def placed(old: dict, c: dict, head: str) -> bool:
+    """Whether the bot's comment old is c's, to edit: in this form, with
+    c's first line, on c's lines, as a suggestion is placed by them."""
+    return (first_line(old) == head and type(old.get("id")) is int
+            and old.get("line") == c["line"]
+            and old.get("start_line") == c.get("start_line"))
+
+
 def plan(review: dict, files: set, existing: list[dict], max_comments: int):
     """The comments to post, the findings left for the summary, and counts.
 
-    A comment the bot already left at the same line with the same text is
-    not posted again: a re-run after a push that did not touch it would
-    otherwise repeat it.
+    A finding the bot already commented on is not posted again: a re-run
+    after a push that did not touch it would otherwise repeat it. The
+    comment is known by its path, its line and its first line, in this
+    form or legacy()'s, the line being the finding's or, for a suggestion,
+    the last one it rewrites. One in this form whose fix or notes changed
+    is edited in place, as counts["edits"] lists: (id, new body).
     """
-    have = {(c.get("path"), c.get("line"), c.get("body")) for c in existing
-            if (c.get("user") or {}).get("login") == BOT}
-    outside, wanted = [], []
+    have: dict = {}
+    for c in existing:
+        if (c.get("user") or {}).get("login") == BOT:
+            have.setdefault((c.get("path"), c.get("line"), first_line(c)), c)
+    outside, wanted, new, edits = [], [], [], []
     for f in review["findings"]:
-        if f["in_diff"] and f["path"] in files:
-            wanted.append(comment(f))
-        else:
+        if not (f["in_diff"] and f["path"] in files):
             outside.append(f)
-    new = [c for c in wanted if (c["path"], c["line"], c["body"]) not in have]
+            continue
+        c = comment(f)
+        wanted.append(c)
+        old = next((have[k] for k in [(c["path"], n, h)
+                                      for h in (heading(f), legacy(f))
+                                      for n in (c["line"], f["line"])]
+                    if k in have), None)
+        if old is None:
+            new.append(c)
+        elif placed(old, c, heading(f)) and old.get("body") != c["body"]:
+            edits.append((old["id"], c["body"]))
     return new[:max_comments], outside, {
         "total": len(wanted), "duplicate": len(wanted) - len(new),
-        "dropped": max(len(new) - max_comments, 0)}
+        "dropped": max(len(new) - max_comments, 0), "edits": edits}
 
 
 def listed(text: str, items: list[str]) -> str:
@@ -428,6 +463,15 @@ def main(argv=None) -> int:
                         raise
                     print("::warning title=clang-tidy-review::not posting: "
                           "GitHub refused the summary too")
+    # Edits are writes too, under the same secondary rate limit.
+    for cid, new in counts["edits"][:a.max_comments]:
+        try:
+            gh.call("PATCH", f"pulls/comments/{cid}", {"body": new})
+        except OSError as e:  # HTTPError, URLError, a timeout
+            # Deleted or outdated since it was read: the next run posts;
+            # the status note is still worth making.
+            print("::warning title=clang-tidy-review::could not update "
+                  f"comment {cid} ({getattr(e, 'code', type(e).__name__)})")
     token = secrets.token_hex(16)
     print(f"::stop-commands::{token}\n{text}\n::{token}::")
     if env.get("GITHUB_STEP_SUMMARY"):

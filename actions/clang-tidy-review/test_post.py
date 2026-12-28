@@ -229,6 +229,52 @@ class TestPlan(unittest.TestCase):
         self.assertEqual([c["line"] for c in again], [2, 3])
         self.assertEqual(counts["duplicate"], 1)
 
+    def test_a_comment_in_an_earlier_form_is_not_repeated(self):
+        f = dict(finding(1), notes=[{"path": "", "line": 0, "message": "n"}])
+        for first in ["**clang-tidy** warning `[readability-x]`: ` msg 1 `",
+                      # ZedThree/clang-tidy-review's
+                      "warning: msg 1 [[readability-x](https://clang.llvm."
+                      "org/extra/clang-tidy/checks/readability/x.html)]"]:
+            old = {"path": "lib/a.cpp", "line": 1,
+                   "body": first + "\n\nnote: ` n `"}
+            again, _, counts = post.plan(review(f, finding(2)), FILES,
+                                         [posted(old)], 10)
+            self.assertEqual([c["line"] for c in again], [2], first)
+            again, _, _ = post.plan(review(f), FILES,
+                                    [posted(dict(old, line=2))], 10)
+            self.assertEqual([c["line"] for c in again], [1], first)
+
+    def test_a_suggestion_moving_the_line_is_still_known(self):
+        # Posted before the suggestion was widened: on the finding's line.
+        f = finding(1, suggestion={"start_line": 1, "line": 3,
+                                   "text": "x\n"})
+        old = {"path": "lib/a.cpp", "line": 1, "body": post.legacy(f)}
+        again, _, _ = post.plan(review(f), FILES, [posted(old)], 10)
+        self.assertEqual(again, [])
+
+    def test_a_comment_whose_notes_changed_is_edited_not_posted(self):
+        f = finding(1)
+        [c], _, _ = post.plan(review(f), FILES, [], 10)
+        f["notes"] = [{"path": "", "line": 0, "message": "new note"}]
+        again, _, counts = post.plan(review(f), FILES,
+                                     [posted(dict(c, id=5))], 10)
+        self.assertEqual(again, [])
+        self.assertEqual(counts["edits"], [(5, post.comment(f)["body"])])
+
+    def test_only_a_comment_in_this_form_and_place_is_edited(self):
+        # The old form, or a comment at another line, is not this one's
+        # to rewrite: a suggestion is placed by its lines.
+        f = finding(1, suggestion={"start_line": 1, "line": 2,
+                                   "text": "x\n"})
+        [c], _, _ = post.plan(review(f), FILES, [], 10)
+        f["suggestion"]["text"] = "y\n"
+        for old in [dict(c, body="**clang-tidy** warning `[readability-x]`:"
+                                 " ` msg 1 `"),
+                    dict(c, start_line=None), dict(c, line=1)]:
+            again, _, counts = post.plan(review(f), FILES,
+                                         [posted(dict(old, id=5))], 10)
+            self.assertEqual((again, counts["edits"]), ([], []), old)
+
     def test_capped_at_max_comments(self):
         comments, _, counts = post.plan(review(*map(finding, range(1, 6))),
                                         FILES, [], 2)
@@ -324,6 +370,8 @@ class TestMain(unittest.TestCase):
         self.head = {"repo": {"full_name": "fork/r"}, "ref": "feature",
                      "sha": SHA}
         self.reviews, self.posts, self.refuse = [], [], False
+        self.comments, self.patches = [], []
+        self.refuse_patch = None
         env = {"RUN_EVENT": "pull_request", "HEAD_REPO": "fork/r",
                "HEAD_BRANCH": "feature", "HEAD_SHA": SHA,
                "GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}
@@ -338,6 +386,11 @@ class TestMain(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
 
     def call(self, method, path, body=None):
+        if method == "PATCH":
+            self.patches.append((path, body))
+            if isinstance(self.refuse_patch, Exception):
+                raise self.refuse_patch
+            return {}
         if method == "POST":
             self.posts.append(body)
             if self.refuse == "all" or self.refuse and body["comments"]:
@@ -348,16 +401,85 @@ class TestMain(unittest.TestCase):
         path = path.split("?")[0]
         return {"pulls/7": {"head": self.head},
                 "pulls/7/files": [{"filename": "lib/a.cpp"}],
-                "pulls/7/comments": [],
+                "pulls/7/comments": self.comments,
                 "pulls/7/reviews": self.reviews}[path]
 
-    def main(self, r):
+    def main(self, r, *args):
         path = Path(self.dir.name) / "review.json"
         path.write_text(json.dumps(r))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = post.main(["--review", str(path)])
+            code = post.main(["--review", str(path), *args])
         return code, out.getvalue()
+
+    def test_a_changed_fix_edits_the_bots_comment(self):
+        f = finding(1, suggestion={"start_line": 1, "line": 1,
+                                   "text": "a\n"})
+        [c], _, _ = post.plan(review(f), FILES, [], 10)
+        self.comments = [posted(dict(c, id=11))]
+        f["suggestion"]["text"] = "b\n"
+        self.main(review(f))
+        self.assertEqual(self.posts, [])
+        [(path, body)] = self.patches
+        self.assertEqual(path, "pulls/comments/11")
+        self.assertIn("```suggestion\nb\n```", body["body"])
+
+    def edited(self, n):
+        """n findings whose comments the bot posted, each fix since changed;
+        the review to post now."""
+        found = [finding(i, check=f"readability-{i}",
+                         suggestion={"start_line": i, "line": i,
+                                     "text": "a\n"})
+                 for i in range(1, n + 1)]
+        posted_ = post.plan(review(*found), FILES, [], 10)[0]
+        self.comments = [posted(dict(c, id=10 + i))
+                         for i, c in enumerate(posted_)]
+        for f in found:
+            f["suggestion"]["text"] = "b\n"
+        return review(*found)
+
+    def test_edits_are_capped_at_max_comments(self):
+        # GitHub's secondary rate limit counts writes, edits too.
+        self.main(self.edited(3), "--max-comments", "2")
+        self.assertEqual([p for p, _ in self.patches],
+                         ["pulls/comments/10", "pulls/comments/11"])
+
+    def test_a_refused_edit_is_a_warning_and_the_status_still_noted(self):
+        for error in [urllib.error.HTTPError("u", 404, "Not Found", {},
+                                             io.BytesIO(b"")),
+                      urllib.error.URLError("timed out"), TimeoutError()]:
+            self.patches, self.refuse_patch = [], error
+            r = self.edited(2)
+            notes = []
+            code, out = self.status(r, lambda gh, pr, change: notes.append(1))
+            self.assertEqual((code, len(self.patches), notes), (0, 2, [1]),
+                             error)
+            self.assertIn("could not update comment 10", out)
+
+    def test_an_outdated_comment_is_not_edited(self):
+        f = finding(1, suggestion={"start_line": 1, "line": 1,
+                                   "text": "a\n"})
+        [c], _, _ = post.plan(review(f), FILES, [], 10)
+        f["suggestion"]["text"] = "b\n"
+        again, _, counts = post.plan(
+            review(f), FILES, [posted(dict(c, id=5, line=None))], 10)
+        self.assertEqual((len(again), counts["edits"]), (1, []))
+
+    def test_an_unchanged_comment_is_left_alone(self):
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [posted(dict(c, id=11))]
+        self.main(review(finding(1)))
+        self.assertEqual((self.posts, self.patches), ([], []))
+
+    def test_another_users_comment_is_never_edited(self):
+        f = finding(1, suggestion={"start_line": 1, "line": 1,
+                                   "text": "a\n"})
+        [c], _, _ = post.plan(review(f), FILES, [], 10)
+        self.comments = [posted(dict(c, id=11), login="someone")]
+        f["suggestion"]["text"] = "b\n"
+        self.main(review(f))
+        self.assertEqual(self.patches, [])
+        self.assertEqual(len(self.posts[0]["comments"]), 1)
 
     def test_posts_under_stop_commands(self):
         code, out = self.main(review(finding(1)))
