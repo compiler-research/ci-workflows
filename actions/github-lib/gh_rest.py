@@ -57,6 +57,50 @@ def code(text: str) -> str:
     return f"{fence} {text} {fence}"
 
 
+# GitHub links a mention, a reference, an emoji shortcode or a URL only
+# within one run of text, and an HTML comment ends the run without showing:
+# @<!-- -->user is not a mention. A backslash or an entity does not stop
+# any of them, as GitHub's /markdown answers.
+SPLIT = "<!-- -->"
+# What Markdown or HTML reads as markup, escaped with a backslash; $, which
+# GitHub reads as math whatever escapes or splits it, goes in a code span.
+MARKUP = re.compile(r"([\\`*_\[\]<>!|~&])")
+MATH = re.compile(r"\$+")
+# Where to split: after @ and #, after the colon of a URL scheme or an
+# emoji shortcode, after www, after the dash of GH-1 and of a reference a
+# repository configures, like JIRA-12; and every six characters of a run of
+# hex digits long enough to be a commit: seven with a digit and a letter,
+# twelve of digits or letters alone, so "1234567" and "effaced" stay.
+LINK = re.compile(r"[@#]|(?<=[A-Za-z0-9]):(?=//)|:(?=[\w+-]+:)"
+                  r"|(?i:www)(?=\.)|(?<![A-Za-z0-9])[A-Za-z]+-(?=\d)")
+HEX = re.compile(r"(?<![0-9A-Za-z])(?:(?=[0-9a-fA-F]*[0-9])"
+                 r"(?=[0-9a-fA-F]*[a-fA-F])[0-9a-fA-F]{7,}"
+                 r"|[0-9a-fA-F]{12,})(?![0-9A-Za-z])")
+# A block a line could start: a list item, a heading, a setext underline.
+LEAD = re.compile(r"^(?:(?=[-+=#])|\d+(?=[.)]))")
+
+
+def inert(text: str) -> str:
+    """text as Markdown that shows it as it is, on one line: it cannot
+    mention, reference, link, format or reorder. At most about MAX_TEXT
+    characters of it."""
+    text = "".join(c for c in " ".join(text.split()) if not hidden(c))
+    cut = len(text) > MAX_TEXT
+    text = text[:MAX_TEXT]
+    text = MARKUP.sub(r"\\\1", text)
+    text = LEAD.sub(lambda m: m[0] + "\\", text)
+    text = HEX.sub(lambda m: SPLIT.join(m[0][i:i + 6]
+                                        for i in range(0, len(m[0]), 6)),
+                   text)
+    text = LINK.sub(lambda m: m[0] + SPLIT, text)
+    # Last: a code span's backticks are not to be escaped, and the splits
+    # keep them from joining an escaped one's; none first on the line,
+    # which would make it an HTML block.
+    text = MATH.sub(lambda m: SPLIT * bool(m.start()) + f"`{m[0]}`{SPLIT}",
+                    text)
+    return text + "…" * cut
+
+
 def escape(text: str) -> str:
     """text as a workflow command's message."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
