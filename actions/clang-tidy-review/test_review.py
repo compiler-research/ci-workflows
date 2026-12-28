@@ -251,6 +251,13 @@ class TestMain(unittest.TestCase):
         self.assertIn('"lines":[[2,2]]',
                       (self.out / "fixes" / "0.args").read_text())
 
+    def test_the_findings_go_to_the_step_summary(self):
+        summary = self.dir / "summary.md"
+        os.environ["GITHUB_STEP_SUMMARY"] = str(summary)
+        self.addCleanup(os.environ.pop, "GITHUB_STEP_SUMMARY")
+        self.main()
+        self.assertIn("### clang-tidy: 0 findings", summary.read_text())
+
     def test_head_is_not_the_pull_requests(self):
         with self.assertRaisesRegex(SystemExit, "not the pull request's"):
             self.main(head_sha=self.base)
@@ -273,6 +280,37 @@ class TestMain(unittest.TestCase):
 
     def test_a_malformed_clang_tidy_fails(self):
         self.assertEqual(self.main("badconfig"), 1)
+
+
+class TestListing(unittest.TestCase):
+    def finding(self, message="m", notes=()):
+        return {"path": "a.cpp", "line": 2, "column": 3, "level": "warning",
+                "check": "x-y", "message": message, "notes": list(notes),
+                "in_diff": True}
+
+    def test_every_finding_as_clang_tidy_prints_it(self):
+        text = review.listing([
+            self.finding(notes=[{"path": "b.h", "line": 9, "message": "n"},
+                                {"path": "", "line": 0, "message": "o"}]),
+            dict(self.finding(), in_diff=False)])
+        self.assertEqual(
+            text, "### clang-tidy: 2 findings, 1 on changed lines\n\n"
+            "```text\na.cpp:2:3: warning: m [x-y]\n  b.h:9: note: n\n"
+            "  note: o\na.cpp:2:3: warning: m [x-y] (not a changed line)\n"
+            "```\n")
+
+    def test_one_row_per_finding_and_note(self):
+        self.assertIn("\na.cpp:2:3: warning: a b [x-y]\n",
+                      review.listing([self.finding("a\nb")]))
+
+    def test_no_backtick_run_closes_the_block(self):
+        text = review.listing([self.finding("a ```` b\n```")])
+        self.assertTrue(text.split("\n")[2] == "`````text", text)
+
+    def test_a_listing_too_long_for_a_step_summary_is_cut(self):
+        text = review.listing([self.finding("x" * 1000)] * 2000)
+        self.assertLessEqual(len(text.encode()), review.MAX_LISTING)
+        self.assertIn("… cut: the log has the rest", text)
 
 
 class TestSuggestion(FileCase):

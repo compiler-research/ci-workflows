@@ -16,9 +16,9 @@ with inline comments.
    whichever unit includes it. A nested `.clang-tidy` that lists only
    negations needs `InheritParentConfig: true`, or it enables nothing.
 3. Writes `review.json` and the `--export-fixes` files to the artifact
-   `clang-tidy-review`. The job fails instead when clang-tidy crashed, a
-   changed file could not be parsed, or the `.clang-tidy` that applies to
-   it could not be read.
+   `clang-tidy-review`, and every finding to the job's summary. The job
+   fails instead when clang-tidy crashed, a changed file could not be
+   parsed, or the `.clang-tidy` that applies to it could not be read.
 4. In a separate `workflow_run` job, `post` checks that the triggering run
    was a pull request's and that the pull request the artifact names comes
    from the repository, branch and commit that run built, and posts one
@@ -30,9 +30,11 @@ with inline comments.
    of the line: as a suggestion when it rewrites only changed lines near the
    finding, else as a diff to read. Comments it posted before are not
    repeated; one whose fix, notes or repeats changed is edited in place.
-   Findings outside the changed lines and files with no checks enabled are
-   listed in the review's summary, which is posted on its own when there is
-   no new comment and it differs from the last one. If GitHub refuses the
+   Findings outside the changed lines, the lines of repeats folded into a
+   comment posted before and files with no checks enabled are listed in the
+   review's summary, which links the review run, whose summary lists every
+   finding; it is posted on its own when there is no new comment and it
+   differs from the last one but for that link. If GitHub refuses the
    review, `post` logs why and posts the summary alone.
 
 The split makes a fork's pull request reviewable: the job that runs its code

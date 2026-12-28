@@ -2,9 +2,10 @@ name: 'clang-tidy review'
 description: >-
   Run clang-tidy on the lines a pull request changes and upload the findings
   as the artifact clang-tidy-review, for actions/clang-tidy-review/post to
-  turn into a review from a workflow_run job. Runs on the runner with the
-  clang-tidy setup-clang-tidy installed. Fails when clang-tidy crashed, a
-  changed file could not be parsed or its .clang-tidy could not be read. See
+  turn into a review from a workflow_run job, and list them all in the
+  job's summary. Runs on the runner with the clang-tidy setup-clang-tidy
+  installed. Fails when clang-tidy crashed, a changed file could not be
+  parsed or its .clang-tidy could not be read. See
   docs/clang-tidy-review.md.
 
 inputs:

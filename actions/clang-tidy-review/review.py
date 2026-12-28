@@ -301,6 +301,36 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
     return out
 
 
+MAX_LISTING = 900 << 10  # GitHub shows a step summary up to 1 MiB
+
+
+def listing(found: list[dict]) -> str:
+    """Every finding as clang-tidy prints it, for the job's step summary:
+    the one place that has them all, as post.py comments on few."""
+    n = sum(f["in_diff"] for f in found)
+    rows = []
+    for f in found:
+        rows.append(f"{f['path']}:{f['line']}:{f['column']}: {f['level']}: "
+                    f"{f['message']} [{f['check']}]"
+                    + " (not a changed line)" * (not f["in_diff"]))
+        rows += [f"  {x['path']}:{x['line']}: note: {x['message']}"
+                 if x["path"] else f"  note: {x['message']}"
+                 for x in f["notes"]]
+    rows = [" ".join(r.split("\n")) for r in rows]
+    body = "\n".join(rows)
+    fence = "`" * max([3, *(len(r) + 1 for r in re.findall("`+", body))])
+    head = (f"### clang-tidy: {len(found)} finding{'s' * (len(found) != 1)}"
+            f", {n} on changed lines\n\n{fence}text\n")
+    cut = "… cut: the log has the rest\n"
+    room = MAX_LISTING - len((head + fence + "\n" + cut).encode())
+    if len(body.encode()) + 1 > room:
+        body = body.encode()[:room - 1].decode(errors="ignore")
+        body = body[:body.rfind("\n") + 1] + cut
+    else:
+        body += "\n"
+    return head + body + fence + "\n"
+
+
 def load_fixes(path: Path) -> list[dict]:
     """Diagnostics from an --export-fixes file, their paths made absolute."""
     if not path.exists():
@@ -476,6 +506,9 @@ def main(argv=None) -> int:
               "clang_tidy": m[1] if m else "unknown", "files": len(files),
               "findings": found, "unchecked": sorted(unchecked)}
     (out / "review.json").write_text(json.dumps(review, indent=1))
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+            fh.write(listing(found))
     n = sum(d["in_diff"] for d in found)
     print(f"{n} findings on changed lines, {len(found) - n} elsewhere, "
           f"{len(unchecked)} files with no checks, {len(failed)} failed")

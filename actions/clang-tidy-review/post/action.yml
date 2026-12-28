@@ -36,6 +36,7 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         RUN_EVENT: ${{ github.event.workflow_run.event }}
+        RUN_ID: ${{ github.event.workflow_run.id }}
         HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
         HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}

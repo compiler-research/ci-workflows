@@ -34,9 +34,9 @@ ci-status.yml keeps on the pull request (docs/ci-status.md), if there is
 one, when it differs from the last one there.
 
 Usage: post.py --review review.json [--max-comments N] [--status]
-Reads GITHUB_TOKEN and GITHUB_REPOSITORY, and the triggering run's
-RUN_EVENT, HEAD_SHA, HEAD_REPO and HEAD_BRANCH; writes the summary to
-GITHUB_STEP_SUMMARY.
+Reads GITHUB_TOKEN, GITHUB_REPOSITORY and GITHUB_SERVER_URL, and the
+triggering run's RUN_EVENT, RUN_ID, HEAD_SHA, HEAD_REPO and HEAD_BRANCH;
+writes the summary to GITHUB_STEP_SUMMARY.
 """
 
 import argparse
@@ -180,6 +180,15 @@ def notes(f: dict, room: int) -> str:
     return text + end
 
 
+def at(lines: list[int]) -> str:
+    """"lines 5, 9 and 12", the first MAX_REPEATS of them."""
+    shown = [str(n) for n in lines[:MAX_REPEATS]]
+    more = len(lines) - len(shown)
+    last = f" and {more} more" if more else " and " + shown.pop() \
+        if len(shown) > 1 else ""
+    return f"line{'s' * (len(lines) > 1)} {', '.join(shown)}{last}"
+
+
 def repeated(f: dict, repeats: list[dict]) -> str:
     """Where else in its file f's check fires: the lines, or with what each
     says and whether it has a fix, when that differs from f."""
@@ -189,12 +198,7 @@ def repeated(f: dict, repeats: list[dict]) -> str:
     shape = QUOTED.sub("", f["message"])
     if all(QUOTED.sub("", r["message"]) == shape and not r["suggestion"]
            and not r.get("fixes") for r in repeats):
-        lines = [str(r["line"]) for r in repeats[:MAX_REPEATS]]
-        more = len(repeats) - len(lines)
-        last = f" and {more} more" if more else " and " + lines.pop() \
-            if len(lines) > 1 else ""
-        return (f"{head}, also at line{'s' * (len(repeats) > 1)} "
-                f"{', '.join(lines)}{last}.")
+        return f"{head}, also at {at([r['line'] for r in repeats])}."
     items = []
     for r in repeats[:MAX_REPEATS]:
         item = f"- line {r['line']}"
@@ -266,7 +270,7 @@ def plan(review: dict, files: set, existing: list[dict], max_comments: int):
     """
     mine = [c for c in existing if c.get("line") is not None
             and (c.get("user") or {}).get("login") == BOT]
-    outside, groups, new, edits = [], {}, [], []
+    outside, groups, new, edits, folded = [], {}, [], [], []
     for f in review["findings"]:
         if f["in_diff"] and f["path"] in files:
             groups.setdefault((f["path"], f["check"]), []).append(f)
@@ -302,9 +306,12 @@ def plan(review: dict, files: set, existing: list[dict], max_comments: int):
                 break
         if found and found[0].get("body") != found[1]["body"]:
             edits.append((found[0]["id"], found[1]["body"]))
+        if repeats and not found:
+            folded.append((f["path"], f["check"],
+                           [g["line"] for g in members]))
     return new[:max_comments], outside, {
         "total": sum(map(len, groups.values())), "comments": len(groups),
-        "duplicate": len(groups) - len(new), "edits": edits,
+        "duplicate": len(groups) - len(new), "folded": folded, "edits": edits,
         "dropped": max(len(new) - max_comments, 0)}
 
 
@@ -318,8 +325,31 @@ def listed(text: str, items: list[str]) -> str:
     return text
 
 
+RUN_ID = re.compile(r"[0-9]{1,20}")
+REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
+SERVER = re.compile(r"https://[\w.-]+(?::[0-9]+)?", re.ASCII)
+RUN = re.compile(r"\]\(https://[^)\s]*/actions/runs/[0-9]+\)")
+
+
+def run_link(env) -> str:
+    """The review run's page, whose summary lists every finding: built from
+    what the runner says, the repository and the triggering run's id."""
+    url = (env.get("GITHUB_SERVER_URL") or "https://github.com",
+           env.get("GITHUB_REPOSITORY", ""), env.get("RUN_ID", ""))
+    if not (SERVER.fullmatch(url[0]) and REPO.fullmatch(url[1])
+            and RUN_ID.fullmatch(url[2])):
+        return ""
+    return f"{url[0]}/{url[1]}/actions/runs/{url[2]}"
+
+
+def unlinked(text: str) -> str:
+    """A summary without its run's link, which every run has its own of: a
+    summary otherwise the same as the last says nothing new."""
+    return RUN.sub("]()", text)
+
+
 def summary(review: dict, outside: list, counts: dict, posted: int,
-            skipped: int = 0) -> str:
+            skipped: int = 0, link: str = "") -> str:
     total = counts["total"]
     head = (f"clang-tidy {review['clang_tidy']} on {review['files']} "
             "changed files")
@@ -336,14 +366,21 @@ def summary(review: dict, outside: list, counts: dict, posted: int,
         if counts["duplicate"]:
             text += f", {counts['duplicate']} already posted"
         if counts["dropped"]:
-            text += (f", {counts['dropped']} more not posted (max-comments); "
-                     "the review job's log has every one")
-        text += "."
+            text += f", {counts['dropped']} more not posted (max-comments)"
+        text += (f"; every finding is in [the review job's summary]({link})."
+                 if link else
+                 "; the review job's log has every one." if counts["dropped"]
+                 else ".")
     if outside:
         text += (f"\n\n{len(outside)} more outside the changed lines, "
                  "reported by the files this change touches:\n")
         text = listed(text, [f"`{f['path']}:{f['line']}` {heading(f)}"
                              for f in outside])
+    if counts.get("folded"):
+        text += ("\n\nFolded into a comment posted before, which may not "
+                 "name them:")
+        text = listed(text, [f"`{path}` {check(name)} at {at(lines)}"
+                             for path, name, lines in counts["folded"]])
     if review["unchecked"]:
         text += ("\n\nNot analysed, as the .clang-tidy that applies enables "
                  "no checks:\n")
@@ -487,13 +524,16 @@ def main(argv=None) -> int:
     comments, outside, counts = plan(review, files,
                                      gh.all(f"pulls/{pr}/comments"),
                                      a.max_comments)
-    text = summary(review, outside, counts, len(comments), len(skipped))
+    link = run_link(env)
+    text = summary(review, outside, counts, len(comments), len(skipped),
+                   link)
     # Without new comments the summary alone is worth a review when it
     # says something the bot's last one did not.
     post = bool(comments)
-    if not comments and (outside or review["unchecked"] or skipped):
+    if not comments and (outside or review["unchecked"] or skipped
+                         or counts["folded"]):
         post = not any((r.get("user") or {}).get("login") == BOT
-                       and r.get("body") == text
+                       and unlinked(r.get("body") or "") == unlinked(text)
                        for r in gh.all(f"pulls/{pr}/reviews"))
     if post:
         body = {"commit_id": run[2], "event": "COMMENT", "body": text,
@@ -509,11 +549,12 @@ def main(argv=None) -> int:
             if not comments:
                 raise
             # One comment GitHub cannot place fails the whole review.
-            text = summary(review, outside, counts, 0, len(skipped)) + (
+            text = summary(review, outside, counts, 0, len(skipped),
+                           link) + (
                 "\n\nGitHub refused the inline comments; the review job's "
                 "log has every finding.")
             if not any((r.get("user") or {}).get("login") == BOT
-                       and r.get("body") == text
+                       and unlinked(r.get("body") or "") == unlinked(text)
                        for r in gh.all(f"pulls/{pr}/reviews")):
                 try:
                     gh.call("POST", f"pulls/{pr}/reviews",

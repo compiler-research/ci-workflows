@@ -28,6 +28,11 @@ def finding(line, in_diff=True, suggestion=None, check="readability-x",
             "fixes": list(fixes)}
 
 
+# A comment as post.py wrote it before the old action's form: not edited.
+OLD = {"id": 3, "path": "lib/a.cpp", "line": 1,
+       "body": "**clang-tidy** warning `[readability-x]`: ` msg 1 `"}
+
+
 def apart(line, **kw):
     """A finding of a check of its own: repeats of one are one comment."""
     return finding(line, check=f"readability-{line}", **kw)
@@ -443,6 +448,51 @@ class TestSummary(unittest.TestCase):
         comments, outside, counts = post.plan(r, FILES, [], 1)
         return post.summary(r, outside, counts, len(comments))
 
+    def test_links_the_run_that_lists_every_finding(self):
+        r = review(*(finding(n, check=f"readability-{n}")
+                     for n in range(1, 4)))
+        comments, outside, counts = post.plan(r, FILES, [], 1)
+        url = "https://github.com/o/r/actions/runs/123"
+        text = post.summary(r, outside, counts, 1, link=url)
+        self.assertIn("2 more not posted (max-comments); every finding is "
+                      f"in [the review job's summary]({url}).", text)
+
+    def test_the_link_is_built_from_validated_values_only(self):
+        self.assertEqual(post.run_link({"GITHUB_REPOSITORY": "o/r",
+                                        "RUN_ID": "123"}),
+                         "https://github.com/o/r/actions/runs/123")
+        for env in [{"GITHUB_REPOSITORY": "o/r", "RUN_ID": "1)x"},
+                    {"GITHUB_REPOSITORY": "o/r](x", "RUN_ID": "1"},
+                    {"GITHUB_REPOSITORY": "o/r", "RUN_ID": "1",
+                     "GITHUB_SERVER_URL": "javascript:x"},
+                    {"GITHUB_REPOSITORY": "o/r"}]:
+            self.assertEqual(post.run_link(env), "", env)
+
+    def test_lists_the_repeats_a_comment_posted_before_may_not_name(self):
+        # One in the old form, which is not edited.
+        c = dict(OLD, line=3)
+        r = review(*map(finding, (1, 3, 5)), apart(7))
+        comments, outside, counts = post.plan(r, FILES, [posted(c)], 10)
+        self.assertEqual([c["line"] for c in comments], [7])
+        text = post.summary(r, outside, counts, 1)
+        self.assertIn("\n\nFolded into a comment posted before, which may "
+                      "not name them:\n- `lib/a.cpp` [[readability-x]("
+                      "https://clang.llvm.org/extra/clang-tidy/checks/"
+                      "readability/x.html)] at lines 1, 3 and 5", text)
+
+    def test_the_repeats_listed_are_cut(self):
+        r = review(*map(finding, range(1, 31)))
+        _, outside, counts = post.plan(r, FILES, [posted(OLD)], 10)
+        self.assertIn("at lines " + ", ".join(map(str, range(1, 21)))
+                      + " and 10 more", post.summary(r, outside, counts, 0))
+
+    def test_an_edited_comment_names_its_repeats_itself(self):
+        [c], _, _ = post.plan(review(finding(3)), FILES, [], 10)
+        r = review(finding(3), finding(5))
+        _, outside, counts = post.plan(r, FILES, [posted(dict(c, id=4))], 10)
+        self.assertEqual(len(counts["edits"]), 1)
+        self.assertNotIn("Folded into", post.summary(r, outside, counts, 0))
+
     def test_says_how_many_comments_the_findings_fold_into(self):
         r = review(*map(finding, range(1, 4)))
         comments, outside, counts = post.plan(r, FILES, [], 10)
@@ -679,6 +729,24 @@ class TestMain(unittest.TestCase):
                          "body": self.posts[0]["body"]}]
         self.main(review(finding(1, False)))
         self.assertEqual(len(self.posts), 1)
+
+    def test_new_repeats_alone_are_worth_a_summary(self):
+        self.comments = [posted(dict(OLD, line=3))]
+        self.main(review(finding(3), finding(5)))
+        self.assertIn("lines 3 and 5", self.posts[0]["body"])
+
+    def test_a_summary_that_differs_only_in_its_run_is_posted_once(self):
+        # Every run has an id of its own, and the summary links it.
+        r = review(finding(1), finding(2, False))
+        [c], _, _ = post.plan(r, FILES, [], 10)
+        self.comments = [posted(c)]
+        for run_id in ("111", "222"):
+            with mock.patch.dict(os.environ, {"RUN_ID": run_id}):
+                self.main(r)
+            self.reviews = [{"user": {"login": post.BOT},
+                             "body": p["body"]} for p in self.posts]
+        self.assertEqual(len(self.posts), 1)
+        self.assertIn("/actions/runs/111)", self.posts[0]["body"])
 
     def test_a_refused_review_is_posted_again_without_comments(self):
         self.refuse = True
