@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -25,6 +26,11 @@ def finding(line, in_diff=True, suggestion=None, check="readability-x",
             "level": "warning", "message": f"msg {line}", "notes": [],
             "in_diff": in_diff, "suggestion": suggestion,
             "fixes": list(fixes)}
+
+
+def apart(line, **kw):
+    """A finding of a check of its own: repeats of one are one comment."""
+    return finding(line, check=f"readability-{line}", **kw)
 
 
 def hunk(line=1, old="int a;\n", new="#include <x>\nint a;\n",
@@ -221,9 +227,9 @@ class TestPlan(unittest.TestCase):
         self.assertEqual((comments, len(outside)), ([], 1))
 
     def test_a_comment_the_bot_posted_is_not_repeated(self):
-        first, _, _ = post.plan(review(finding(1), finding(2)), FILES, [], 10)
+        first, _, _ = post.plan(review(apart(1), apart(2)), FILES, [], 10)
         again, _, counts = post.plan(
-            review(finding(1), finding(2), finding(3)), FILES,
+            review(apart(1), apart(2), apart(3)), FILES,
             [posted(first[0]), posted(first[1], login="someone")], 10)
         # Only the bot's own count: anyone can post a look-alike.
         self.assertEqual([c["line"] for c in again], [2, 3])
@@ -237,20 +243,115 @@ class TestPlan(unittest.TestCase):
                       "org/extra/clang-tidy/checks/readability/x.html)]"]:
             old = {"path": "lib/a.cpp", "line": 1,
                    "body": first + "\n\nnote: ` n `"}
-            again, _, counts = post.plan(review(f, finding(2)), FILES,
+            again, _, counts = post.plan(review(f, apart(2)), FILES,
                                          [posted(old)], 10)
             self.assertEqual([c["line"] for c in again], [2], first)
-            again, _, _ = post.plan(review(f), FILES,
-                                    [posted(dict(old, line=2))], 10)
-            self.assertEqual([c["line"] for c in again], [1], first)
+            # Outdated, or on another file: not this one.
+            for other in [dict(old, line=None), dict(old, path="lib/b.cpp")]:
+                again, _, _ = post.plan(review(f), FILES, [posted(other)],
+                                        10)
+                self.assertEqual([c["line"] for c in again], [1], first)
+
+    def test_a_message_cannot_pass_for_another_checks_comment(self):
+        # The old form's message is the fork's text; only what follows the
+        # level names the check.
+        old = {"path": "lib/a.cpp", "line": 1,
+               "body": "**clang-tidy** warning `[readability-y]`: `` see "
+                       "**clang-tidy** warning `[readability-x]`: here ``"}
+        again, _, _ = post.plan(review(finding(1)), FILES, [posted(old)], 10)
+        self.assertEqual([c["line"] for c in again], [1])
+        old["body"] = "**clang-tidy** error `[readability-x]`: ` other `"
+        again, _, _ = post.plan(review(finding(1)), FILES, [posted(old)], 10)
+        self.assertEqual(again, [])
 
     def test_a_suggestion_moving_the_line_is_still_known(self):
         # Posted before the suggestion was widened: on the finding's line.
         f = finding(1, suggestion={"start_line": 1, "line": 3,
                                    "text": "x\n"})
-        old = {"path": "lib/a.cpp", "line": 1, "body": post.legacy(f)}
+        old = {"path": "lib/a.cpp", "line": 1,
+               "body": "**clang-tidy** warning `[readability-x]`: ` msg 1 `"}
         again, _, _ = post.plan(review(f), FILES, [posted(old)], 10)
         self.assertEqual(again, [])
+
+    def test_repeats_of_a_check_in_a_file_are_one_comment(self):
+        found = [dict(finding(n), message="use 'x'") for n in (3, 5, 9)] + [
+            finding(4, check="readability-y"),
+            dict(finding(7), path="lib/b.cpp")]
+        comments, _, counts = post.plan(review(*found),
+                                        FILES | {"lib/b.cpp"}, [], 2)
+        self.assertEqual([(c["path"], c["line"]) for c in comments],
+                         [("lib/a.cpp", 3), ("lib/a.cpp", 4)])
+        self.assertTrue(comments[0]["body"].endswith(
+            "\n\n×3 in this file, also at lines 5 and 9."))
+        self.assertNotIn("×", comments[1]["body"])
+        self.assertEqual((counts["total"], counts["comments"],
+                          counts["dropped"]), (5, 3, 1))
+
+    def test_a_repeat_says_its_own_message_and_fix(self):
+        # misc-include-cleaner names a different header in each.
+        found = [dict(finding(n), message=m, suggestion=s) for n, m, s in [
+            (2, 'no header providing "A" is directly included', None),
+            (5, 'no header providing "B" is directly included',
+             {"start_line": 5, "line": 5, "text": "x\n"}),
+            (8, "use 'y' here", None),
+            (9, "use 'z' here", None)]]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith(
+            "\n\n×4 in this file:\n- line 5, with a fix\n"
+            "- line 8: use 'y' here\n- line 9: use 'z' here"), c["body"])
+        self.assertIn("```suggestion", post.comment(found[1])["body"])
+        self.assertNotIn("```suggestion", c["body"])
+
+    def test_a_long_run_of_repeats_lists_the_first_lines(self):
+        found = [dict(finding(n), message="m") for n in range(1, 41)]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith(
+            "×40 in this file, also at lines "
+            + ", ".join(map(str, range(2, 22))) + " and 19 more."), c["body"])
+
+    def test_repeats_differing_only_in_what_they_quote_fold(self):
+        found = [dict(finding(1), message="use 'a'"),
+                 dict(finding(2), message="use 'b'")]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith("×2 in this file, also at line 2."),
+                        c["body"])
+
+    def test_a_repeat_with_a_fix_shown_as_a_diff_says_so(self):
+        found = [finding(1), finding(2, fixes=[hunk()])]
+        found[1]["message"] = found[0]["message"]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith("- line 2, with a fix"), c["body"])
+
+    def test_a_long_repeat_message_says_it_is_cut(self):
+        msg = "x" * 200
+        found = [finding(1), dict(finding(2), message=msg)]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith(
+            f"- line 2: {'x' * post.MAX_SHORT}…"), c["body"])
+        found[1]["message"] = "y" * post.MAX_SHORT
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith("y" * post.MAX_SHORT), c["body"])
+
+    def test_a_repeats_message_is_inert(self):
+        msg = "@admin #1 [x](https://e)"
+        found = [finding(1), dict(finding(2), message=msg)]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith(f"- line 2: {post.inert(msg)}"))
+
+    def test_a_long_list_of_messages_is_cut(self):
+        found = [dict(finding(n), message=f"m {n}") for n in range(1, 41)]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertTrue(c["body"].endswith("\n- line 21: m 21\n- … and 19 "
+                                           "more"), c["body"])
+
+    def test_a_folded_comment_is_known_as_its_members_come_and_go(self):
+        [c], _, _ = post.plan(review(finding(3), finding(5)), FILES, [], 10)
+        for now in [(finding(3), finding(5), finding(9)),
+                    (finding(1), finding(3)),       # a new first one
+                    (finding(5), finding(7))]:      # the first one fixed
+            again, _, counts = post.plan(review(*now), FILES, [posted(c)],
+                                         10)
+            self.assertEqual((again, counts["duplicate"]), ([], 1), now)
 
     def test_a_comment_whose_notes_changed_is_edited_not_posted(self):
         f = finding(1)
@@ -275,8 +376,63 @@ class TestPlan(unittest.TestCase):
                                          [posted(dict(old, id=5))], 10)
             self.assertEqual((again, counts["edits"]), ([], []), old)
 
+    def test_a_folded_comment_updates_its_list_in_place(self):
+        def f(n):
+            return dict(finding(n), message="m")
+        [c], _, _ = post.plan(review(f(3), f(5)), FILES, [], 10)
+        again, _, counts = post.plan(
+            review(f(3), f(5), f(9)), FILES,
+            [posted(dict(c, id=7))], 10)
+        self.assertEqual(again, [])
+        [(cid, body)] = counts["edits"]
+        self.assertEqual(cid, 7)
+        self.assertTrue(body.endswith("×3 in this file, also at lines 5 and "
+                                      "9."), body)
+        # A new first one: the comment stays on its line, and its finding
+        # heads it.
+        again, _, counts = post.plan(
+            review(f(1), f(3), f(5)), FILES, [posted(dict(c, id=7))], 10)
+        [(cid, body)] = counts["edits"]
+        self.assertEqual(again, [])
+        self.assertTrue(body.startswith(post.heading(f(3)) + "\n"))
+        self.assertTrue(body.endswith("also at lines 1 and 5."), body)
+
+    def test_a_large_folded_group_is_planned_in_linear_time(self):
+        found = [dict(finding(n), message="m") for n in range(1, 5001)]
+        [c], _, _ = post.plan(review(*found[:2]), FILES, [], 10)
+        start = time.monotonic()
+        _, _, counts = post.plan(review(*found), FILES,
+                                 [posted(dict(c, id=1))], 10)
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertTrue(counts["edits"][0][1].endswith(" and 4979 more."))
+
+    def test_a_folded_comment_on_its_suggestions_last_line_is_edited(self):
+        found = [dict(finding(1, suggestion={"start_line": 1, "line": 2,
+                                             "text": "x\n"}), message="m"),
+                 dict(finding(5), message="m")]
+        [c], _, _ = post.plan(review(*found), FILES, [], 10)
+        self.assertEqual(c["line"], 2)
+        found.append(dict(finding(9), message="m"))
+        _, _, counts = post.plan(review(*found), FILES,
+                                 [posted(dict(c, id=3))], 10)
+        self.assertEqual([cid for cid, _ in counts["edits"]], [3])
+
+    def test_a_group_on_two_posted_comments_edits_the_oldest(self):
+        def f(n):
+            return dict(finding(n), message="m")
+        a, b = (post.plan(review(f(n), f(9)), FILES, [], 10)[0][0]
+                for n in (3, 5))
+        for order in [(dict(a, id=9), dict(b, id=4)),
+                      (dict(b, id=4), dict(a, id=9))]:
+            again, _, counts = post.plan(review(f(3), f(5), f(7)), FILES,
+                                         [posted(c) for c in order], 10)
+            self.assertEqual(again, [])
+            [(cid, body)] = counts["edits"]
+            self.assertEqual(cid, 4)
+            self.assertTrue(body.startswith(post.heading(f(5)) + "\n"))
+
     def test_capped_at_max_comments(self):
-        comments, _, counts = post.plan(review(*map(finding, range(1, 6))),
+        comments, _, counts = post.plan(review(*map(apart, range(1, 6))),
                                         FILES, [], 2)
         self.assertEqual([c["line"] for c in comments], [1, 2])
         self.assertEqual(counts["dropped"], 3)
@@ -286,6 +442,13 @@ class TestSummary(unittest.TestCase):
     def text(self, r):
         comments, outside, counts = post.plan(r, FILES, [], 1)
         return post.summary(r, outside, counts, len(comments))
+
+    def test_says_how_many_comments_the_findings_fold_into(self):
+        r = review(*map(finding, range(1, 4)))
+        comments, outside, counts = post.plan(r, FILES, [], 10)
+        self.assertIn("3 findings on the lines this pull request changes, "
+                      "in 1 comment, one per check and file; 1 posted here.",
+                      post.summary(r, outside, counts, 1))
 
     def test_counts_outside_and_unchecked(self):
         text = self.text(review(finding(1), finding(9, False),

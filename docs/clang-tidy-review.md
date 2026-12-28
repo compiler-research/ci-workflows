@@ -22,17 +22,18 @@ with inline comments.
 4. In a separate `workflow_run` job, `post` checks that the triggering run
    was a pull request's and that the pull request the artifact names comes
    from the repository, branch and commit that run built, and posts one
-   review: an inline comment per finding, up to `max-comments`, in the form
+   review: an inline comment per check and file, on its first finding and
+   saying where the others are, up to `max-comments`, in the form
    ZedThree/clang-tidy-review gave them: the message with the check linked
    to its documentation, the line with a caret under the column, the notes,
    folded, and the fix `clang-tidy --fix --fix-notes` would apply in place
    of the line: as a suggestion when it rewrites only changed lines near the
    finding, else as a diff to read. Comments it posted before are not
-   repeated; one whose fix or notes changed is edited in place. Findings
-   outside the changed lines and files with no checks enabled are listed in
-   the review's summary, which is posted on its own when there is no new
-   comment and it differs from the last one. If GitHub refuses the review,
-   `post` logs why and posts the summary alone.
+   repeated; one whose fix, notes or repeats changed is edited in place.
+   Findings outside the changed lines and files with no checks enabled are
+   listed in the review's summary, which is posted on its own when there is
+   no new comment and it differs from the last one. If GitHub refuses the
+   review, `post` logs why and posts the summary alone.
 
 The split makes a fork's pull request reviewable: the job that runs its code
 holds a read-only token, and the one that writes runs only this repository's

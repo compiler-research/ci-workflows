@@ -50,7 +50,7 @@ import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
-from gh_rest import BOT, GitHub, code, escape, hidden, inert  # noqa: E402
+from gh_rest import BOT, GitHub, escape, hidden, inert  # noqa: E402
 import status_comment  # noqa: E402
 
 MAX_REVIEW = 16 << 20
@@ -63,6 +63,11 @@ MAX_FIXES = 5         # hunks of a fix shown as a diff
 MAX_FIX_LINES = 40    # rows of them; review.py's MAX_ROWS
 MAX_LISTED = 20       # summary items per list
 MAX_SOURCE = 400      # characters of a source line, as review.py cuts it
+MAX_REPEATS = 20      # repeats of a check in a file listed in its comment
+MAX_SHORT = 120       # characters of a repeat's message
+# What a message quotes: a name, a type, a header. Repeats that differ
+# only there are the same finding.
+QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"")
 
 # clang-analyzer-core.NullDereference: analyzer checks have capitals.
 CHECK = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9.,_-]{0,127}")
@@ -175,15 +180,46 @@ def notes(f: dict, room: int) -> str:
     return text + end
 
 
-def comment(f: dict) -> dict:
+def repeated(f: dict, repeats: list[dict]) -> str:
+    """Where else in its file f's check fires: the lines, or with what each
+    says and whether it has a fix, when that differs from f."""
+    if not repeats:
+        return ""
+    head = f"\n\n×{len(repeats) + 1} in this file"
+    shape = QUOTED.sub("", f["message"])
+    if all(QUOTED.sub("", r["message"]) == shape and not r["suggestion"]
+           and not r.get("fixes") for r in repeats):
+        lines = [str(r["line"]) for r in repeats[:MAX_REPEATS]]
+        more = len(repeats) - len(lines)
+        last = f" and {more} more" if more else " and " + lines.pop() \
+            if len(lines) > 1 else ""
+        return (f"{head}, also at line{'s' * (len(repeats) > 1)} "
+                f"{', '.join(lines)}{last}.")
+    items = []
+    for r in repeats[:MAX_REPEATS]:
+        item = f"- line {r['line']}"
+        if QUOTED.sub("", r["message"]) != shape:
+            cut = "…" * (len(r["message"]) > MAX_SHORT)
+            item += f": {inert(r['message'][:MAX_SHORT])}{cut}"
+        if r["suggestion"] or r.get("fixes"):
+            item += ", with a fix"
+        items.append(item)
+    if len(repeats) > MAX_REPEATS:
+        items.append(f"- … and {len(repeats) - MAX_REPEATS} more")
+    return f"{head}:\n" + "\n".join(items)
+
+
+def comment(f: dict, repeats=()) -> dict:
     """The inline comment for a finding: its line with a caret or the fix,
-    then its notes, as they fit."""
+    then its notes, as they fit, and where else its check fires in its
+    file."""
     body = heading(f)
+    tail = repeated(f, list(repeats))
     s = f["suggestion"]
     fixes = "" if s else diff(f.get("fixes") or [])
     if not s and not fixes:
         body += excerpt(f.get("source", ""), f["column"])
-    body += notes(f, MAX_BODY - size(body))
+    body += notes(f, MAX_BODY - size(body + tail))
     c = {"path": f["path"], "side": "RIGHT", "line": f["line"]}
     # text is whole lines, each ending in a newline; empty deletes them. One
     # that does not fit, or would hide characters, is left out.
@@ -196,15 +232,8 @@ def comment(f: dict) -> dict:
                 c["start_line"], c["start_side"] = s["start_line"], "RIGHT"
     elif fixes and size(body + fixes) <= MAX_BODY:
         body += fixes
-    c["body"] = body
+    c["body"] = body + tail if size(body + tail) <= MAX_BODY else body
     return c
-
-
-def legacy(f: dict) -> str:
-    """f's first line as post.py wrote it before heading(), to not post it
-    again."""
-    return (f"**clang-tidy** {f['level']} `[{f['check']}]`: "
-            f"{code(f['message'])}")
 
 
 def first_line(c: dict) -> str:
@@ -222,35 +251,61 @@ def placed(old: dict, c: dict, head: str) -> bool:
 def plan(review: dict, files: set, existing: list[dict], max_comments: int):
     """The comments to post, the findings left for the summary, and counts.
 
-    A finding the bot already commented on is not posted again: a re-run
-    after a push that did not touch it would otherwise repeat it. The
-    comment is known by its path, its line and its first line, in this
-    form or legacy()'s, the line being the finding's or, for a suggestion,
-    the last one it rewrites. One in this form whose fix or notes changed
-    is edited in place, as counts["edits"] lists: (id, new body).
+    The findings of a check in a file are one comment, on the first, which
+    says where the others are: a check that fires forty times in a file is
+    one thing to fix. A finding the bot already commented on is not posted
+    again: a re-run after a push that did not touch it would otherwise
+    repeat it. A comment is known by its path and its check, as its first
+    line names it, in this form or the one post.py wrote before it
+    ("**clang-tidy** warning `[check]`: ...", where only what follows the
+    level is post.py's own), while it is still on a line
+    of the diff: findings of the check can come and go, the first among
+    them too, without a new comment. One in this form on a line of its
+    check's findings is edited in place when what it says changed, headed
+    by the finding on that line; counts["edits"] lists (id, new body).
     """
-    have: dict = {}
-    for c in existing:
-        if (c.get("user") or {}).get("login") == BOT:
-            have.setdefault((c.get("path"), c.get("line"), first_line(c)), c)
-    outside, wanted, new, edits = [], [], [], []
+    mine = [c for c in existing if c.get("line") is not None
+            and (c.get("user") or {}).get("login") == BOT]
+    outside, groups, new, edits = [], {}, [], []
     for f in review["findings"]:
-        if not (f["in_diff"] and f["path"] in files):
+        if f["in_diff"] and f["path"] in files:
+            groups.setdefault((f["path"], f["check"]), []).append(f)
+        else:
             outside.append(f)
-            continue
-        c = comment(f)
-        wanted.append(c)
-        old = next((have[k] for k in [(c["path"], n, h)
-                                      for h in (heading(f), legacy(f))
-                                      for n in (c["line"], f["line"])]
-                    if k in have), None)
-        if old is None:
+    for f, *repeats in groups.values():
+        c = comment(f, repeats)
+        old = re.compile(r"\*\*clang-tidy\*\* [a-z]+ `\["
+                         + re.escape(f["check"]) + r"\]`: ")
+        posted = [m for m in mine if m.get("path") == c["path"] and (
+            first_line(m).endswith(" " + check(f["check"]))
+            or old.match(first_line(m)))]
+        if not posted:
             new.append(c)
-        elif placed(old, c, heading(f)) and old.get("body") != c["body"]:
-            edits.append((old["id"], c["body"]))
+            continue
+        # The comment stays on its line: the finding there heads it. Found
+        # by line, the oldest comment first, and only it rendered: a group
+        # can be thousands.
+        members = [f, *repeats]
+        at = {}
+        for g in members:
+            for n in {g["line"], (g["suggestion"] or {}).get("line")}:
+                at.setdefault(n, []).append(g)
+        found = None
+        for m in sorted(posted, key=lambda m: m["id"]
+                        if type(m.get("id")) is int else float("inf")):
+            for g in at.get(m.get("line"), []):
+                cg = comment(g, [r for r in members if r is not g])
+                if placed(m, cg, heading(g)):
+                    found = m, cg
+                    break
+            if found:
+                break
+        if found and found[0].get("body") != found[1]["body"]:
+            edits.append((found[0]["id"], found[1]["body"]))
     return new[:max_comments], outside, {
-        "total": len(wanted), "duplicate": len(wanted) - len(new),
-        "dropped": max(len(new) - max_comments, 0), "edits": edits}
+        "total": sum(map(len, groups.values())), "comments": len(groups),
+        "duplicate": len(groups) - len(new), "edits": edits,
+        "dropped": max(len(new) - max_comments, 0)}
 
 
 def listed(text: str, items: list[str]) -> str:
@@ -271,8 +326,13 @@ def summary(review: dict, outside: list, counts: dict, posted: int,
     if total == 0:
         text = f"{head}: no findings on the lines this pull request changes."
     else:
+        shown = counts.get("comments", total)
         text = (f"{head}: {total} finding{'s' * (total != 1)} on the lines "
-                f"this pull request changes; {posted} posted here")
+                "this pull request changes")
+        if shown != total:
+            text += (f", in {shown} comment{'s' * (shown != 1)}, one per "
+                     "check and file")
+        text += f"; {posted} posted here"
         if counts["duplicate"]:
             text += f", {counts['duplicate']} already posted"
         if counts["dropped"]:
