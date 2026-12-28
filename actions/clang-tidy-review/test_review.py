@@ -421,6 +421,15 @@ class TestShownFixes(FileCase):
         d = self.diag(3, 1, [(0, 0, "x\n" * 37)])
         self.assertEqual(len(self.run_one(d, [[3, 3]])[1]), 1)
 
+    def test_a_crlf_file_is_shown_without_carriage_returns(self):
+        self.file.write_bytes(b"int a;\r\nint  b ;\r\n")
+        d = self.diag(2, 1, [(11, 2, " ")])
+        d["DiagnosticMessage"]["FileOffset"] = 8
+        s, fixes = self.run_one(d, [[2, 2]])
+        self.assertIsNone(s)
+        self.assertEqual(fixes, [{"path": "lib/a.cpp", "line": 2,
+                                  "old": "int  b ;\n", "new": "int b ;\n"}])
+
     def test_offsets_are_bytes_of_utf8(self):
         self.file.write_bytes("// é\nint  b ;\n".encode())
         d = self.diag(2, 1, [(9, 2, " ")])  # é is two bytes

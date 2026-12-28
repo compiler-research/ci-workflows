@@ -65,6 +65,11 @@ class TestComment(unittest.TestCase):
         self.assertIn("```diff\n@@ lib/a.cpp:1 @@\n-int a;\n"
                       "+#include <x>\n+int a;\n```", body)
 
+    def test_a_suggestion_may_hold_a_tab(self):
+        c = post.comment(finding(4, suggestion={"start_line": 4, "line": 4,
+                                                "text": "\tint x;\n"}))
+        self.assertIn("```suggestion\n\tint x;\n```", c["body"])
+
 
 class TestBudget(unittest.TestCase):
     def test_a_suggestion_that_does_not_fit_is_left_out(self):

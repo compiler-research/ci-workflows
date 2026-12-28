@@ -182,7 +182,10 @@ def suggestion(path: str, line: int, reps: list[dict], src: Source,
     # The suggestion replaces whole lines, newlines included: empty deletes
     # them. A fix that eats the last newline joins the next line, which is
     # outside the range.
-    if text == old or (new and not new.endswith("\n")) or "```" in new:
+    # post.py drops a suggestion with a carriage return, a control
+    # character; a CRLF file's fix is shown instead.
+    if (text == old or (new and not new.endswith("\n")) or "```" in new
+            or "\r" in new):
         return None
     return {"start_line": first, "line": last, "text": new}
 
@@ -204,7 +207,7 @@ def hunks(reps: list[dict], src: Source) -> list[tuple]:
 
 def shown_fixes(files: dict, relative, source) -> list[dict]:
     """A fix no suggestion can hold, as hunks to show: whole lines before
-    and after. Nothing when a part of it is
+    and after, without carriage returns. Nothing when a part of it is
     outside the repository or it is larger than a comment should show: half
     a fix would mislead."""
     out, rows = [], 0
@@ -215,7 +218,8 @@ def shown_fixes(files: dict, relative, source) -> list[dict]:
         for line, _, old, new in hunks(reps, source(path)):
             if old == new:
                 continue
-            old, new = (t.decode(errors="replace") for t in (old, new))
+            old, new = (t.decode(errors="replace").replace("\r\n", "\n")
+                        for t in (old, new))
             rows += 1 + len(old.splitlines()) + len(new.splitlines())
             out.append({"path": rel, "line": line, "old": old, "new": new})
     return out if len(out) <= MAX_FIXES and rows <= MAX_ROWS else []

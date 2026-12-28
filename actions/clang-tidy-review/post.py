@@ -12,7 +12,7 @@ enforced here:
   whole lines free of code fences. A finding whose path, or a note's or
   fix's, is not a plain repository-relative one is left out and counted.
 - Suggestions and fixes are shown only without control or format
-  characters other than newline; a fix is a diff block every line
+  characters other than tab and newline; a fix is a diff block every line
   of which starts with @@, - or +, so none closes it.
 - Inline comments go only on files the pull request changes.
 - Messages and notes are shown in code spans, without control or format
@@ -69,8 +69,10 @@ def size(text: str) -> int:
 
 
 def source(text: str) -> bool:
-    """Source text to put in a code block: nothing hidden in it."""
-    return not any(hidden(ch) for ch in text.replace("\n", ""))
+    """Source text to put in a code block: nothing hidden in it. A tab
+    hides nothing."""
+    return not any(hidden(ch) for ch in text.replace("\n", "")
+                   .replace("\t", ""))
 
 
 def diff(fixes: list[dict]) -> str:
