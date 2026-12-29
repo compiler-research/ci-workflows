@@ -2,6 +2,7 @@
 """Unit tests for status.py."""
 
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -1045,6 +1046,163 @@ class TestMain(unittest.TestCase):
         # The comment is made at once, to come first.
         self.assertEqual(self.created, [True])
         self.previous.assert_called_with(mock.ANY, 7, NEW)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "actions" / "benchmark-compare"))
+import compare  # noqa: E402
+
+
+def fixture(name):
+    """The records benchmarks.yml wrote for compiler-research/CppInterOp#1306
+    (fixtures/benchmarks)."""
+    with gzip.open(ROOT / "fixtures" / "benchmarks" / "cppinterop" / name) \
+            as fh:
+        return compare.bench_record.check(compare.bench_record.loads(
+            fh.read()))
+
+
+REPORT = compare.head_to_head(fixture("head.json.gz"),
+                              fixture("base.json.gz"),
+                              compare.settings(""), {})
+HEAD = REPORT["head_sha"]
+PERF_RUN = {"id": 5, "head_sha": HEAD, "head_branch": "feature",
+            "head_repository": {"full_name": "dev/r"},
+            "path": ".github/workflows/ci.yml",
+            "repository": {"full_name": "o/r"}}
+
+
+def perf_pr(sha=HEAD, repo="dev/r", ref="feature"):
+    return {"number": 7, "head": {"sha": sha, "ref": ref,
+                                  "repo": {"full_name": repo}},
+            "base": {"ref": "main"}}
+
+
+class TestPerf(unittest.TestCase):
+    def perf(self, pr, state="ahead", report=REPORT):
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": state}})
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=json.dumps(report).encode()) \
+                as fetch:
+            got = status.perf(gh, ENV, PERF_RUN, pr)
+        return got, fetch
+
+    def test_the_note(self):
+        got, _ = self.perf(perf_pr())
+        key, text, more = got["notes"][status.PERF_KIND]
+        # No row with a why (no dumps): nothing folded.
+        self.assertEqual(more, [])
+        self.assertTrue(text.startswith(
+            "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, head-to-head vs "
+            "`17f689d` on `z840-x86_64-u2404-r1`; worst ` IsSubclass ` "
+            "+131.5%, "), text)
+        self.assertTrue(text.endswith(
+            f" · {status.bench_report.NOISE} not measured yet · "
+            "[run](https://github.com/o/r/actions/runs/5) · "
+            f"{status.bench_report.HELP}"), text)
+        self.assertIn("IsSubclass", key)
+
+    def test_only_the_runs_own_pull_request(self):
+        for pr in (perf_pr(repo="other/r"), perf_pr(ref="main"),
+                   perf_pr(sha=OLD)):
+            got, fetch = self.perf(pr)
+            self.assertEqual(got, {})
+            fetch.assert_not_called()
+
+    def test_a_base_outside_the_base_branch(self):
+        with self.assertRaisesRegex(ValueError, "is not in main"):
+            self.perf(perf_pr(), state="diverged")
+
+    def test_a_report_of_another_commit(self):
+        with self.assertRaises(ValueError):
+            self.perf(perf_pr(), report=dict(REPORT, head_sha=OLD))
+
+
+class TestPerfInTheComment(unittest.TestCase):
+    def completed(self, data, workflow=".github/workflows/ci.yml",
+                  head_now=HEAD, show="observes,perf"):
+        event = {"workflow_run": dict(PERF_RUN, event="pull_request")}
+        raw = json.dumps(REPORT).encode()
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": "ahead"},
+                         "pulls/7": {"head": {"sha": head_now}}})
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as fh:
+            json.dump(event, fh)
+        self.addCleanup(os.unlink, fh.name)
+        env = dict(ENV, GITHUB_EVENT_PATH=fh.name, GITHUB_TOKEN="t",
+                   SHOW=show, RUN_WORKFLOW=workflow)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(status, "GitHub", return_value=gh), \
+                mock.patch.object(status.artifact, "fetch",
+                                  return_value=raw) as fetch, \
+                mock.patch.object(status, "pulls_of",
+                                  return_value=[perf_pr()]), \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a:
+                                  change(data)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status.main(["completed"])
+        return fetch, out.getvalue()
+
+    def comment(self, *shas):
+        data = status.status_comment.empty()
+        for sha in shas:
+            status.status_comment.record(data, sha, push=True)
+        return data
+
+    def test_rendered_with_the_other_notes(self):
+        data = self.comment(HEAD)
+        self.completed(data)
+        body = status.status_comment.render(data)
+        self.assertIn("- **Perf:** 🔴 12 · 🟢 3", body)
+
+    def test_perf_alone_reads_no_observes(self):
+        data = self.comment(HEAD)
+        with mock.patch.object(status, "observes") as ob:
+            self.completed(data, show="perf")
+        ob.assert_not_called()
+        self.assertIn(status.PERF_KIND, data["builds"][0]["notes"])
+
+    def test_the_why_is_folded_under_it_and_names_are_code(self):
+        report = json.loads(json.dumps(REPORT))
+        red = next(r for r in report["rows"] if r["name"] == "Construct"
+                   and r["metric"] == "ir")
+        red["why"] = {"by": {"own": -57, "clang/LLVM": 78},
+                      "top": [["@admin [x](http://e)", 78]]}
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": "ahead"}})
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=json.dumps(report).encode()):
+            got = status.perf(gh, ENV, PERF_RUN, perf_pr())
+        data = self.comment(HEAD)
+        status.status_comment.record(data, HEAD, notes=got["notes"])
+        top = status.status_comment.render(data).split("History")[0]
+        self.assertIn("  - 🔴 ` Construct ` +4.3% (+94 instructions per call): "
+                      "this patch's code -57, clang/LLVM +78; "
+                      "` @admin [x](http://e) ` +78 — not this patch's code",
+                      top)
+
+    def test_another_workflows_run_is_not_read(self):
+        data = self.comment(HEAD)
+        fetch, out = self.completed(data, workflow=".github/workflows/x.yml")
+        fetch.assert_not_called()
+        self.assertIn("no artifacts note", out)
+        self.assertEqual(data["builds"][0]["notes"], {})
+
+    def test_a_push_between_the_check_and_the_write(self):
+        # The comment does not have the build, and the head moved on.
+        data = self.comment(OLD)
+        self.completed(data, head_now=NEW)
+        self.assertTrue(all(status.PERF_KIND not in b["notes"]
+                            for b in data["builds"]))
+        # Nor its red rows.
+        self.assertNotIn("perf", data)
+        # The head as of now: noted.
+        data = self.comment(OLD)
+        self.completed(data, head_now=HEAD)
+        self.assertIn(status.PERF_KIND, data["builds"][0]["notes"])
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@ description: >-
   name in the author's fork of a linked repository; where the macOS jobs
   ran; Codecov's results; whether ci-workflows was rebuilding its caches;
   which jobs waited for a self-hosted runner; whether the tests observe
-  the change; whether a run was cancelled, or which jobs no runner took.
+  the change; the benchmarks' Perf note; whether a run was cancelled, or
+  which jobs no runner took.
   For the workflow_run and check_run job of
   .github/workflows/ci-status.yml, which never runs the pull request's
   code. See docs/ci-status.md.
@@ -14,7 +15,7 @@ inputs:
   show:
     description: >-
       What to report, comma-separated: changes, linked, macos, codecov,
-      infra, waiting, observes, runs.
+      infra, waiting, observes, runs, perf.
     default: 'changes,linked,macos,codecov'
   linked-repo:
     description: >-
@@ -34,8 +35,8 @@ inputs:
   run-workflow:
     description: >-
       The path of the workflow whose runs the caller follows, as
-      .github/workflows/ci.yml: the artifacts of observes are read only
-      from its runs in this repository. Empty: none are read.
+      .github/workflows/ci.yml: the artifacts of observes and perf are read
+      only from its runs in this repository. Empty: none are read.
     default: ''
   bot-commands:
     description: >-

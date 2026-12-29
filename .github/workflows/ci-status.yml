@@ -12,7 +12,7 @@ on:
       show:
         description: >-
           What to report, comma-separated: changes, linked, macos, codecov,
-          infra, waiting, observes, runs.
+          infra, waiting, observes, runs, perf.
         type: string
         default: 'changes,linked,macos,codecov'
       linked-repo:
@@ -34,7 +34,7 @@ on:
       run-workflow:
         description: >-
           The followed workflow's path, as .github/workflows/ci.yml: the
-          only runs whose artifacts observes reads.
+          only runs whose artifacts observes and perf read.
         type: string
         default: ''
       bot-commands:

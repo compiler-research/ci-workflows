@@ -215,6 +215,58 @@ class TestRender(unittest.TestCase):
         self.assertEqual(d["builds"][0]["sha"], f"{49:040x}")
 
 
+class TestMore(unittest.TestCase):
+    """The lines a note folds under it: the Perf note's red rows."""
+
+    def data(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p1", "🔴 1", ["old <a>"])},
+                  push=True)
+        sc.record(d, B, notes={"Perf": ("p2", "🔴 2", [
+            f"🔴 {code('x')} +3 Ir: own +3", "<b>x</b> -->"])}, push=True)
+        return d
+
+    def test_folded_under_the_latest_note_only(self):
+        d = self.data()
+        top, history = sc.render(d).split("History", 1)
+        self.assertIn("- **Perf:** 🔴 2\n  <details><summary>Where it moved"
+                      "</summary>\n\n  - 🔴 ` x ` +3 Ir: own +3\n"
+                      "  - &lt;b&gt;x&lt;/b&gt; --&gt;\n\n  </details>\n",
+                      top)
+        self.assertNotIn("own +3", history.split("ci-status-data")[0])
+        # The older note's lines are dropped from the block too.
+        self.assertNotIn("more", d["builds"][1]["notes"]["Perf"])
+        self.assertEqual(sc.load(sc.render(d)), d)
+
+    def test_bounded_and_checked(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["l"] * 20)})
+        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["more"]),
+                         sc.MAX_MORE)
+        for bad in ("l", [1], ["l"] * (sc.MAX_MORE + 1)):
+            d["builds"][0]["notes"]["Perf"]["more"] = bad
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sc.load(sc.render(d)), sc.empty())
+
+    def test_fit_drops_them_last(self):
+        # A fork's report of long names: 8 lines of 5000 characters,
+        # twice in the body (shown, and in the block).
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["x" * sc.MAX_NOTE] * 8)})
+        body = sc.fit(d)
+        self.assertLessEqual(len(body), sc.MAX_BODY)
+        self.assertEqual(d["builds"][0]["notes"]["Perf"], dict(
+            key="p", text="t", at=d["builds"][0]["notes"]["Perf"]["at"]))
+
+    def test_read_back_cleaned(self):
+        d = self.data()
+        d["builds"][0]["notes"]["Perf"]["more"] = ["x -->\n<b>"]
+        blob = base64.b64encode(json.dumps(d).encode()).decode()
+        got = sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
+        self.assertEqual(got["builds"][0]["notes"]["Perf"]["more"],
+                         ["x --&gt; &lt;b&gt;"])
+
+
 class TestNow(unittest.TestCase):
     CHECKS = f"{sc.SERVER}/o/r/pull/7/checks"
 

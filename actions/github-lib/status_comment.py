@@ -46,6 +46,10 @@ HISTORY = ("details", "none")
 # its angle brackets are escaped.
 MAX_NOTE = 5000
 TOO_LONG = "(note too long)"
+# A note's optional "more", added within VERSION 1: at most MAX_MORE lines
+# folded under it at the top (the Perf note's red rows: where they moved).
+# The latest note of a kind keeps them; the history shows none.
+MAX_MORE = 8
 MAX_BODY = 60000      # GitHub takes 65536 characters
 SHA = re.compile(r"[0-9a-f]{40}")
 WHEN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ")
@@ -99,7 +103,10 @@ def checked(data) -> bool:
             if not (KIND.fullmatch(k) and isinstance(n, dict)
                     and text(n.get("key"))
                     and text(n.get("text")) and text(n.get("at"))
-                    and WHEN.fullmatch(n["at"])):
+                    and WHEN.fullmatch(n["at"])
+                    and isinstance(n.get("more", []), list)
+                    and len(n.get("more", [])) <= MAX_MORE
+                    and all(map(text, n.get("more", [])))):
                 return False
         events = b.get("events", [])
         if not (isinstance(events, list) and all(
@@ -147,6 +154,8 @@ def load(body: str):
         b["changes"] = clean(b["changes"])
         for n in b["notes"].values():
             n["text"] = clean(n["text"])
+            if "more" in n:
+                n["more"] = [clean(t) for t in n["more"]]
         for e in b.get("events", []):
             e["text"] = clean(e["text"])
     if "now" in data:
@@ -166,9 +175,10 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
            default=None, push: bool = False) -> bool:
     """Adds to data what build \\p sha brings; whether anything is new.
 
-    \\p notes maps a kind to (key, text). A note whose key is the last one of
-    its kind is dropped, and so is one whose key is \\p default's for its
-    kind when the kind has no note yet: the defaults are not news. With
+    \\p notes maps a kind to (key, text), or (key, text, lines to fold
+    under it). A note whose key is the last one of its kind is dropped,
+    and so is one whose key is \\p default's for its kind when the kind has
+    no note yet: the defaults are not news. With
     \\p push, the build is added even with nothing new: it is a push, and
     pushes are listed in the order they come.
     """
@@ -182,11 +192,16 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
     new = fresh and push
     if changes and not build["changes"]:
         build["changes"], new = clean(changes), True
-    for kind, (key, text) in notes.items():
+    for kind, (key, text, *more) in notes.items():
         _, prev = last(data, kind)
         if (prev["key"] if prev else default.get(kind)) == key:
             continue
+        for b in data["builds"]:
+            b["notes"].get(kind, {}).pop("more", None)
         build["notes"][kind] = {"key": key, "text": clean(text), "at": now()}
+        if more and more[0]:
+            build["notes"][kind]["more"] = [clean(t) for t in
+                                            more[0][:MAX_MORE]]
         new = True
     if fresh and new:
         data["builds"].insert(0, build)
@@ -294,6 +309,9 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     for kind in kinds:
         b, n = last(data, kind)
         top.append(f"- **{kind}:** {n['text']}{since(b)}")
+        if n.get("more"):
+            top += ["  <details><summary>Where it moved</summary>", "",
+                    *(f"  - {t}" for t in n["more"]), "", "  </details>"]
     now_ = data.get("now", {})
     top += [f"- **{k}:** {now_[k]}" for k in NOW if k in now_]
     updated = max([b["at"] for b in builds]
@@ -337,15 +355,24 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
 
 
 def fit(data: dict, checks: str = "") -> str:
-    """render(), dropping the oldest builds until it fits; a kind whose
-    latest note was in one of them leaves the top too."""
+    """render(), dropping the oldest builds until it fits, a kind whose
+    latest note was in one of them leaving the top too; then the lines
+    folded under the notes, which a hostile report can fill."""
     dropped = False
     while True:
         body = render(data, checks, dropped)
-        if len(body) <= MAX_BODY or len(data["builds"]) <= 1:
+        if len(body) <= MAX_BODY:
             return body
-        data["builds"].pop()
-        dropped = True
+        folded = [n for b in data["builds"] for n in b["notes"].values()
+                  if "more" in n]
+        if len(data["builds"]) > 1:
+            data["builds"].pop()
+            dropped = True
+        elif folded:
+            for n in folded:
+                del n["more"]
+        else:
+            return body
 
 
 def find(gh, pr: int):

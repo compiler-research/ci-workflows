@@ -34,6 +34,21 @@ when they change. Folded below, every push with the notes it brought:
   No artifact means no note: no verdict job, no touched tests, the skip
   label, or a verdict that failed as no row reported. A re-run whose
   verdict job uploads nothing keeps the earlier attempt's note.
+- **Perf** (with `perf` in `show`, and `completed` among the caller's
+  `workflow_run` types): the counts of [benchmark-compare](benchmarks.md)'s
+  `benchmark-report` artifact once the CI run has finished, as "🔴 1 · 🟢
+  328 · ⚪ 40 · 2 n/c — instructions per call, head-to-head vs `0a8ed84`
+  on `z840-x86_64-u2404-r1`; worst ` DetectResourceDir ` +25.2% ·
+  allocations per call … · .text size ⚪ +912 B · [run] · [?]": at most 3
+  names per metric, linking the run, whose compare job's summary holds
+  the table, and [reading the Perf line](benchmarks.md#reading-the-perf-line).
+  Only for the pull request whose head repository, branch and commit are
+  the run's, and only if the base the compare job built is in the pull
+  request's base branch. The classes are the report's: the note is
+  advisory; the compare job's own check is the gate. Folded under it, at
+  most 8 lines of where the red rows moved, rendered here from the
+  report's checked numbers, with names as code spans; only under the
+  latest Perf note, never in the history.
 - **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
   `status: true`: findings on changed lines first, the others only when
   there are any, or ✅ and no findings.
@@ -146,7 +161,7 @@ of the repository's CI, as soon as a CI run is requested and, for the
 observes note, once it has completed, or on Codecov's `check_run`: from
 the base branch's workflow, with a token that can write, and it never
 checks out or runs the pull request's code. The artifacts of a finished
-run (observes) are the pull request's data: they are read only from
+run (observes, Perf) are the pull request's data: they are read only from
 runs of `run-workflow` in this repository (`workflow_run` matches
 workflows by name, which a fork's workflow can take), only an artifact
 the API lists once and at most 1 MiB, downloaded through the API with the
@@ -207,7 +222,8 @@ fails rather than run another commit.
 name: CI status
 on:
   # The repository's CI, which runs on every push to a pull request.
-  # Requested: a push's notes; completed: the observes note and Runs.
+  # Requested: a push's notes; completed: the observes and Perf notes,
+  # and Runs.
   workflow_run:
     workflows: [CI]
     types: [requested, completed]
@@ -245,7 +261,9 @@ jobs:
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
-      show: changes,linked,macos,codecov,infra,waiting,observes,runs
+      show: ${{ vars.BENCHMARKS_DISABLED == '1' &&
+        'changes,linked,macos,codecov,infra,waiting,observes,runs' ||
+        'changes,linked,macos,codecov,infra,waiting,observes,runs,perf' }}
       run-workflow: .github/workflows/ci.yml
       linked-repo: compiler-research/cppjit
       runner-repos: >-
@@ -254,8 +272,8 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes`, `runs` |
-| `run-workflow` | empty | the followed workflow's path; `observes` reads artifacts only from its runs, and nothing without it |
+| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes`, `runs`, `perf` |
+| `run-workflow` | empty | the followed workflow's path; `observes` and `perf` read artifacts only from its runs, and nothing without it |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 | `runner-repos` | empty | up to 5 `owner/name`, names distinct |

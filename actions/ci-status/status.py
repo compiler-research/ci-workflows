@@ -17,7 +17,8 @@ code spans and into git as plain arguments.
   status.py codecov Codecov's patch and project results, on its check_run
   status.py completed
                     whether the tests observe the change, from the summary
-                    record the finished run uploaded; whether it was
+                    record the finished run uploaded; its benchmarks' Perf
+                    note, from its benchmark-report; whether it was
                     cancelled, or which jobs no runner took
 
 A note that cannot be had is left out with a warning: the status comment
@@ -43,13 +44,15 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmark-lib"))
 import artifact  # noqa: E402
+import bench_report  # noqa: E402
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import short  # noqa: E402
 
 SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting",
-        "observes", "runs"}
+        "observes", "runs", "perf"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -108,6 +111,10 @@ REBUILDS = (f"/repos/{CI_WORKFLOWS}/actions/workflows/publish-recipe.yml/"
 OBSERVES, SUMMARY = "observes-summary", "observes-change-summary.json"
 OBSERVES_KIND = "Tests observe the change"
 MAX_NAMES, MAX_NAME = 5, 150
+# benchmark-compare's report, which the run's compare job uploaded: its
+# classes are taken as given (the note is advisory; the gate is the
+# compare job's own check), every other field is checked (bench_report).
+REPORT, REPORT_FILE, PERF_KIND = "benchmark-report", "report.json", "Perf"
 MAX_JOBS = 3   # the jobs no runner took that the history names
 
 
@@ -484,6 +491,32 @@ def observes(gh, env, run: dict) -> dict:
     return observed(json.loads(raw), run_url(env, run))
 
 
+def perf(gh, env, run: dict, pr: dict) -> dict:
+    """The Perf note of run \\p run's benchmark-report for \\p pr, if any.
+    Only for the pull request whose head is the run's: its repository,
+    branch and commit (another fork's can share the commit); and only if
+    the base the compare job built is in the pull request's base
+    branch."""
+    repo = (run.get("head_repository") or {}).get("full_name")
+    if not (pr["head"]["sha"] == run["head_sha"]
+            and (pr["head"].get("repo") or {}).get("full_name") == repo
+            and pr["head"]["ref"] == run.get("head_branch")):
+        return {}
+    raw = artifact.fetch(gh, run, REPORT, REPORT_FILE)
+    if raw is None:
+        return {}
+    report = bench_report.parse(raw, run["head_sha"])
+    got = gh.call("GET", f"compare/{report['base_sha']}..."
+                         f"{urllib.parse.quote(pr['base']['ref'])}"
+                         "?per_page=1")
+    if got.get("status") not in ("ahead", "identical"):
+        raise ValueError(f"base {short(report['base_sha'])} is not in "
+                         f"{pr['base']['ref']}")
+    key, text = bench_report.note(report, run_url(env, run), code)
+    return {"notes": {PERF_KIND: (key, text,
+                                  bench_report.why(report, code))}}
+
+
 def unstarted(job: dict) -> bool:
     """A job that no runner took, as actions/all-passed tells it."""
     return job.get("conclusion") == "cancelled" and not job.get("steps")
@@ -554,7 +587,7 @@ def main(argv=None) -> int:
         raise SystemExit(f"error: runner-repos {', '.join(repos)}: not at "
                          f"most {MAX_REPOS} owner/name of different names")
     if step != "push" and step not in show and not (
-            step == "completed" and show & {"observes", "runs"}):
+            step == "completed" and show & {"observes", "runs", "perf"}):
         return 0
     # The job runs on Linux; Windows, where the tests also run, has no
     # SIGALRM, and no bound then.
@@ -582,6 +615,13 @@ def change(data: dict, sha: str, got: dict, settings=None,
     build sha's history, as by(settings) tells, only then asked."""
     got = dict(got)
     now = got.pop("now", {})
+    recheck = got.pop("recheck", None)
+    # A push between the check and the write: a Perf note only for a build
+    # the comment has, or the pull request's head as of now.
+    if recheck and not any(b["sha"] == sha for b in data["builds"]) and \
+            best_effort("perf", recheck) != sha:
+        got["notes"] = {k: v for k, v in got.get("notes", {}).items()
+                        if k != PERF_KIND}
     events, old = got.pop("events", []), got.pop("old", False)
     news = status_comment.record(data, sha, **got)
     # event() makes the build, on top: not for one a newer push followed.
@@ -657,11 +697,11 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
     elif step == "completed":
         # Why: workflow_run matches its workflows by name, which a fork's
         # workflow can take: artifacts only of the expected file's runs.
-        expected = "observes" in show and best_effort(
+        expected = bool(show & {"observes", "perf"}) and best_effort(
             "artifacts", artifact.check_run, run, env["GITHUB_REPOSITORY"],
             env.get("RUN_WORKFLOW", ""))
         note = best_effort("observes", observes, gh, env, run) \
-            if expected else {}
+            if expected and "observes" in show else {}
     infra = None
     if step == "push" and "infra" in show:
         infra = best_effort("infra", rebuilds, gh, env)
@@ -676,6 +716,13 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
             # A newer push followed: only the build's history takes how
             # its run ended.
             got = dict({} if old else note or {}, old=old)
+            if "perf" in show and expected and not old:
+                more = best_effort("perf", perf, gh, env, run, pr) or {}
+                if more:
+                    got["notes"] = {**got.get("notes", {}),
+                                    **more["notes"]}
+                    got["recheck"] = lambda: gh.call(
+                        "GET", f"pulls/{int(pr['number'])}")["head"]["sha"]
             if "runs" in show:
                 got["events"] = best_effort("runs", ended, gh, run, pr) or []
             if not got.get("notes") and not got.get("events"):
