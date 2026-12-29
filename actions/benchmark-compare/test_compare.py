@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -256,6 +257,100 @@ class TestRules(unittest.TestCase):
                          {"nc"})
 
 
+class TestAccepted(unittest.TestCase):
+    def comment(self, login, accepted, body_extra=""):
+        d = compare.status_comment.empty()
+        d["perf"] = {"accepted": accepted}
+        return {"id": 1, "user": {"login": login},
+                "body": compare.status_comment.render(d) + body_extra}
+
+    def accepted(self, comments):
+        class GH:
+            def __init__(self, repo, token):
+                self.repo, self.token = repo, token
+
+            def all(self, path):
+                assert path == "issues/7/comments", path
+                return comments
+        with mock.patch.object(compare, "GitHub", GH), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return compare.accepted_rows("o/r", "t", 7)
+
+    def test_only_the_bots_status_comment(self):
+        bot = compare.status_comment.BOT
+        x, y = ["x", "ir", 2.5], ["y", "allocs", 1.0]
+        self.assertEqual(self.accepted([self.comment(bot, [x])]),
+                         {("x", "ir"): 2.5})
+        # Another user's copy of the marker and block is not read.
+        self.assertEqual(self.accepted([self.comment("mallory", [x])]), {})
+        self.assertEqual(self.accepted([self.comment("mallory", [x]),
+                                        self.comment(bot, [y])]),
+                         {("y", "allocs"): 1.0})
+        # A block that does not check out: none.
+        forged = self.comment(bot, [x])
+        forged["body"] = forged["body"].replace("ci-status-data:",
+                                                "ci-status-data:AA")
+        self.assertEqual(self.accepted([forged]), {})
+        self.assertEqual(self.accepted([]), {})
+
+    def test_unreadable_comments_accept_nothing(self):
+        with mock.patch.object(compare.status_comment, "find",
+                               side_effect=OSError("down")), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(compare.accepted_rows("o/r", "t", 7), {})
+        self.assertIn("accepted rows not read", out.getvalue())
+
+    def test_accepted_rows_are_counted_apart_and_do_not_gate(self):
+        r = fixtures_report(accepted={("IsSubclass", "ir"): 131.5,
+                                      ("IsSubclass", "allocs"): 1.01,
+                                      ("GetNamed", "ir"): 0.0})
+        got = rows(r, "ir")["IsSubclass"]
+        self.assertEqual((got["class"], got["accepted"]), ("red", True))
+        self.assertTrue(rows(r, "allocs")["IsSubclass"]["accepted"])
+        # Only a red row is accepted.
+        self.assertNotIn("accepted", rows(r, "ir")["GetNamed"])
+        _, text = bench_report.note(r, "…", code, commands=True)
+        self.assertTrue(text.startswith("🔴 11 new · 1 accepted · 🟢 3"),
+                        text)
+        self.assertIn("allocations per call 🔴 2 new · 1 accepted", text)
+        self.assertIn("accept: ` /ci perf accept IsSubclass(same) `", text)
+        # What /ci perf accept takes: the new ones.
+        self.assertEqual(bench_report.red_rows(r)[:2], [
+            ["IsSubclass(same)", "ir", 2194.39], ["E IsSubclass(null)", "ir",
+                                                  2099.21]])
+        self.assertNotIn(["IsSubclass", "allocs"],
+                         [x[:2] for x in bench_report.red_rows(r)])
+
+    def test_a_row_that_rose_further_is_new_again(self):
+        # Accepted at +2.5%: up to one threshold (2%) more stays accepted.
+        for head, accepted in ((104.0, True), (104.5, True), (104.6, None)):
+            r = pair([one("x", "ir", [100.0])], [one("x", "ir", [head])],
+                     accepted={("x", "ir"): 2.5})
+            self.assertEqual(r["rows"][0].get("accepted"), accepted, head)
+        # The metric's own threshold and unit: per call.
+        for head, accepted in ((3.5, True), (3.51, None)):
+            r = pair([one("x", "allocs", [2.0] * 3)],
+                     [one("x", "allocs", [head] * 3)],
+                     accepted={("x", "allocs"): 1.0})
+            self.assertEqual(r["rows"][0].get("accepted"), accepted, head)
+        for head, accepted in ((9000, True), (9001, None)):
+            r = pair([one("l", "text_size", 0)],
+                     [one("l", "text_size", head)],
+                     accepted={("l", "text_size"): 4904})
+            self.assertEqual(r["rows"][0].get("accepted"), accepted, head)
+        # Another metric of the name is not accepted.
+        r = pair([one("x", "ir", [100.0])], [one("x", "ir", [104.0])],
+                 accepted={("x", "allocs"): 9})
+        self.assertNotIn("accepted", r["rows"][0])
+
+    def test_the_accept_command_only_for_new_reds(self):
+        r = fixtures_report()
+        _, text = bench_report.note(r, "…", code, commands=True)
+        self.assertIn("accept: ` /ci perf accept IsSubclass ` or "
+                      "`/ci perf accept all` · [run]", text)
+        self.assertNotIn("/ci perf", bench_report.note(r, "…", code)[1])
+
+
 # Two callgrind dumps of one region in benchmark-measure's kept form:
 # own code, clang (linked into the own library), libc; the cost after a
 # calls= line is the callee's (inclusive), not the caller's own.
@@ -414,7 +509,7 @@ class TestReport(unittest.TestCase):
                dict(r, rows=[dict(r["rows"][0], name="a\u202eb")]),
                dict(r, rows=[dict(r["rows"][0], base=-1)]),
                dict(r, rows=[dict(r["rows"][0], base=10 ** 400)]),
-               dict(r, rows=[dict(r["rows"][0], accepted=True)]),
+               dict(r, rows=[dict(r["rows"][0], accepted=False)]),
                dict(r, rows=[dict(red, why=dict(red["why"], noise=1))]),
                dict(r, rows=[dict(red, why={"by": {"jit": 1}})]),
                dict(r, rows=[dict(red, why={"by": {"own": 10 ** 400}})]),
@@ -462,8 +557,17 @@ class TestMain(unittest.TestCase):
         self.assertEqual(rc, 0)
         gate = self.thresholds('{"gate": ["ir"]}')
         self.assertEqual(self.run_main("--thresholds", gate)[0], 1)
-        self.assertIn("::error title=benchmark-compare::12 red rows of a "
+        self.assertIn("::error title=benchmark-compare::12 new red rows of a "
                       "gating metric", self.log)
+        # Not once the CI users accept them.
+        accepted = {(r["name"], r["metric"]): 1e6 for r in HEAD["results"]}
+        with mock.patch.object(compare, "accepted_rows",
+                               return_value=accepted) as a, \
+                mock.patch.dict(compare.os.environ,
+                                {"GITHUB_REPOSITORY": "o/r"}):
+            self.assertEqual(self.run_main("--thresholds", gate,
+                                           "--pull-request", "7")[0], 0)
+        a.assert_called_once_with("o/r", mock.ANY, 7)
         gate = self.thresholds('{"gate": ["text_size"]}')
         self.assertEqual(self.run_main("--thresholds", gate)[0], 0)
 

@@ -1,8 +1,9 @@
 # Bot commands
 
 `.github/workflows/bot-commands.yml` lets the users a repository lists
-act on a pull request's CI from a comment: re-run what failed, or change
-how observes-change measures the change against its baseline. Each
+act on a pull request's CI from a comment: re-run what failed, change
+how observes-change measures the change against its baseline, or accept
+a benchmark row that got slower. Each
 comment GitHub posts mails everyone watching the pull request, so the bot
 replies only to `/ci help` and to a `/ci` line it cannot read;
 everything else it reacts to, and records in the pull request's status
@@ -21,13 +22,15 @@ per line, and other text around them. Any other line is prose and is
 ignored without a word, so is a line inside a code fence: `please /ci
 rerun`, ` /ci rerun` (indented), `/CI rerun`, `/cirerun`, `/rerun`.
 Verbs and options are lowercase and have one spelling each. `/ci` alone
-is `/ci help`. Only new comments are read, not edits: to correct one,
-post another.
+is `/ci help`. `/ci perf accept` and `unaccept` take a row's name: the
+rest of the line, spaces inside it kept. Only new comments are read, not
+edits: to correct one, post another.
 
 | Kind | Command | Who | What it does |
 | --- | --- | --- | --- |
 | Action | `/ci rerun [failed\|all]` | listed | `failed`, the default: re-runs the failed, cancelled and timed-out jobs of the head commit's CI (GitHub's "Re-run failed jobs"), e.g. a macOS job no runner took. `all`: re-runs every job. |
 | Setting | `/ci baseline full\|skip\|auto` | listed | How [observes-change](observes-change.md) measures the change from the next run on. `full`: every platform re-checks the touched tests against the baseline (the `full-baseline` label). `skip`: the change has no baseline to measure against (the `no-baseline-check` label). `auto`: neither label, as usual. Each removes the other's label; set by hand together, `skip` wins. Re-runs nothing. |
+| Setting | `/ci perf accept <row>\|all`, `/ci perf unaccept <row>\|all` | listed | Accepts a red row of the [Perf note](benchmarks.md#reading-the-perf-line) of the head commit, by its name as the note shows it (the rest of the line; backticks around it optional), or `all` of them: from the next benchmark run, the row counts as accepted, not new, and does not fail the benchmarks' check, while it rises no further than it had on that commit plus one threshold. `unaccept` takes a row, or all, back. The note suggests the command for its worst new row, ready to copy. Re-runs nothing. |
 | Info | `/ci help [verb]` | anyone | Replies with the commands, or one verb's, and a link to this page. Other words after it are ignored. |
 
 A setting changes what the next run does, and nothing else; to apply it
@@ -44,6 +47,30 @@ and, once that is settled:
 ```
 /ci baseline auto
 ```
+
+An accepted row stays accepted on later pushes, until unaccepted, as
+long as it rises no further than it had when it was accepted plus one
+threshold (2% more instructions, half an allocation per call, 4096 B of
+`.text`): a later push that makes it worse makes it new again, and
+accepting it again holds it to its new rise.
+
+```
+GetFunctionAddress builds its error message now; expected.
+/ci perf accept E GetFunctionAddress(null)
+```
+
+The accepted rows are the bot's own state, kept in the hidden block of
+the status comment, which only the bot's token can edit;
+[benchmark-compare](benchmarks.md) reads them from there, through the
+API, taking only the comment the bot wrote. A row can be accepted only
+if the head commit's Perf note has it red, or it was unaccepted since,
+so a typo fails (😕) and changes nothing; one accepted already is
+counted apart ("0 rows, 1 accepted already"). An unaccepted row goes
+back to the red rows the bot keeps, at the rise it was accepted at
+unless the note has it red at a new rise, so that it can be accepted
+again at once (once the head commit's Perf note is there); the next
+Perf note replaces them. An unaccept that would not fit fails. To apply
+an acceptance now, re-run the benchmark job.
 
 The head commit's CI is its runs from `pull_request` events, one page
 of 100, made before the command's comment: a push after the comment

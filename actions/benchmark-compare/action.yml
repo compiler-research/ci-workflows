@@ -3,8 +3,8 @@ description: >-
   Compare a pull request's base and head run records, row by row. Writes
   the benchmark-report artifact that ci-status's Perf note reads, and the
   full table to the step summary. Fails only on a red row of a metric that
-  .github/benchmarks/thresholds.json lists under gate. See
-  docs/benchmarks.md.
+  .github/benchmarks/thresholds.json lists under gate and the CI users did
+  not accept (/ci perf accept). See docs/benchmarks.md.
 
 inputs:
   head:
@@ -23,6 +23,12 @@ inputs:
   renames:
     description: The renamed rows, old name to new.
     default: '.github/benchmarks/renames.json'
+  token:
+    description: >-
+      Reads the pull request's status comment, for the rows the CI users
+      accepted with /ci perf accept: the job's token, with
+      pull-requests: read.
+    default: ${{ github.token }}
   dumps:
     description: >-
       benchmark-measure's dumps output (keep-dumps), for where the
@@ -45,12 +51,15 @@ runs:
         THRESHOLDS: ${{ inputs.thresholds }}
         RENAMES: ${{ inputs.renames }}
         DUMPS: ${{ inputs.dumps }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        PULL_REQUEST: ${{ github.event.pull_request.number || '0' }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
       run: |
         mkdir -p "$RUNNER_TEMP/benchmark-report"
         rc=0
         python3 "$GITHUB_ACTION_PATH/compare.py" --head "$HEAD_RECORD" \
-          --base "$BASE_RECORD" --dumps "$DUMPS" \
+          --base "$BASE_RECORD" \
+          --dumps "$DUMPS" --pull-request "$PULL_REQUEST" \
           --thresholds "$THRESHOLDS" --renames "$RENAMES" \
           --report "$RUNNER_TEMP/benchmark-report/report.json" \
           --run-url "$RUN_URL" || rc=$?
@@ -66,6 +75,6 @@ runs:
         name: benchmark-report
         path: ${{ runner.temp }}/benchmark-report/report.json
         retention-days: 14
-        # A re-run of the job replaces it: ci-status refuses a run with
-        # two.
+        # A re-run of the job (to apply an acceptance) replaces it:
+        # ci-status refuses a run with two.
         overwrite: true

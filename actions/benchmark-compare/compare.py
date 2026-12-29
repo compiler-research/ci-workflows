@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Compares the run records of a pull request's base and head.
 
-  compare.py --head H --base B [--dumps DIR] [settings] [outputs]
+  compare.py --head H --base B [--dumps DIR] [--pull-request N]
+             [settings] [outputs]
 
   settings: --thresholds F (.github/benchmarks/thresholds.json)
             --renames F    (.github/benchmarks/renames.json)
@@ -31,11 +32,18 @@ Per name and metric (docs/benchmarks.md, RFC section 5.1):
 --dumps holds benchmark-measure's kept callgrind dumps (base/, head/): the
 red rows say where their instructions moved.
 
-The job fails (exit 1) only on a red row of a metric thresholds.json
-lists under "gate". The gate stops an honest regression: the job runs
-the pull request's code, which could change what this step reads, so it
-is not a security boundary (docs/benchmarks.md). A record that does not
-load fails the job too: it is no comparison.
+With --pull-request, the rows the CI users accepted with /ci perf accept
+(docs/bot-commands.md) are read from the pull request's status comment,
+through the API with GITHUB_TOKEN: only the bot's comment, whose hidden
+block only the bot-commands job writes them to, each with how far it
+rose when it was accepted (bench_report.amount()). A red row that rose no
+more than that plus its threshold is counted apart and does not fail the
+job; one that rose further is new again. The job fails (exit 1) only on a
+new red row of a metric thresholds.json lists under "gate". The gate
+stops an honest regression: the job runs the pull request's code, which
+could change what this step reads, so it is not a security boundary
+(docs/benchmarks.md). A record that does not load fails the job too: it
+is no comparison.
 """
 
 import argparse
@@ -52,8 +60,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent
                        / "github-lib"))
 import bench_record  # noqa: E402
 import bench_report  # noqa: E402
+import status_comment  # noqa: E402
 from bench_record import median  # noqa: E402
-from gh_rest import code  # noqa: E402
+from gh_rest import GitHub, code  # noqa: E402
 
 # Shown as mean ± sd and marked ⚠ beyond their threshold; never red.
 WATCH = bench_report.WATCH
@@ -130,10 +139,22 @@ def look(bs, hs, t: float) -> str:
     return "look" if abs(d) > t and apart else "info"
 
 
+def slack(metric: str, cfg: dict) -> float:
+    """How much further than its accepted amount a red row may rise and
+    stay accepted: one threshold of its red rule, in that rule's unit."""
+    if metric == "ir":
+        return cfg["threshold"]["ir"]
+    if metric == "allocs":
+        return ALLOC_STEP
+    return TEXT_STEP
+
+
 def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
-                 dumps=None) -> dict:
-    """\\p dumps: the directory of the kept callgrind dumps."""
+                 dumps=None, accepted=None) -> dict:
+    """\\p dumps: the directory of the kept callgrind dumps; \\p accepted:
+    (name, metric) -> the amount it was accepted at."""
     h, b = by_key(head, renames), by_key(base, renames)
+    accepted = accepted or {}
     rows = []
     for name, metric in sorted(h.keys() | b.keys()):
         bs, hs = b.get((name, metric)), h.get((name, metric))
@@ -153,6 +174,10 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
         row = {"name": name, "metric": metric,
                "base": mid(bs) if bs else None,
                "head": mid(hs) if hs else None, "class": c}
+        was = accepted.get((name, metric))
+        if c == "red" and was is not None and bench_report.amount(row) \
+                <= was + slack(metric, cfg):
+            row["accepted"] = True
         if metric in WATCH and c != "nc" and min(len(bs), len(hs)) > 1:
             row["spread"] = [bench_report.mean_sd(bs),
                              bench_report.mean_sd(hs)]
@@ -168,6 +193,18 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             "rows": out}
 
 
+def accepted_rows(repo: str, token: str, pr: int) -> dict:
+    """(name, metric) -> the amount the CI users accepted it at on pull
+    request \\p pr, from the hidden block of the bot's status comment;
+    none, with a warning, if it cannot be read."""
+    try:
+        c = status_comment.find(GitHub(repo, token), pr)
+        data = status_comment.load(c.get("body") or "") if c else None
+    except (OSError, ValueError) as e:
+        print("::warning title=benchmark-compare::accepted rows not read "
+              f"({type(e).__name__})")
+        return {}
+    return {(n, m): a for n, m, a in status_comment.accepted(data)}
 
 
 # ---- attribution -----------------------------------------------------------
@@ -368,13 +405,18 @@ def main(argv=None) -> int:
     ap.add_argument("--note", default="")
     ap.add_argument("--run-url", default="")
     ap.add_argument("--dumps", default="")
+    ap.add_argument("--pull-request", type=int, default=0)
     a = ap.parse_args(argv)
     cfg = settings(a.thresholds)
     renames = bench_record.renames(a.renames)
     try:
         head = bench_record.load(a.head)
+        accepted = accepted_rows(
+            os.environ["GITHUB_REPOSITORY"], os.environ.get(
+                "GITHUB_TOKEN", ""), a.pull_request) \
+            if a.pull_request else {}
         report = head_to_head(head, bench_record.load(a.base), cfg, renames,
-                              a.dumps)
+                              a.dumps, accepted)
     except (OSError, ValueError) as e:
         print(f"::error title=benchmark-compare::no comparison: {e}")
         return 1
@@ -390,7 +432,8 @@ def main(argv=None) -> int:
                               os.environ.get("GITHUB_STEP_SUMMARY"))):
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(md)
-    reds = [r for r in report["rows"] if r["class"] == "red"]
+    reds = [r for r in report["rows"]
+            if r["class"] == "red" and bench_report.new(r)]
     gated = [r for r in reds if r["metric"] in cfg["gate"]]
     gho = os.environ.get("GITHUB_OUTPUT")
     if gho:
@@ -398,7 +441,7 @@ def main(argv=None) -> int:
             fh.write(f"regressions={len(reds)}\n")
     print(line)
     if gated:
-        print(f"::error title=benchmark-compare::{len(gated)} red rows "
+        print(f"::error title=benchmark-compare::{len(gated)} new red rows "
               "of a gating metric, e.g. " + ", ".join(
                   f"{r['name']} {r['metric']} {bench_report.delta(r)}"
                   for r in gated[:3]), flush=True)

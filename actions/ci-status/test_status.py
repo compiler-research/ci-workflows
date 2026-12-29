@@ -1065,6 +1065,7 @@ def fixture(name):
 REPORT = compare.head_to_head(fixture("head.json.gz"),
                               fixture("base.json.gz"),
                               compare.settings(""), {})
+RED = compare.bench_report.red_rows(REPORT)
 HEAD = REPORT["head_sha"]
 PERF_RUN = {"id": 5, "head_sha": HEAD, "head_branch": "feature",
             "head_repository": {"full_name": "dev/r"},
@@ -1102,6 +1103,8 @@ class TestPerf(unittest.TestCase):
             "[run](https://github.com/o/r/actions/runs/5) · "
             f"{status.bench_report.HELP}"), text)
         self.assertIn("IsSubclass", key)
+        self.assertEqual(got["red"], RED)
+        self.assertEqual(len(RED), 15)
 
     def test_only_the_runs_own_pull_request(self):
         for pr in (perf_pr(repo="other/r"), perf_pr(ref="main"),
@@ -1157,6 +1160,30 @@ class TestPerfInTheComment(unittest.TestCase):
         self.completed(data)
         body = status.status_comment.render(data)
         self.assertIn("- **Perf:** 🔴 12 · 🟢 3", body)
+        # The red rows, for /ci perf accept; the accepted ones stay.
+        self.assertEqual(data["perf"], {"sha": HEAD, "red": RED})
+        # A new note's red rows replace the old ones; the accepted stay.
+        x = ["x", "ir", 1.0]
+        data["perf"].update(red=[["old", "ir", 1.0]], accepted=[x])
+        self.completed(data)
+        self.assertEqual(data["perf"], {"sha": HEAD, "accepted": [x],
+                                        "red": RED})
+        self.assertTrue(status.status_comment.checked(data))
+
+    def test_the_red_rows_fit_beside_the_accepted(self):
+        sc = status.status_comment
+        data = self.comment(HEAD)
+        # As many long accepted rows as leave room for half the red ones.
+        taken = sc.perf_fit(
+            [["n%03d" % i + "x" * 190, "ir", 1.0] for i in range(200)],
+            sc.MAX_PERF_CHARS - sc.perf_chars(RED) // 2)
+        data["perf"] = {"accepted": taken}
+        room = sc.MAX_PERF_CHARS - sc.perf_chars(taken)
+        self.assertLess(room, sc.perf_chars(RED))
+        self.completed(data)
+        self.assertEqual(data["perf"]["red"], sc.perf_fit(RED, room))
+        self.assertLess(len(data["perf"]["red"]), len(RED))
+        self.assertTrue(sc.checked(data))
 
     def test_perf_alone_reads_no_observes(self):
         data = self.comment(HEAD)

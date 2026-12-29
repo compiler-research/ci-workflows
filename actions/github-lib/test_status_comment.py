@@ -13,6 +13,51 @@ from gh_rest import BOT, code
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
+class TestPerfBlock(unittest.TestCase):
+    def test_checked(self):
+        d = sc.empty()
+        for perf in ({}, {"sha": "a" * 40, "red": [["E x(y) <z>", "ir",
+                                                     2.5]]},
+                     {"accepted": [["a`b", "allocs", -1]]}):
+            self.assertTrue(sc.checked(dict(d, perf=perf)), perf)
+        for perf in ({"sha": "abc"}, {"red": "x"}, {"red": [1]},
+                     {"red": ["x"]}, {"accepted": [["a\nb", "ir", 1]]},
+                     {"accepted": [[" x", "ir", 1]]},
+                     {"accepted": [["x", "IR", 1]]},
+                     {"accepted": [["x", "ir", True]]},
+                     {"accepted": [["x", "ir", float("nan")]]},
+                     {"accepted": [["x", "ir", 10 ** 400]]},
+                     {"accepted": [["x", "ir"]]},
+                     {"accepted": [["x", "ir", 1]] * 201},
+                     {"other": []}, []):
+            self.assertFalse(sc.checked(dict(d, perf=perf)), perf)
+        self.assertEqual(sc.accepted(dict(d, perf={"accepted": [
+            ["x", "ir", 1.5]]})), [("x", "ir", 1.5)])
+        self.assertEqual(sc.accepted(None), [])
+
+    def test_the_two_lists_are_bounded_together(self):
+        # 200 rows of 190-character names each, red and accepted: GitHub
+        # would refuse the comment.
+        rows = [["n%03d" % i + "x" * 186, "ir", 1.0] for i in range(200)]
+        d = sc.empty()
+        self.assertFalse(sc.checked(dict(d, perf={"red": rows,
+                                                  "accepted": rows})))
+        fit = sc.perf_fit(rows, sc.MAX_PERF_CHARS)
+        self.assertLess(len(fit), len(rows))
+        self.assertEqual(fit, rows[:len(fit)])
+        self.assertLessEqual(sc.perf_chars(fit), sc.MAX_PERF_CHARS)
+        self.assertGreater(sc.perf_chars(rows[:len(fit) + 1]),
+                           sc.MAX_PERF_CHARS)
+        self.assertTrue(sc.checked(dict(d, perf={"red": fit})))
+        d["perf"] = {"sha": A, "red": fit,
+                     "accepted": sc.perf_fit(rows, 0)}
+        self.assertLess(len(sc.render(d)), sc.MAX_BODY)
+        # A row the reader would refuse is not written: from 0.001 to
+        # 1e10 instructions, +1e15%.
+        self.assertEqual(sc.perf_fit([["x", "ir", 1e15], ["y", "ir", 1.0]],
+                                     sc.MAX_PERF_CHARS), [["y", "ir", 1.0]])
+
+
 class FakeGitHub:
     """Issue comments of pull request 7; clobber() runs after each write.
     With lag, the list of comments does not show the ones made here."""
@@ -338,15 +383,26 @@ class TestUpdate(unittest.TestCase):
 
     def test_nothing_new_posts_nothing(self):
         gh = FakeGitHub()
-        sc.update(gh, 7, lambda d: sc.record(d, A))
+        self.assertIs(sc.update(gh, 7, lambda d: sc.record(d, A)), False)
         self.assertEqual(gh.comments, [])
 
     def test_create_makes_the_comment_without_news(self):
         gh = FakeGitHub()
-        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertTrue(sc.update(gh, 7, lambda d: sc.record(d, A),
+                                  create=True))
         self.assertIn("No notes yet.", gh.comments[0]["body"])
-        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertTrue(sc.update(gh, 7, lambda d: sc.record(d, A),
+                                  create=True))
         self.assertEqual(gh.writes, 1)
+
+    def test_a_block_left_alone_is_not_written(self):
+        # Of a version this code does not know: nothing holds the change.
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT}, "body": (
+            sc.MARKER + "\n<!-- ci-status-data:"
+            + sc.base64.b64encode(b'{"version": 99}').decode() + " -->")}])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIs(sc.update(gh, 7, self.mac(), create=True), False)
+        self.assertEqual(gh.writes, 0)
 
     def test_a_comment_made_here_is_read_back_by_id(self):
         gh = FakeGitHub(lag=True)

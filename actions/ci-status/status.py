@@ -491,7 +491,7 @@ def observes(gh, env, run: dict) -> dict:
     return observed(json.loads(raw), run_url(env, run))
 
 
-def perf(gh, env, run: dict, pr: dict) -> dict:
+def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
     """The Perf note of run \\p run's benchmark-report for \\p pr, if any.
     Only for the pull request whose head is the run's: its repository,
     branch and commit (another fork's can share the commit); and only if
@@ -512,9 +512,11 @@ def perf(gh, env, run: dict, pr: dict) -> dict:
     if got.get("status") not in ("ahead", "identical"):
         raise ValueError(f"base {short(report['base_sha'])} is not in "
                          f"{pr['base']['ref']}")
-    key, text = bench_report.note(report, run_url(env, run), code)
+    key, text = bench_report.note(report, run_url(env, run), code,
+                                  commands)
     return {"notes": {PERF_KIND: (key, text,
-                                  bench_report.why(report, code))}}
+                                  bench_report.why(report, code))},
+            "red": bench_report.red_rows(report)}
 
 
 def unstarted(job: dict) -> bool:
@@ -622,8 +624,21 @@ def change(data: dict, sha: str, got: dict, settings=None,
             best_effort("perf", recheck) != sha:
         got["notes"] = {k: v for k, v in got.get("notes", {}).items()
                         if k != PERF_KIND}
+    # The red rows of the head's Perf note: what /ci perf accept takes, as
+    # many as fit beside the accepted ones.
+    red = got.pop("red", None)
+    perf = data.get("perf", {})
+    if red is not None:
+        red = status_comment.perf_fit(red, status_comment.MAX_PERF_CHARS - (
+            status_comment.perf_chars(perf.get("accepted", []))))
+    if red is not None and PERF_KIND in got.get("notes", {}) and \
+            (perf.get("sha"), perf.get("red")) != (sha, red):
+        data["perf"] = dict(perf, sha=sha, red=red)
+        news = True
+    else:
+        news = False
     events, old = got.pop("events", []), got.pop("old", False)
-    news = status_comment.record(data, sha, **got)
+    news = status_comment.record(data, sha, **got) or news
     # event() makes the build, on top: not for one a newer push followed.
     if not old or any(b["sha"] == sha for b in data["builds"]):
         for key, text in events:
@@ -717,10 +732,12 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
             # its run ended.
             got = dict({} if old else note or {}, old=old)
             if "perf" in show and expected and not old:
-                more = best_effort("perf", perf, gh, env, run, pr) or {}
+                more = best_effort("perf", perf, gh, env, run, pr,
+                                   bot) or {}
                 if more:
                     got["notes"] = {**got.get("notes", {}),
                                     **more["notes"]}
+                    got["red"] = more["red"]
                     got["recheck"] = lambda: gh.call(
                         "GET", f"pulls/{int(pr['number'])}")["head"]["sha"]
             if "runs" in show:

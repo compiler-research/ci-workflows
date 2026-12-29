@@ -31,15 +31,17 @@ ROW = {"name", "metric", "base", "head", "class"}
 # Never red, never failing: shown as mean ± sd, ⚠ beyond their threshold
 # (the report's "threshold", in %).
 WATCH = ("real_time", "peak_rss")
-# A row may also say why it moved ("why": its change in instructions per
+# A row may also say that the CI users accepted it ("accepted": true,
+# /ci perf accept), why it moved ("why": its change in instructions per
 # call by origin, from benchmark-measure's kept callgrind dumps, with at
 # most MAX_TOP functions that changed most);
 # and a WATCH row its runs' spread ("spread": [[mean, sd] of the base, of
 # the head]).
-OPTIONAL = {"why", "spread"}
+OPTIONAL = {"accepted", "why", "spread"}
 ORIGINS = ("own", "clang/LLVM", "libstdc++", "libc", "other")
 ORIGIN = {"own": "this patch's code"}
 MAX_TOP, MAX_WHY = 2, 8
+MAX_RED = 200       # status_comment.MAX_PERF_NAMES
 MAX_PROCESSES = 3   # the processes whose RSS and time the note shows
 DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
         "docs/benchmarks.md")
@@ -97,6 +99,7 @@ def check(data, head_sha: str) -> dict:
         raise Invalid("rows is not a list of at most 5000")
     for r in rows:
         if not (isinstance(r, dict) and ROW <= set(r) <= ROW | OPTIONAL
+                and r.get("accepted", True) is True
                 and checked_why(r.get("why", {}))
                 and ("spread" not in r or r["metric"] in WATCH
                      and checked_spread(r["spread"]))):
@@ -187,10 +190,48 @@ def rise(r: dict) -> float:
     return r["head"] - r["base"]
 
 
-def counts(rows: list) -> str:
+def new(r: dict) -> bool:
+    return not r.get("accepted")
+
+
+def amount(r: dict) -> float:
+    """How far a row rose, in the unit of its red rule: % for ir, per call
+    for allocs, bytes for .text; 0 for a row not on both sides. What /ci
+    perf accept keeps, and a later push's row is held to."""
+    if r["base"] is None or r["head"] is None:
+        return 0.0
+    if r["metric"] == "ir":
+        return round(pct_of(r), 2)
+    return round(r["head"] - r["base"], 2)
+
+
+def pct_of(r: dict) -> float:
+    return 100 * (r["head"] - r["base"]) / r["base"] if r["base"] else 0.0
+
+
+def red_rows(report: dict) -> list:
+    """[name, metric, amount] of the new red rows, worst first: what /ci
+    perf accept takes."""
+    rows = sorted((r for r in report["rows"] if r["class"] == "red"
+                   and new(r)), key=rise, reverse=True)
+    return [[r["name"], r["metric"], amount(r)] for r in rows][:MAX_RED]
+
+
+def tally(rows: list) -> dict:
+    """\\p rows' counts per class, a red row's under red if new, else
+    under accepted."""
     n = {c: sum(r["class"] == c for r in rows) for c in CLASSES}
+    n["accepted"] = sum(r["class"] == "red" and not new(r) for r in rows)
+    n["red"] -= n["accepted"]
+    return n
+
+
+def counts(rows: list) -> str:
+    n = tally(rows)
     parts = [f"{MARK[c]} {n[c]}" for c in ("red", "green", "neutral")
              if n[c] or c != "green"]
+    if n["accepted"]:
+        parts[0] = f"🔴 {n['red']} new · {n['accepted']} accepted"
     if n["nc"]:
         parts.append(f"{n['nc']} n/c")
     return " · ".join(parts)
@@ -206,7 +247,7 @@ def why(report: dict, code) -> list:
     out = []
     for r in rows:
         w = r["why"]
-        mark = MARK.get(r["class"], "")
+        mark = MARK.get(r["class"], "") + ("" if new(r) else " accepted")
         line = f"{mark} {code(r['name'])} {delta(r)}"
         if per_call(r):
             line += f" ({per_call(r)})"
@@ -226,8 +267,10 @@ def why(report: dict, code) -> list:
     return out
 
 
-def note(report: dict, url: str, code) -> tuple:
-    """(key, text) of the Perf note; \\p code makes a code span."""
+def note(report: dict, url: str, code, commands: bool = False) -> tuple:
+    """(key, text) of the Perf note; \\p code makes a code span. With
+    \\p commands, a new red row brings the /ci perf accept commands that
+    would accept it, ready to copy."""
     rows = report["rows"]
     by = {m: [r for r in rows if r["metric"] == m] for m in SHOWN}
     parts, key = [], [report["mode"], report["base_sha"][:7]]
@@ -237,11 +280,12 @@ def note(report: dict, url: str, code) -> tuple:
         rs = by[metric]
         if not rs:
             continue
-        reds = sorted((r for r in rs if r["class"] == "red"),
+        reds = sorted((r for r in rs if r["class"] == "red" and new(r)),
                       key=rise, reverse=True)[:MAX_WORST]
         if metric == "text_size":
             text = " · ".join(f"{shown} n/c" if r["class"] == "nc" else
                               f"{shown} {MARK[r['class']]} {delta(r)}"
+                              + ("" if new(r) else " (accepted)")
                               for r in rs)
             key.append(text)
             parts.append(text)
@@ -261,11 +305,11 @@ def note(report: dict, url: str, code) -> tuple:
     procs = [r for r in rows if r["metric"] == "peak_rss"
              and "spread" in r][:MAX_PROCESSES]
     named = {r["name"] for r in procs}
-    looks = sum(r["class"] == "look" and r["metric"] != "peak_rss"
-                and r["name"] not in named for r in rows)
+    looks = [r for r in rows if r["class"] == "look"
+             and r["metric"] != "peak_rss" and r["name"] not in named]
     if looks:
-        parts.append(f"time ⚠ {looks} moved > {t['real_time']:g}%")
-        key.append(f"look {looks}")
+        parts.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%")
+        key.append(f"look {len(looks)}")
     for p in procs:
         text = f"{code(p['name'])}: RSS {spread(p, t['peak_rss'])}"
         time = next((r for r in rows if r["name"] == p["name"]
@@ -278,5 +322,12 @@ def note(report: dict, url: str, code) -> tuple:
         parts.append("no comparable results")
     # Why: a row's rebuild noise needs the nightly's rebuild records.
     parts.append(f"{NOISE} not measured yet")
+    # The worst new red row of the first metric that has one.
+    worst = next((max(rs, key=rise) for rs in (
+        [r for r in by[m] if r["class"] == "red" and new(r)] for m in SHOWN)
+        if rs), None)
+    if commands and worst:
+        parts.append("accept: " + code(f"/ci perf accept {worst['name']}")
+                     + " or `/ci perf accept all`")
     return (" / ".join(key),
             " · ".join(parts) + f" · [run]({url}) · {HELP}")

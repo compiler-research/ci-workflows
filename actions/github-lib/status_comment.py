@@ -69,6 +69,22 @@ SETTING = re.compile(r"[a-z-]{1,20}")
 # "events", each a time, a key and a text, added within VERSION 1. Writers
 # from before keep them, as they write back the whole block.
 MAX_EVENTS = 30
+# The benchmarks' state: the block's optional "perf", added within
+# VERSION 1. "sha" and "red": the red rows of the latest Perf note,
+# ci-status's, and the rows unaccepted since, the bot's; "accepted": the
+# rows the CI users accepted with /ci perf, the bot's, which
+# benchmark-compare reads. A row is [name, metric, how far it rose]
+# (bench_report.amount()), its name as the report has it
+# (bench_record.NAME); the block is base64, never rendered. An accepted
+# row leaves "red", so that a row is in one list only, unless it rose
+# past its acceptance. The two lists take at most MAX_PERF_CHARS of JSON
+# together, and a writer writes only rows that checked() takes: no report
+# and no acceptance can lose the block.
+PERF_KEYS = {"sha", "red", "accepted"}
+MAX_PERF_NAMES = 200
+MAX_PERF_CHARS = 16000
+PERF_NAME = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,199}")
+PERF_METRIC = re.compile(r"[a-z_]{1,20}")
 
 
 def now() -> str:
@@ -121,9 +137,50 @@ def checked(data) -> bool:
             text(v) and SETTING.fullmatch(k) and SETTING.fullmatch(v)
             for k, v in settings.items())):
         return False
+    perf = data.get("perf", {})
+    if not (isinstance(perf, dict) and set(perf) <= PERF_KEYS
+            and SHA.fullmatch(str(perf.get("sha", "0" * 40)))
+            and all(isinstance(perf.get(k, []), list)
+                    and len(perf.get(k, [])) <= MAX_PERF_NAMES
+                    and all(perf_row(r) for r in perf.get(k, []))
+                    for k in ("red", "accepted"))
+            and perf_chars(perf.get("red", []))
+            + perf_chars(perf.get("accepted", [])) <= MAX_PERF_CHARS):
+        return False
     now = data.get("now", {})
     return isinstance(now, dict) and all(
         k in NOW and text(t) for k, t in now.items())
+
+
+def perf_row(r) -> bool:
+    """Whether \\p r is a row of the perf state: [name, metric, amount]."""
+    return (isinstance(r, list) and len(r) == 3 and isinstance(r[0], str)
+            and PERF_NAME.fullmatch(r[0]) and isinstance(r[1], str)
+            and PERF_METRIC.fullmatch(r[1])
+            and isinstance(r[2], (int, float)) and not isinstance(r[2], bool)
+            and -1e12 < r[2] < 1e12)    # neither NaN nor an int too big
+
+
+def perf_chars(rows: list) -> int:
+    return len(json.dumps(rows))
+
+
+def perf_fit(rows: list, room: int) -> list:
+    """The first of \\p rows that fit in \\p room characters of JSON, of
+    those that checked() takes: a writer writes only what it reads."""
+    out = []
+    for r in [r for r in rows if perf_row(r)][:MAX_PERF_NAMES]:
+        if perf_chars(out + [r]) > room:
+            break
+        out.append(r)
+    return out
+
+
+def accepted(data) -> list:
+    """The rows the CI users accepted, [name, metric, amount] each, from a
+    loaded block."""
+    return [tuple(r) for r in (data or {}).get("perf", {}).get("accepted",
+                                                              [])]
 
 
 def load(body: str):
@@ -393,9 +450,10 @@ def previous(gh, pr: int, sha: str):
 
 
 def update(gh, pr: int, change, history: str = "",
-           create: bool = False, commands=None) -> None:
-    """Applies change(data) -> bool to the comment. Only with \\p create
-    is the comment made, news or not: any other writer only adds to it.
+           create: bool = False, commands=None) -> bool:
+    """Applies change(data) -> bool to the comment; whether the comment
+    holds it. Only with \\p create is the comment made, news or not: any
+    other writer only adds to it.
     With \\p history, the comment's history is shown that way from now on;
     without, as it was. A bool \\p commands says from now on whether the
     repository takes bot commands, which links their documentation; None
@@ -416,7 +474,7 @@ def update(gh, pr: int, change, history: str = "",
             else find(gh, pr)
         data = load(c["body"] or "") if c else empty()
         if data is None:
-            return
+            return False
         news = change(data)
         if history and data["history"] != history:
             data["history"], news = history, True
@@ -427,7 +485,7 @@ def update(gh, pr: int, change, history: str = "",
             news = True
         body = fit(data, f"{SERVER}/{gh.repo}/pull/{pr}/checks")
         if (not (c or create)) or (c and not news and c["body"] == body):
-            return
+            return bool(c)
         if attempt == ATTEMPTS:
             break
         if c:
@@ -439,3 +497,4 @@ def update(gh, pr: int, change, history: str = "",
         time.sleep(2 * (attempt + 1))
     print("::warning title=ci-status::the status comment kept changing "
           "under this edit; it may be missing this build's note")
+    return False
