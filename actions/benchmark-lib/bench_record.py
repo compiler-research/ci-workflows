@@ -14,11 +14,12 @@ SCHEMA = 1
 # Metric -> whether it can gate (head-to-head only); docs/benchmarks.md.
 # The RFC's "instructions" (a hardware counter), "cpu_time" and "cycles"
 # have no producer in these actions yet: they are in schema 1 so that the
-# records of the producer that adds them stay schema 1.
+# records of the producer that adds them stay schema 1. retained_bytes,
+# the bytes a call keeps, is these actions' own.
 METRICS = {
     "ir": True, "instructions": True, "allocs": True, "text_size": True,
     "real_time": False, "cpu_time": False, "cycles": False,
-    "alloc_bytes": False, "peak_rss": False,
+    "alloc_bytes": False, "peak_rss": False, "retained_bytes": False,
 }
 # The metrics stored as one value, not samples; and those stored either
 # way (peak RSS: one value, or one sample per run for its spread).

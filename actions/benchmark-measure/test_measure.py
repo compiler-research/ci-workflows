@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -26,7 +27,9 @@ ENV = "z840-x86_64-u2404-r1"
 # region of its own, which must not count. With "noregion", no region;
 # with "fail", a line on stderr and exit status 3 at the end; with "ab",
 # a region "other" after each op's; a third argument touches that many
-# MiB more before the end.
+# MiB more before the end. BENCH_KEEP: each op keeps a block of that many
+# bytes; below 0, frees one of -BENCH_KEEP bytes that was allocated before
+# the region.
 HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,7 +40,11 @@ void bench_region_begin(const char *) __attribute__((weak));
 void bench_region_end(long) __attribute__((weak));
 static void *cache[5];
 static volatile long sink;
+static long keep;
+static char *older;
 static void op(int k) {
+  if (keep > 0) sink += (long)malloc(keep);
+  if (keep < 0) free(older);
   if (!cache[0])
     for (int i = 0; i < 5; ++i) cache[i] = malloc(100);
   for (int i = 0; i < k; ++i) { char *p = malloc(64 + i); sink += (long)p;
@@ -46,6 +53,7 @@ static void op(int k) {
 int main(int argc, char **argv) {
   const char *e = getenv("BENCH_OPS");
   long n = e ? atol(e) : 50;
+  keep = getenv("BENCH_KEEP") ? atol(getenv("BENCH_KEEP")) : 0;
   int k = atoi(argv[1]);
   if (argc > 2 && !strcmp(argv[2], "noregion")) return 0;
   if (bench_region_begin && fork() == 0) {
@@ -56,6 +64,7 @@ int main(int argc, char **argv) {
   for (long i = 0; i < n; ++i) {
     /* Per op, outside the region: not counted. */
     char *q = malloc(32); sink += (long)q; free(q);
+    if (keep < 0) older = malloc(-keep);
     if (bench_region_begin) bench_region_begin("op");
     op(k);
     if (bench_region_end) bench_region_end(1);
@@ -122,6 +131,20 @@ class TestAlloc(Harness):
         self.assertEqual(self.samples(head, "allocs"), [4.0] * 3)
         self.assertEqual(self.samples(head, "alloc_bytes"),
                          [64 + 65 + 66 + 67.0] * 3)
+        # What it frees it does not keep; the lazy cache cancels out.
+        self.assertEqual(self.samples(head, "retained_bytes"), [0.0] * 3)
+
+    def test_retained_bytes_are_what_a_call_keeps(self):
+        # 1000 bytes is also glibc's usable size of such a block.
+        with mock.patch.dict(os.environ, {"BENCH_KEEP": "1000"}):
+            (head,), _ = self.measure("alloc", f"{self.bin} 2")
+        self.assertEqual(self.samples(head, "retained_bytes"), [1000.0] * 3)
+        self.assertEqual(self.samples(head, "allocs"), [3.0] * 3)
+        # A call that frees more than it keeps: no sample.
+        with mock.patch.dict(os.environ, {"BENCH_KEEP": "-1000"}):
+            (head,), _ = self.measure("alloc", f"{self.bin} 2")
+        self.assertNotIn("retained_bytes", {r["metric"] for r in
+                                            head["results"]})
 
     @unittest.skipUnless(shutil.which("valgrind"), "no valgrind")
     def test_dhat_agrees(self):

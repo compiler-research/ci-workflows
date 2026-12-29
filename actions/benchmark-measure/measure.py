@@ -24,7 +24,9 @@ Per op:
              bytes and its wall time in ns, one sample per run
   alloc      (count(2N) - count(N)) / N from two processes with BENCH_OPS
              N and 2N: first-call and lazy-init allocations cancel out, as
-             in DHAT's N-difference. Also alloc_bytes.
+             in DHAT's N-difference. Also alloc_bytes, and retained_bytes:
+             the bytes a call keeps (live bytes at a region's end minus at
+             its start), none if a call frees more than it keeps.
 
 A region opened again after another adds up with its earlier calls.
 
@@ -237,6 +239,14 @@ def per_op(counter: str, a: dict, b=None) -> dict:
             continue
         out.setdefault("allocs", {})[name] = count
         out.setdefault("alloc_bytes", {})[name] = size
+        try:
+            kept = (int(v2[2]) - int(v1[2])) / (n2 - n1)
+        except (ValueError, IndexError):
+            continue
+        # Why no warning: a case that frees what its set-up made, such as a
+        # destructor's, keeps less than nothing on every run.
+        if kept >= 0:
+            out.setdefault("retained_bytes", {})[name] = kept
     return out
 
 

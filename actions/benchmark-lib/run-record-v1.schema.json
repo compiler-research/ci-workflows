@@ -31,7 +31,7 @@
           "name": {"type": "string", "pattern": "^[\\x21-\\x7e][\\x20-\\x7e]{0,199}$"},
           "metric": {"enum": ["ir", "instructions", "allocs", "text_size",
                               "real_time", "cpu_time", "cycles",
-                              "alloc_bytes", "peak_rss"]},
+                              "alloc_bytes", "peak_rss", "retained_bytes"]},
           "samples": {"type": "array", "minItems": 1,
                       "items": {"type": "number", "minimum": 0}},
           "value": {"type": "number", "minimum": 0}

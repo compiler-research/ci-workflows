@@ -15,7 +15,9 @@
  *              changes or the process ends
  *   time       CLOCK_MONOTONIC nanoseconds
  *   alloc      (libbench_alloc.so only) allocations and requested bytes of
- *              every thread while a region is open
+ *              every thread while a region is open, and the bytes they
+ *              keep: live (usable) bytes at the region's end minus at its
+ *              start, which a free of an older block makes negative
  *
  * One line per name goes to the file BENCH_OUT names, appended with one
  * write(2) and tagged with the pid, so that a child that inherits the
@@ -23,9 +25,9 @@
  *
  *   pid <TAB> counter <TAB> name <TAB> ops <TAB> value [<TAB> more]
  *
- * where alloc's value is the count, and more its bytes. A name that
- * comes again after another gets a line again, which benchmark-measure
- * adds to its earlier ones.
+ * where alloc's value is the count, and more its bytes and the retained
+ * bytes. A name that comes again after another gets a line again, which
+ * benchmark-measure adds to its earlier ones.
  *
  * For callgrind the value is "-": callgrind's dump has it. With the time
  * counter, the process's exit adds its peak RSS (VmHWM, of this program
@@ -67,7 +69,7 @@ static int64_t Start;
 #ifdef BENCH_ALLOC
 /* Why atomics: ORC's worker threads allocate while a region is open. */
 static int Active;
-static int64_t Count, Bytes;
+static int64_t Count, Bytes, Live, Retained, LiveAtBegin;
 #endif
 
 static int64_t now_ns(void) {
@@ -109,10 +111,11 @@ static void emit(void) {
 #ifdef BENCH_ALLOC
   else if (Counter == C_ALLOC)
     n = snprintf(line, sizeof line,
-                 "%d\t%s\t%s\t%ld\t%lld\t%lld\n", (int)getpid(),
+                 "%d\t%s\t%s\t%ld\t%lld\t%lld\t%lld\n", (int)getpid(),
                  names[Counter], Name, Ops,
                  (long long)__atomic_load_n(&Count, __ATOMIC_RELAXED),
-                 (long long)__atomic_load_n(&Bytes, __ATOMIC_RELAXED));
+                 (long long)__atomic_load_n(&Bytes, __ATOMIC_RELAXED),
+                 (long long)Retained);
 #endif
   else
     n = snprintf(line, sizeof line, "%d\t%s\t%s\t%ld\t%lld\n", (int)getpid(),
@@ -131,6 +134,7 @@ static void emit(void) {
 #ifdef BENCH_ALLOC
   __atomic_store_n(&Count, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&Bytes, 0, __ATOMIC_RELAXED);
+  Retained = 0;
 #endif
 }
 
@@ -151,6 +155,7 @@ void bench_region_begin(const char *name) {
     break;
 #ifdef BENCH_ALLOC
   case C_ALLOC:
+    LiveAtBegin = __atomic_load_n(&Live, __ATOMIC_SEQ_CST);
     __atomic_store_n(&Active, 1, __ATOMIC_SEQ_CST);
     break;
 #endif
@@ -170,6 +175,7 @@ void bench_region_end(long ops) {
 #ifdef BENCH_ALLOC
   case C_ALLOC:
     __atomic_store_n(&Active, 0, __ATOMIC_SEQ_CST);
+    Retained += __atomic_load_n(&Live, __ATOMIC_SEQ_CST) - LiveAtBegin;
     break;
 #endif
   default:
@@ -260,10 +266,16 @@ static void resolve(void) {
 static void counted(void *p, size_t n) {
   if (!p)
     return;
+  __atomic_add_fetch(&Live, (int64_t)malloc_usable_size(p), __ATOMIC_RELAXED);
   if (__atomic_load_n(&Active, __ATOMIC_RELAXED)) {
     __atomic_add_fetch(&Count, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&Bytes, (int64_t)n, __ATOMIC_RELAXED);
   }
+}
+
+static void released(void *p) {
+  if (p && !in_arena(p))
+    __atomic_sub_fetch(&Live, (int64_t)malloc_usable_size(p), __ATOMIC_RELAXED);
 }
 
 void *malloc(size_t n) {
@@ -302,8 +314,14 @@ void *realloc(void *old, size_t n) {
     return p;
   }
   resolve();
+  released(old);
   p = real_realloc(old, n);
-  counted(p, n);
+  if (p)
+    counted(p, n);
+  else if (old && n)
+    /* Failed: the old block is still live. */
+    __atomic_add_fetch(&Live, (int64_t)malloc_usable_size(old),
+                       __ATOMIC_RELAXED);
   return p;
 }
 
@@ -311,6 +329,7 @@ void free(void *p) {
   if (!p || in_arena(p))
     return;
   resolve();
+  released(p);
   real_free(p);
 }
 
