@@ -460,6 +460,12 @@ class TestWaiting(unittest.TestCase):
         self.assertIsNone(self.waiting(gh))
         self.assertEqual(len(gh.paths), 2)
 
+    def test_runs_held_for_approval_queue_nothing(self):
+        held = dict(run(5, "completed"), conclusion="action_required")
+        gh = FakeGitHub(self.routes(**{"actions/runs": runs(held)}))
+        self.assertEqual(self.waiting(gh), f"at T+17m, {status.HELD}")
+        self.assertEqual(len(gh.paths), 1)
+
     def test_no_other_job_leaves_the_clause_out(self):
         gh = FakeGitHub(self.routes(**{
             "/repos/a/x/actions/runs/20/jobs": jobs(job(33, "in_progress"))}))
@@ -819,6 +825,20 @@ class TestMain(unittest.TestCase):
         # No T for a build not in the comment.
         self.assertFalse(status.change(status.status_comment.empty(), NEW, {
             "now": {"Waiting": lambda t0: 1 / 0}}))
+
+    def test_codecov_ends_the_wait_for_approval(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        held, queued = f"at T+2m, {status.HELD}", "at T+2m, 2 jobs had waited."
+        cov = {"notes": {"Coverage": ("c", "c")}}
+        data["now"] = {"Waiting": held, "Infra": "i"}
+        status.change(data, NEW, {"notes": {"macOS": ("mac", "Mac")}})
+        self.assertEqual(data["now"]["Waiting"], held)
+        self.assertTrue(status.change(data, NEW, cov))
+        self.assertEqual(data["now"], {"Infra": "i"})
+        data["now"] = {"Waiting": queued}
+        status.change(data, NEW, cov)
+        self.assertEqual(data["now"], {"Waiting": queued})
 
     def test_a_first_build_has_no_changes(self):
         b, = self.record(previous=None)

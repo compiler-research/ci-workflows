@@ -62,6 +62,10 @@ BUDGET = {"push": 360, "macos": WAIT + GRACE, "waiting": 60, "codecov": 120}
 # Runs that wait for a maintainer's approval, or a deployment's, do nothing
 # meanwhile: no pick to wait for.
 STALLED = {"action_required", "waiting"}
+# The end of the Waiting line while an outside contributor's runs wait for
+# a maintainer's approval, as completed, so none of their jobs queue.
+HELD = ("the push's runs waited for a maintainer's approval to start "
+        "(an outside contributor's pull request).")
 BASELINE_LABELS = (status_comment.FULL, status_comment.SKIP)
 ACTOR = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?")
 # What pick-macos-runner says when it sends the macOS jobs to the Mac; when
@@ -334,10 +338,12 @@ def jobs(gh, run: str) -> list:
 def waiting(gh, env, sha: str, repos: list) -> dict:
     """The Waiting line of build sha: its jobs queued for a self-hosted
     runner, and the other jobs queued with the same labels in \\p repos,
-    from at most MAX_LISTINGS lists of jobs; of T, as change() gives it.
-    None to remove it."""
+    from at most MAX_LISTINGS lists of jobs, or that its runs wait for
+    approval; of T, as change() gives it. None to remove it."""
     at = minute(status_comment.now())
     runs = runs_of(gh, sha)
+    if any(r.get("conclusion") == "action_required" for r in runs):
+        return {"now": {"Waiting": lambda t0: f"at {rel(t0, at)}, {HELD}"}}
     mine = [r for r in runs if r["status"] != "completed"]
     whole = len(runs) < PAGE and len(mine) <= MAX_LISTINGS
     queued = {}   # label set -> its jobs
@@ -495,6 +501,11 @@ def change(data: dict, sha: str, got: dict, settings=None,
     if t0 is None:   # Not in the comment: no lines about now of it.
         return news
     now = {k: t(t0) if callable(t) else t for k, t in now.items()}
+    # No event tells of the approval; Codecov's results, from the build's
+    # runs, mean they started.
+    if "Coverage" in got.get("notes", {}) and \
+            data.get("now", {}).get("Waiting", "").endswith(HELD):
+        now["Waiting"] = None
     return status_comment.present(data, sha, now) or news
 
 
