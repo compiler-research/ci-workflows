@@ -28,6 +28,7 @@ version of that pull request that a later push replaces, built with its
 | path | what |
 | --- | --- |
 | `base.json.gz`, `head.json.gz` | the base's and the head's records as `benchmark-collect` wrote them (gzip -9n): `ir` (callgrind, K=1), `allocs`, `alloc_bytes`, `retained_bytes` (K=3, N=100/200), the start-up's (`--startup`, K=5) and the hot cases' (`--hot=50`, K=15) `real_time` and `peak_rss`, and `.text` |
+| `dumps/{base,head}/*.cg.gz` | six of the 368 regions' callgrind dumps the `ir` step kept (`--keep-dumps`), as `bench_record.dump_file()` names them: `IsSubclass`, `IsSubclass(same)`, `E IsSubclass(null)`, `IsEnumType`, `Construct` and `GetFunctionAddress_str` |
 
 The steps, from a directory with the two checkouts as `base/` and `head/`
 (`BENCH` is `build/unittests/CppInterOp/bin/Release/CppInterOpTests

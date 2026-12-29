@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Unit tests for compare.py and bench_report.py, on the records and some
+of the dumps benchmarks.yml wrote for compiler-research/CppInterOp#1306
+(fixtures/benchmarks), and on small records made here for the rules'
+edges."""
+
+import contextlib
+import gzip
+import io
+import json
+import re
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import compare  # noqa: E402
+from compare import bench_record, bench_report, code  # noqa: E402
+
+CFG = compare.settings("")
+URL = "https://github.com/compiler-research/CppInterOp/actions/runs/1"
+FIX = ROOT / "fixtures" / "benchmarks" / "cppinterop"
+DUMPS = str(FIX / "dumps")
+
+
+def fixture(name):
+    with gzip.open(FIX / name) as fh:
+        return bench_record.check(bench_record.loads(fh.read()))
+
+
+BASE, HEAD = fixture("base.json.gz"), fixture("head.json.gz")
+MAIN, PR, ENV = BASE["commit"], HEAD["commit"], HEAD["env"]
+
+
+
+def rows(report, metric=None):
+    return {r["name"]: r for r in report["rows"]
+            if metric is None or r["metric"] == metric}
+
+
+def classes(report, metric):
+    got = [r["class"] for r in report["rows"] if r["metric"] == metric]
+    return {c: got.count(c) for c in set(got)}
+
+
+def one(name, metric, samples):
+    key = "value" if metric in bench_record.VALUED else "samples"
+    return {"name": name, "metric": metric, key: samples}
+
+
+def rec(commit, results):
+    return {"schema": 1, "commit": commit, "date": "2026-12-29T17:21Z",
+            "env": ENV, "results": results}
+
+
+def pair(results_b, results_h, cfg=CFG, renames=None, **kw):
+    return compare.head_to_head(rec(PR, results_h), rec(MAIN, results_b),
+                                cfg, renames or {}, **kw)
+
+
+def fixtures_report(**kw):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return compare.head_to_head(HEAD, BASE, CFG, {}, **kw)
+
+
+def full_report():
+    """With the kept dumps, as benchmarks.yml runs it."""
+    return fixtures_report(dumps=DUMPS)
+
+
+def settings_file(test, settings):
+    d = tempfile.TemporaryDirectory()
+    test.addCleanup(d.cleanup)
+    path = Path(d.name, "thresholds.json")
+    path.write_text(settings if isinstance(settings, str)
+                    else json.dumps(settings))
+    return compare.settings(str(path))
+
+
+class TestOnTheFixtures(unittest.TestCase):
+    """The base's IsEnumType runs a loop the head's does not; the head's
+    IsSubclass allocates and keeps a string, and runs a loop."""
+
+    def test_the_classes(self):
+        r = fixtures_report()
+        self.assertEqual(classes(r, "ir"), {"red": 12, "green": 3,
+                                            "neutral": 353})
+        self.assertEqual(classes(r, "allocs"), {"red": 3, "neutral": 365})
+        ir = rows(r, "ir")
+        for name in ("IsSubclass", "IsSubclass(same)", "E IsSubclass(null)"):
+            self.assertEqual(ir[name]["class"], "red", name)
+            self.assertEqual(rows(r, "allocs")[name]["class"], "red", name)
+        for name in ("IsEnumType", "E IsEnumType(null)"):
+            self.assertEqual(ir[name]["class"], "green", name)
+        # A rebuild moves rows the change does not touch: the rule is plain.
+        self.assertEqual(ir["Construct"]["class"], "red")
+        t = rows(r, "text_size")["libCppInterOp.so"]
+        self.assertEqual((t["class"], t["head"] - t["base"]),
+                         ("neutral", 512))
+        # Retained bytes and time: no verdict.
+        self.assertEqual(classes(r, "retained_bytes"), {"info": 360})
+        self.assertLessEqual(set(classes(r, "real_time")), {"info", "look"})
+
+    def test_the_note(self):
+        _, text = bench_report.note(fixtures_report(), "…", code)
+        self.assertEqual(
+            text, "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, "
+            "head-to-head vs `17f689d` on `z840-x86_64-u2404-r1`; worst "
+            "` IsSubclass ` +131.5%, ` IsSubclass(same) ` +2194.4%, "
+            "` E IsSubclass(null) ` +2099.2% · allocations per call 🔴 3 · "
+            "⚪ 365; worst ` IsSubclass ` +1.0 per call, ` E IsSubclass(null) "
+            "` +1.0 per call, ` IsSubclass(same) ` +1.0 per call · .text size "
+            "⚪ +512 B · time ⚠ 3 moved > 10% · ` hot cases `: RSS 131.3 ± "
+            "0.8 → 131.4 ± 0.7 MiB (+0.1%, ≤ 2%) · time 4.14 ± 0.09 → 4.15 ± "
+            "0.09 s (+0.2%, ≤ 10%) · ` start-up `: RSS 78.5 ± 0.3 → 78.5 ± "
+            "0.4 MiB (+0.0%, ≤ 2%) · time 63.72 ± 0.04 → 63.74 ± 0.02 ms "
+            f"(+0.0%, ≤ 10%) · {bench_report.NOISE} not measured yet · "
+            f"[run](…) · {bench_report.HELP}")
+
+    def test_where_it_moved_from_the_dumps(self):
+        why = bench_report.why(full_report(), code)
+        self.assertEqual(why[0], (
+            "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call): this "
+            "patch's code +1842, libstdc++ +64, libc +295, other +10; "
+            "` Cpp::IsSubclass ` +1842, ` _int_malloc ` +206; time 204.9 ± "
+            "33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 10%)"))
+        # Construct's +94 is clang's and libc's: a rebuild's doing. Its
+        # -16 at 0x000000000c221e80, a function with no symbol, is not
+        # named.
+        self.assertIn("🔴 ` Construct ` +4.3% (+94 instructions per call): "
+                      "this patch's code -14, clang/LLVM +74, libc +26, "
+                      "other +8; ` llvm::FoldingSetNodeID::AddNodeID ` +31, "
+                      "` llvm::FoldingSet::NodeEquals ` +15 — not this "
+                      "patch's code", why)
+
+    def test_costs_of_a_real_dump(self):
+        # Every instruction is some function's own: the self costs add up
+        # to callgrind's totals.
+        for side in ("base", "head"):
+            for name in ("IsSubclass", "Construct"):
+                path = FIX / "dumps" / side / bench_record.dump_file(name)
+                own, ops = compare.self_cost(path)
+                with gzip.open(path, "rt") as fh:
+                    totals = sum(map(int, re.findall(r"^totals: (\d+)",
+                                                     fh.read(), re.M)))
+                self.assertEqual(sum(own.values()), totals, (side, name))
+                # The kept form's "desc: Ops: N" line.
+                self.assertEqual(ops, {"IsSubclass": 200,
+                                       "Construct": 100}[name])
+
+    def test_rows_are_matched_by_name_not_position(self):
+        head = json.loads(json.dumps(HEAD))
+        head["results"].reverse()
+        self.assertEqual(rows(compare.head_to_head(head, BASE, CFG, {})),
+                         rows(fixtures_report()))
+
+    def test_the_threshold_comes_from_thresholds_json(self):
+        cfg = settings_file(self, {"threshold": {"ir": 3000}})
+        r = compare.head_to_head(HEAD, BASE, cfg, {})
+        self.assertEqual(classes(r, "ir"), {"neutral": 368})
+
+    def test_time_looks_only_beyond_10_percent_with_the_runs_apart(self):
+        r = fixtures_report()
+        for n, x in rows(r, "real_time").items():
+            bs, hs = (next(y["samples"] for y in rec["results"]
+                           if (y["name"], y["metric"]) == (n, "real_time"))
+                      for rec in (BASE, HEAD))
+            d = 100 * (sum(hs) / len(hs) - sum(bs) / len(bs)) \
+                / (sum(bs) / len(bs))
+            apart = min(hs) > max(bs) or max(hs) < min(bs)
+            self.assertEqual(x["class"] == "look", abs(d) > 10 and apart, n)
+        self.assertEqual(rows(r, "real_time")["IsSubclass"]["class"], "look")
+        # A wider threshold from thresholds.json.
+        cfg = dict(CFG, threshold=dict(CFG["threshold"], real_time=1e6))
+        self.assertNotIn("look", classes(
+            compare.head_to_head(HEAD, BASE, cfg, {}), "real_time"))
+
+    def test_without_one_sides_text(self):
+        head = dict(HEAD, results=[x for x in HEAD["results"]
+                                   if x["metric"] != "text_size"])
+        _, text = bench_report.note(compare.head_to_head(
+            head, BASE, CFG, {}), "…", code)
+        self.assertIn(" · .text size n/c · ", text)
+
+    def test_bad_settings_fail(self):
+        for bad in ({"gate": ["real_time"]}, {"gate": ["instructions"]},
+                    {"threshold": {"ir": -1}},
+                    {"threshold": {"instructions": 2}},
+                    {"statistic": "mean"}, {"band": {"e": {"ir": 5}}}):
+            with self.assertRaises(SystemExit, msg=bad):
+                settings_file(self, bad)
+
+
+class TestRules(unittest.TestCase):
+    def cls(self, metric, bs, hs, cfg=CFG, **kw):
+        return pair([one("x", metric, bs)], [one("x", metric, hs)], cfg,
+                    **kw)["rows"][0]["class"]
+
+    def test_the_range_rule(self):
+        # Overlapping samples: no class however large the median delta.
+        self.assertEqual(self.cls("ir", [100, 100, 130], [110, 110, 120]),
+                         "neutral")
+        self.assertEqual(self.cls("ir", [100, 100, 101], [110, 110, 120]),
+                         "red")
+        # And for green.
+        self.assertEqual(self.cls("ir", [110, 110, 120], [100, 100, 130]),
+                         "neutral")
+        self.assertEqual(self.cls("ir", [110, 110, 120], [100, 100, 101]),
+                         "green")
+        self.assertEqual(self.cls("allocs", [3.0, 3.0, 3.4],
+                                  [2.0, 2.0, 2.0]), "green")
+        self.assertEqual(self.cls("allocs", [3.0] * 3, [2.0, 2.0, 3.1]),
+                         "neutral")
+
+    def test_one_sample_a_side_is_enough_for_ir(self):
+        self.assertEqual(self.cls("ir", [100.0], [103.0]), "red")
+
+    def test_a_zero_sample_is_not_comparable(self):
+        self.assertEqual(self.cls("ir", [0.0] * 3, [5.0] * 3), "nc")
+
+    def test_allocations_above_the_step(self):
+        for more, cls in ((0.5, "neutral"), (0.6, "red")):
+            got = self.cls("allocs", [2.0] * 3, [2.0 + more] * 3)
+            self.assertEqual(got, cls, more)
+
+    def test_a_count_that_moves_within_a_side_does_not_gate(self):
+        # Evaluate's allocations move by a step between the base's own runs
+        # (ORC's threads): +31 per call is history, not red.
+        self.assertEqual(self.cls("allocs", [100.0, 100.0, 101.0],
+                                  [131.0] * 3), "neutral")
+
+    def test_renames_join_the_two_names(self):
+        got = rows(pair([one("GetNamed hit", "ir", [1250.0] * 3)],
+                        [one("GetNamed", "ir", [1001.0] * 3)],
+                        renames={"GetNamed hit": "GetNamed"}))
+        self.assertEqual(list(got), ["GetNamed"])
+        self.assertEqual(got["GetNamed"]["class"], "green")
+
+    def test_a_gated_row_the_head_lost_is_red(self):
+        b = [one("x", "ir", [100.0]), one("x", "allocs", [1.0] * 3),
+             one("lib.so", "text_size", 9)]
+        gate = settings_file(self, {"gate": ["ir", "text_size"]})
+        got = {(r["name"], r["metric"]): r["class"]
+               for r in pair(b, [], gate)["rows"]}
+        self.assertEqual(got, {("x", "ir"): "red", ("x", "allocs"): "nc",
+                               ("lib.so", "text_size"): "red"})
+        r = pair(b, [], gate)
+        bench_report.check(r, PR)
+        _, text = bench_report.note(r, "…", code)
+        self.assertIn("worst ` x ` not in the head", text)
+        # Not gated: not comparable. Only in the head: not comparable.
+        self.assertEqual({r["class"] for r in pair(b, [])["rows"]}, {"nc"})
+        self.assertEqual({r["class"] for r in pair([], b, gate)["rows"]},
+                         {"nc"})
+
+
+# Two callgrind dumps of one region in benchmark-measure's kept form:
+# own code, clang (linked into the own library), libc; the cost after a
+# calls= line is the callee's (inclusive), not the caller's own.
+DUMP = """desc: Ops: 2
+# callgrind format
+desc: Trigger: Client Request: x
+positions: line
+events: Ir
+ob=(1) /b/lib/libCppInterOp.so.23
+fl=(1) a.cpp
+fn=(1) Cpp::GetX(void*)
+1 {own}
+cfn=(2) clang::Decl::getAttrs() const
+calls=1 2
+1 {incl}
+ob=(2) /lib/x86_64-linux-gnu/libc.so.6
+fn=(3) malloc
+1 {libc}
+ob=(1)
+fn=(2)
+2 {clang}
+totals: 0
+"""
+
+
+class TestAttribution(unittest.TestCase):
+    def dumps(self, base, head):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for side, cost in (("base", base), ("head", head)):
+            Path(d.name, side).mkdir()
+            with gzip.open(Path(d.name, side, bench_record.dump_file("x")),
+                           "wt") as fh:
+                fh.write(DUMP.format(**cost))
+        return d.name
+
+    def test_by_origin_per_op(self):
+        d = self.dumps({"own": 100, "libc": 20, "clang": 40, "incl": 999},
+                       {"own": 60, "libc": 20, "clang": 120, "incl": 5})
+        got = compare.attribution(d, "x", ["libCppInterOp.so"])
+        self.assertEqual(got["by"], {"own": -20, "clang/LLVM": 40,
+                                     "libc": 0})
+        self.assertEqual(got["top"], [["clang::Decl::getAttrs", 40],
+                                      ["Cpp::GetX", -20]])
+        # Without the own library, it is someone else's code.
+        self.assertEqual(compare.attribution(d, "x", [])["by"],
+                         {"other": 20, "libc": 0})
+        # No dumps: no attribution, a warning.
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(compare.attribution(d, "y", []), {})
+        self.assertIn("no attribution", out.getvalue())
+
+    def test_names_a_comment_can_show(self):
+        self.assertEqual(compare.short(
+            "llvm::SmallVectorImpl<std::pair<int, char> >::operator=("
+            "llvm::SmallVectorImpl<char>&&)"),
+            "llvm::SmallVectorImpl::operator=")
+        self.assertEqual(compare.short("Cpp::GetCompleteName[abi:cxx11]("
+                                       "void*)"), "Cpp::GetCompleteName")
+
+
+MIB = 1 << 20
+
+
+class TestTimeAndRss(unittest.TestCase):
+    """Never red, never failing: mean ± sd of the runs, ⚠ beyond 2% (peak
+    RSS) or 10% (time) with the runs apart."""
+
+    def report(self, rss, time, extra=()):
+        return pair([one("start-up", "peak_rss", rss[0]),
+                     one("start-up", "real_time", time[0]), *extra],
+                    [one("start-up", "peak_rss", rss[1]),
+                     one("start-up", "real_time", time[1]), *extra])
+
+    def test_the_process_line(self):
+        r = self.report(([182.0 * MIB, 182.4 * MIB, 181.9 * MIB],
+                         [190.0 * MIB, 189.6 * MIB, 190.4 * MIB]),
+                        ([0.40e9, 0.43e9, 0.41e9], [0.42e9, 0.45e9, 0.43e9]))
+        bench_report.check(r, PR)
+        _, text = bench_report.note(r, "…", code)
+        self.assertEqual(
+            text, "` start-up `: RSS 182.1 ± 0.3 → 190.0 ± 0.4 MiB ⚠ +4.3% "
+            "(> 2%) · time 413.3 ± 15.3 → 433.3 ± 15.3 ms (+4.8%, ≤ 10%) · "
+            f"{bench_report.NOISE} not measured yet · [run](…) · "
+            f"{bench_report.HELP}")
+        self.assertEqual(rows(r, "peak_rss")["start-up"]["class"], "look")
+
+    def test_time_and_rss_rows_are_means(self):
+        r = self.report(([1 * MIB, 1 * MIB, 4 * MIB], [1 * MIB] * 3),
+                        ([1.0e6] * 3, [1.0e6] * 3))
+        rss = rows(r, "peak_rss")["start-up"]
+        self.assertEqual((rss["base"], rss["spread"][0][0]), (2 * MIB,
+                                                              2 * MIB))
+
+    def test_overlapping_runs_are_not_flagged(self):
+        r = self.report(([100 * MIB] * 3, [101 * MIB] * 3),
+                        ([1.0e6, 1.0e6, 2.0e6], [1.5e6, 1.6e6, 1.9e6]))
+        _, text = bench_report.note(r, "…", code)
+        self.assertIn("RSS 100.0 ± 0.0 → 101.0 ± 0.0 MiB (+1.0%, ≤ 2%)", text)
+        self.assertIn("time 1.33 ± 0.58 → 1.67 ± 0.21 ms (+25.0%, runs "
+                      "overlap)", text)
+        self.assertNotIn("⚠", text)
+
+    def test_never_red_and_never_failing(self):
+        r = self.report(([100 * MIB] * 3, [200 * MIB] * 3),
+                        ([1.0e6] * 3, [9.0e6] * 3))
+        self.assertEqual({x["class"] for x in r["rows"]}, {"look"})
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for side in ("base", "head"):
+            Path(d.name, side + ".json").write_text(json.dumps(rec(
+                MAIN if side == "base" else PR,
+                [one(y["name"], y["metric"], [y[side]] * 3)
+                 for y in r["rows"]])))
+        Path(d.name, "t.json").write_text(
+            '{"gate": ["ir", "allocs", "text_size"]}')
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = compare.main(["--head", f"{d.name}/head.json", "--base",
+                               f"{d.name}/base.json", "--thresholds",
+                               f"{d.name}/t.json", "--report",
+                               f"{d.name}/r.json"])
+        self.assertEqual(rc, 0)
+
+    def test_the_schemas_other_metrics_are_shown_without_a_verdict(self):
+        r = pair([one("x", m, [5.0] * 3) for m in ("instructions",
+                                                   "cpu_time", "cycles")],
+                 [one("x", m, [9.0] * 3) for m in ("instructions",
+                                                   "cpu_time", "cycles")])
+        self.assertEqual({x["class"] for x in r["rows"]}, {"info"})
+        bench_report.check(r, PR)
+
+
+class TestReport(unittest.TestCase):
+    def test_check(self):
+        r = full_report()
+        sha = r["head_sha"]
+        self.assertIs(bench_report.check(r, sha), r)
+        red = next(x for x in r["rows"] if "why" in x)
+        text = next(x for x in r["rows"] if x["metric"] == "text_size")
+        bad = [dict(r, version=2), dict(r, version=True),
+               dict(r, head_sha="0" * 40),
+               dict(r, env="Z840"), dict(r, base_sha="0a8ed84"),
+               dict(r, mode="windowed"), dict(r, extra=1),
+               dict(r, rebuilds=0),
+               dict(r, threshold={}),
+               dict(r, threshold=dict(r["threshold"], peak_rss=-1)),
+               dict(r, rows=[dict(r["rows"][0], spread=[[1, 1], [1, 1]])]),
+               dict(r, rows=[dict(r["rows"][0], metric="real_time",
+                                  spread=[[1, "x"], [1, 1]])]),
+               dict(r, rows=[dict(r["rows"][0], metric="real_time",
+                                  spread=[[1, 1]])]),
+               dict(r, rows=r["rows"] * 4),
+               dict(r, rows=[dict(r["rows"][0], **{"class": "drift"})]),
+               dict(r, rows=[dict(r["rows"][0], **{"class": "noise"})]),
+               dict(r, rows=[dict(text, **{"class": "look"})]),
+               dict(r, rows=[dict(r["rows"][0], name="a\u202eb")]),
+               dict(r, rows=[dict(r["rows"][0], base=-1)]),
+               dict(r, rows=[dict(r["rows"][0], base=10 ** 400)]),
+               dict(r, rows=[dict(r["rows"][0], accepted=True)]),
+               dict(r, rows=[dict(red, why=dict(red["why"], noise=1))]),
+               dict(r, rows=[dict(red, why={"by": {"jit": 1}})]),
+               dict(r, rows=[dict(red, why={"by": {"own": 10 ** 400}})]),
+               dict(r, rows=[dict(red, why={"top": [["a\u202e", 1]]})]),
+               dict(r, rows=[dict(red, why={"top": [["a", 1]] * 3})])]
+        for b in bad:
+            with self.assertRaises(bench_record.Invalid):
+                bench_report.check(b, sha)
+        with self.assertRaises(bench_record.Invalid):
+            bench_report.parse(json.dumps(r).replace("91486957", "NaN")
+                               .encode(), sha)
+
+    def test_names_in_the_note_are_code_spans(self):
+        r = fixtures_report()
+        red = rows(r, "ir")["IsSubclass"]
+        red["name"] = "[x](https://e.example) @someone `"
+        _, text = bench_report.note(r, URL, code)
+        self.assertIn("`` [x](https://e.example) @someone ` ``", text)
+
+
+class TestMain(unittest.TestCase):
+    def run_main(self, *extra, base=BASE, head=HEAD):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        out = Path(d.name)
+        for side, rec_ in (("base", base), ("head", head)):
+            (out / f"{side}.json").write_text(json.dumps(rec_))
+        args = ["--head", str(out / "head.json"),
+                "--base", str(out / "base.json"), "--report",
+                str(out / "report.json"), "--summary", str(out / "s.md"),
+                "--note", str(out / "note.md"), *extra]
+        with contextlib.redirect_stdout(io.StringIO()) as o:
+            rc = compare.main(args)
+        self.log = o.getvalue()
+        return rc, out
+
+    def thresholds(self, text):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        Path(d.name, "t.json").write_text(text)
+        return str(Path(d.name, "t.json"))
+
+    def test_fails_only_on_a_gated_red(self):
+        rc, out = self.run_main()
+        self.assertEqual(rc, 0)
+        gate = self.thresholds('{"gate": ["ir"]}')
+        self.assertEqual(self.run_main("--thresholds", gate)[0], 1)
+        self.assertIn("::error title=benchmark-compare::12 red rows of a "
+                      "gating metric", self.log)
+        gate = self.thresholds('{"gate": ["text_size"]}')
+        self.assertEqual(self.run_main("--thresholds", gate)[0], 0)
+
+    def test_a_head_that_measured_nothing_fails_the_gate(self):
+        # A crashing benchmark, or regions removed: the base's rows are
+        # missing from the head.
+        gate = self.thresholds('{"gate": ["ir", "allocs"]}')
+        rc, out = self.run_main("--thresholds", gate,
+                                head=dict(HEAD, results=[]))
+        self.assertEqual(rc, 1)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(classes(report, "ir"), {"red": 368})
+        self.assertEqual(self.run_main(head=dict(HEAD, results=[]))[0], 0)
+
+    def test_summary_escapes_pipes(self):
+        _, out = self.run_main()
+        md = (out / "s.md").read_text()
+        self.assertIn("| 🔴 | ` Construct ` |", md)
+        self.assertIn("<details>", md)
+        self.assertEqual(compare.cell_name("a|b"), "` a\\|b `")
+
+    def test_a_malformed_record_fails(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        bad = Path(d.name, "h.json")
+        bad.write_text('{"schema": 2}')
+        with contextlib.redirect_stdout(io.StringIO()) as o:
+            rc = compare.main(["--head", str(bad),
+                               "--base", str(bad), "--report",
+                               str(Path(d.name, "r.json"))])
+        self.assertEqual(rc, 1)
+        self.assertIn("::error title=benchmark-compare::no comparison",
+                      o.getvalue())
+        self.assertFalse(Path(d.name, "r.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

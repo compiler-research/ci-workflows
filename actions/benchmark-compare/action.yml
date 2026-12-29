@@ -1,0 +1,71 @@
+name: 'Benchmark compare'
+description: >-
+  Compare a pull request's base and head run records, row by row. Writes
+  the benchmark-report artifact that ci-status's Perf note reads, and the
+  full table to the step summary. Fails only on a red row of a metric that
+  .github/benchmarks/thresholds.json lists under gate. See
+  docs/benchmarks.md.
+
+inputs:
+  head:
+    description: The head's run record.
+    required: true
+  base:
+    description: The base's run record.
+    required: true
+  thresholds:
+    description: >-
+      The thresholds and gate (docs/benchmarks.md). A caller that checks
+      the base out apart names the base's file, so that a pull request's
+      edit of it applies from the next one on. A missing file is the
+      defaults.
+    default: '.github/benchmarks/thresholds.json'
+  renames:
+    description: The renamed rows, old name to new.
+    default: '.github/benchmarks/renames.json'
+  dumps:
+    description: >-
+      benchmark-measure's dumps output (keep-dumps), for where the
+      instructions of a red row moved.
+    default: ''
+
+outputs:
+  regressions:
+    description: The number of red rows.
+    value: ${{ steps.compare.outputs.regressions }}
+
+runs:
+  using: composite
+  steps:
+    - id: compare
+      shell: bash
+      env:
+        HEAD_RECORD: ${{ inputs.head }}
+        BASE_RECORD: ${{ inputs.base }}
+        THRESHOLDS: ${{ inputs.thresholds }}
+        RENAMES: ${{ inputs.renames }}
+        DUMPS: ${{ inputs.dumps }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        mkdir -p "$RUNNER_TEMP/benchmark-report"
+        rc=0
+        python3 "$GITHUB_ACTION_PATH/compare.py" --head "$HEAD_RECORD" \
+          --base "$BASE_RECORD" --dumps "$DUMPS" \
+          --thresholds "$THRESHOLDS" --renames "$RENAMES" \
+          --report "$RUNNER_TEMP/benchmark-report/report.json" \
+          --run-url "$RUN_URL" || rc=$?
+        # Why: hashFiles() sees the workspace only, not RUNNER_TEMP.
+        if [ -f "$RUNNER_TEMP/benchmark-report/report.json" ]; then
+          echo "report=true" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$rc"
+    - name: Upload the report
+      if: ${{ !cancelled() && steps.compare.outputs.report == 'true' }}
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: benchmark-report
+        path: ${{ runner.temp }}/benchmark-report/report.json
+        retention-days: 14
+        # A re-run of the job replaces it: ci-status refuses a run with
+        # two.
+        overwrite: true

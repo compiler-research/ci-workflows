@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Compares the run records of a pull request's base and head.
+
+  compare.py --head H --base B [--dumps DIR] [settings] [outputs]
+
+  settings: --thresholds F (.github/benchmarks/thresholds.json)
+            --renames F    (.github/benchmarks/renames.json)
+  outputs:  --report F     report.json v1, the benchmark-report artifact
+            --summary F    the full table, Markdown (the step summary)
+            --run-url U    the Perf note's link, for --note
+            --note F       the Perf note's line, as ci-status renders it
+
+Per name and metric (docs/benchmarks.md, RFC section 5.1):
+  ir                red: median delta > T and the head's samples all above
+                    the base's (with one sample a side: above); green:
+                    < -T and all below; else neutral
+  allocs            red: head - base > 0.5 per op, ranges disjoint;
+                    green: base - head > 0.5, ranges disjoint
+  text_size         red: grows by more than 4096 B; green: shrinks by more
+  real_time,        never red or green, never fail the job: "look" (⚠) if
+  peak_rss          the mean moved by more than T (10%, 2%) and the two
+                    sides' runs do not overlap; otherwise "info"; base and
+                    head are also given as mean and sd
+  any other         "info" (retained_bytes, and the schema's metrics that
+                    no action produces yet)
+  n/c               missing on a side, or, for ir, a 0 sample; but a row of
+                    a metric thresholds.json gates that the base has and
+                    the head has not is red: a benchmark that stops
+                    measuring a case must not pass the gate
+
+--dumps holds benchmark-measure's kept callgrind dumps (base/, head/): the
+red rows say where their instructions moved.
+
+The job fails (exit 1) only on a red row of a metric thresholds.json
+lists under "gate". The gate stops an honest regression: the job runs
+the pull request's code, which could change what this step reads, so it
+is not a security boundary (docs/benchmarks.md). A record that does not
+load fails the job too: it is no comparison.
+"""
+
+import argparse
+import gzip
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmark-lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                       / "github-lib"))
+import bench_record  # noqa: E402
+import bench_report  # noqa: E402
+from bench_record import median  # noqa: E402
+from gh_rest import code  # noqa: E402
+
+# Shown as mean ± sd and marked ⚠ beyond their threshold; never red.
+WATCH = bench_report.WATCH
+DEFAULT_T = {"ir": 2.0, "real_time": 10.0, "peak_rss": 2.0}
+ALLOC_STEP = 0.5          # per op
+TEXT_STEP = 4096          # bytes
+# The metrics compare can make red, of those the schema lets gate.
+GATES = ("ir", "allocs", "text_size")
+SETTINGS = {"threshold", "gate"}
+MARK = {"red": "🔴", "green": "🟢", "neutral": "⚪", "nc": "n/c",
+        "look": "⚠", "info": ""}
+
+
+def settings(path) -> dict:
+    """thresholds.json; a mistake in it fails the job."""
+    if not path or not Path(path).exists():
+        return {"threshold": dict(DEFAULT_T), "gate": []}
+    got = bench_record.loads(Path(path).read_bytes())
+    if not isinstance(got, dict) or set(got) - SETTINGS:
+        raise SystemExit(f"error: {path}: keys are {sorted(SETTINGS)}")
+    t = dict(DEFAULT_T, **got.get("threshold", {}))
+    gate = got.get("gate", [])
+    if not all(m in DEFAULT_T and bench_record.finite(v)
+               for m, v in t.items()):
+        raise SystemExit(f"error: {path}: threshold is "
+                         f"{sorted(DEFAULT_T)} -> percent")
+    if not (isinstance(gate, list) and all(m in GATES for m in gate)):
+        raise SystemExit(f"error: {path}: gate lists metrics that can gate"
+                         f": {', '.join(GATES)}")
+    return {"threshold": t, "gate": gate}
+
+
+def by_key(rec: dict, renames: dict) -> dict:
+    return {(renames.get(r["name"], r["name"]), r["metric"]):
+            bench_record.samples(r) for r in rec["results"]}
+
+
+def pct(b: float, h: float) -> float:
+    return 100.0 * (h - b) / b
+
+
+def classify(metric: str, bs, hs, t: dict) -> str:
+    """One row's class."""
+    if bs is None or hs is None:
+        return "nc"
+    up, down = min(hs) > max(bs), max(hs) < min(bs)
+    b, h = median(bs), median(hs)
+    if metric == "ir":
+        if 0 in bs or 0 in hs:
+            return "nc"
+        d = pct(b, h)
+        return ("red" if d > t[metric] and up else
+                "green" if d < -t[metric] and down else "neutral")
+    if metric == "allocs":
+        # A count that moves by a step within one side (threads, caches)
+        # is history only: its range rule would fire by chance.
+        if max(bs) - min(bs) >= ALLOC_STEP or max(hs) - min(hs) >= ALLOC_STEP:
+            return "neutral"
+        return ("red" if h - b > ALLOC_STEP and up else
+                "green" if b - h > ALLOC_STEP and down else "neutral")
+    if metric == "text_size":
+        return ("red" if h - b > TEXT_STEP else
+                "green" if b - h > TEXT_STEP else "neutral")
+    return "info"
+
+
+def look(bs, hs, t: float) -> str:
+    """A time or RSS row's class: look (⚠) if its mean moved by more than
+    \\p t % and the two sides' runs do not overlap; never red."""
+    if bs is None or hs is None or 0 in bs or 0 in hs:
+        return "nc"
+    d = pct(bench_report.mean(bs), bench_report.mean(hs))
+    apart = min(hs) > max(bs) or max(hs) < min(bs)
+    return "look" if abs(d) > t and apart else "info"
+
+
+def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
+                 dumps=None) -> dict:
+    """\\p dumps: the directory of the kept callgrind dumps."""
+    h, b = by_key(head, renames), by_key(base, renames)
+    rows = []
+    for name, metric in sorted(h.keys() | b.keys()):
+        bs, hs = b.get((name, metric)), h.get((name, metric))
+        if metric in WATCH:
+            c = look(bs, hs, cfg["threshold"][metric])
+        elif bs and hs is None and metric in cfg["gate"]:
+            c = "red"
+        else:
+            c = classify(metric, bs, hs, cfg["threshold"])
+        rows.append((name, metric, c))
+    out = []
+    own = [n for n, m in h if m == "text_size"]
+    for name, metric, c in rows:
+        bs, hs = b.get((name, metric)), h.get((name, metric))
+        # Time and RSS by their means, as shown with their spread.
+        mid = bench_report.mean if metric in WATCH else median
+        row = {"name": name, "metric": metric,
+               "base": mid(bs) if bs else None,
+               "head": mid(hs) if hs else None, "class": c}
+        if metric in WATCH and c != "nc" and min(len(bs), len(hs)) > 1:
+            row["spread"] = [bench_report.mean_sd(bs),
+                             bench_report.mean_sd(hs)]
+        if c == "red" and metric == "ir" and dumps:
+            w = attribution(dumps, name, own)
+            if w:
+                row["why"] = w
+        out.append(row)
+    return {"version": bench_report.VERSION, "head_sha": head["commit"],
+            "mode": "head-to-head", "env": head["env"],
+            "base_sha": base["commit"],
+            "threshold": {m: cfg["threshold"][m] for m in WATCH},
+            "rows": out}
+
+
+
+
+# ---- attribution -----------------------------------------------------------
+
+CG_NAME = re.compile(r"^\((\d+)\)(?: (.*))?$")
+
+
+def self_cost(path: Path) -> tuple:
+    """((object, function) -> self Ir, ops) of a kept dump: the first
+    event of each cost line not after a calls= line; each dump in the file
+    has its own name compression."""
+    cost, ops = defaultdict(int), 1
+    names, ob, fn, npos = {"ob": {}, "fn": {}}, None, None, 1
+    after_calls = False
+    with gzip.open(path, "rt", errors="replace") as fh:
+        for line in fh:
+            c = line[:1]
+            if c.isdigit() or c in "+-*":
+                if not after_calls:
+                    parts = line.split()
+                    if len(parts) > npos:
+                        cost[ob, fn] += int(parts[npos])
+                after_calls = False
+            elif line.startswith("desc: Ops: "):
+                ops = max(1, int(line.split()[2]))
+            elif line.startswith("positions:"):
+                npos = len(line.split()) - 1
+            elif line.startswith("# callgrind format"):
+                names, ob, fn = {"ob": {}, "fn": {}}, None, None
+            elif "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                kind = {"ob": "ob", "cob": "ob", "fn": "fn",
+                        "cfn": "fn"}.get(k)
+                if kind:
+                    m = CG_NAME.match(v)
+                    if m and m.group(2) is not None:
+                        names[kind][m.group(1)] = m.group(2)
+                    v = names[kind].get(m.group(1), "?") if m else v
+                if k == "ob":
+                    ob = v
+                elif k == "fn":
+                    fn = v
+                elif k == "calls":
+                    after_calls = True
+    return cost, ops
+
+
+def origin(ob: str, fn: str, own: list) -> str:
+    lib = os.path.basename(ob or "")
+    if lib.startswith(("libc.so", "ld-linux")):
+        return "libc"
+    if lib.startswith("libstdc++"):
+        return "libstdc++"
+    if any(lib.startswith(o) for o in own):
+        # clang and LLVM linked into the project's own library.
+        return ("clang/LLVM" if re.match(r"(\w+ )?(clang|llvm)::", fn or "")
+                else "own")
+    return "other"
+
+
+def short(fn: str) -> str:
+    """A function's name without its parameters, template arguments and
+    ABI tags: what a comment can show (no angle brackets)."""
+    s = re.sub(r"\(.*$", "", fn or "?")
+    s = re.sub(r"<[^<>]*(<[^<>]*>[^<>]*)*>|\[abi:\w+\]|[<>]", "", s)
+    return s[:100]
+
+
+def attribution(dumps: str, name: str, own: list) -> dict:
+    """{"by": origin -> delta Ir/op, "top": [[function, delta]]} of \\p
+    name's kept dumps, or {} without them."""
+    f = bench_record.dump_file(name)
+    try:
+        (bc, bo), (hc, ho) = (self_cost(Path(dumps, s, f))
+                              for s in ("base", "head"))
+    except (OSError, ValueError, IndexError) as e:
+        print(f"::warning title=benchmark-compare::{name}: no attribution:"
+              f" {e}")
+        return {}
+    by, fns = defaultdict(float), defaultdict(float)
+    for cost, ops, sign in ((bc, bo, -1), (hc, ho, 1)):
+        for (ob, fn), v in cost.items():
+            by[origin(ob, fn, own)] += sign * v / ops
+            fns[short(fn)] += sign * v / ops
+    # A function with no symbol is an address, which names nothing.
+    top = sorted(((f, round(d)) for f, d in fns.items()
+                  if round(d) and bench_record.NAME.fullmatch(f)
+                  and not re.fullmatch(r"0x[0-9a-f]+", f)),
+                 key=lambda t: -abs(t[1]))[:bench_report.MAX_TOP]
+    return {"by": {k: round(v) for k, v in by.items()},
+            "top": [list(t) for t in top]}
+
+
+# ---- Markdown --------------------------------------------------------------
+
+def cell_name(name: str) -> str:
+    """A name in a table cell: GFM splits cells on | before code spans."""
+    return code(name).replace("|", "\\|")
+
+
+def fmt(metric: str, v) -> str:
+    if v is None:
+        return "—"
+    if metric in ("allocs",):
+        return f"{v:.1f}"
+    if metric == "alloc_bytes":
+        return f"{v:,.0f} B"
+    if metric == "real_time":
+        return f"{v:,.0f} ns" if v >= 100 else f"{v:.1f} ns"
+    if metric == "peak_rss":
+        return f"{v / (1 << 20):,.1f} MiB"
+    return f"{v:,.0f}"
+
+
+def side_cell(metric: str, r: dict, side: int) -> str:
+    """A row's base (0) or head (1): mean ± sd with its runs' spread."""
+    if "spread" not in r:
+        return fmt(metric, r[("base", "head")[side]])
+    m, sd = r["spread"][side]
+    return f"{fmt(metric, m)} ± {fmt(metric, sd)}"
+
+
+def shown(metric: str) -> str:
+    return bench_report.SHOWN.get(metric) or {
+        "alloc_bytes": "allocated bytes per call", "real_time": "time",
+        "retained_bytes": "retained bytes per call",
+        "peak_rss": "peak RSS"}.get(metric, metric)
+
+
+def summary_md(report: dict, cfg: dict, note: str) -> str:
+    rows = report["rows"]
+    names = sorted({r["name"] for r in rows})
+    cell = {(r["name"], r["metric"]): r for r in rows}
+    metrics = [m for m in ("ir", "allocs", "alloc_bytes", "retained_bytes",
+                           "real_time", "peak_rss")
+               if any(r["metric"] == m for r in rows)]
+    out = [f"## Perf: `{report['head_sha'][:7]}` head-to-head vs "
+           f"`{report['base_sha'][:7]}` on `{report['env']}`", "", note, ""]
+    t = cfg["threshold"]
+    out += [f"Rules: instructions 🔴/🟢 beyond ±{t['ir']:g}% with "
+            "disjoint sample ranges; allocations beyond ±0.5 per call, "
+            "disjoint; .text size beyond ±4096 B. Time and peak RSS "
+            "are never 🔴/🟢 and never fail the check: ⚠ when the mean "
+            f"moved by more than {t['real_time']:g}% (time) or "
+            f"{t['peak_rss']:g}% (peak RSS) and the runs do not overlap; "
+            "base and head are mean ± sd over the runs.",
+            "Gating metrics: "
+            + (", ".join(shown(m) for m in cfg["gate"])
+               + " (a row of one that the head lost is 🔴)" if cfg["gate"]
+               else "none (report only: the check never fails)")
+            + f". See [reading the Perf line]({bench_report.DOCS}"
+            "#reading-the-perf-line).", ""]
+
+    def worst(n):
+        rs = [cell[n, m] for m in metrics if (n, m) in cell]
+        order = {"red": 0, "look": 1, "green": 2, "nc": 3, "neutral": 4,
+                 "info": 5}
+        return (min(order[r["class"]] for r in rs),
+                -max(bench_report.rise(r) for r in rs), n)
+    names = sorted((n for n in names if any((n, m) in cell
+                                            for m in metrics)), key=worst)
+    hdr = ["", "name"]
+    for m in metrics:
+        hdr += [f"{shown(m)} base", "head", "Δ"]
+    out += [f"<details><summary>Every row ({len(names)} names)</summary>",
+            "", "| " + " | ".join(hdr) + " |",
+            "|" + "---|" * len(hdr)]
+    for n in names:
+        rs = [cell.get((n, m)) for m in metrics]
+        marks = "".join(sorted({MARK[r["class"]] for r in rs if r
+                                and r["class"] in ("red", "green",
+                                                   "look")}))
+        line = [marks or ("n/c" if any(r and r["class"] == "nc"
+                                       for r in rs) else "⚪"),
+                cell_name(n)]
+        for m, r in zip(metrics, rs):
+            if not r:
+                line += ["—", "—", ""]
+                continue
+            d = (f"{r['head'] - r['base']:+,.0f} B" if m == "alloc_bytes"
+                 and r["base"] is not None and r["head"] is not None
+                 else bench_report.delta(r))
+            line += [side_cell(m, r, 0), side_cell(m, r, 1),
+                     (d + " " + MARK[r["class"]]).strip()]
+        out.append("| " + " | ".join(line) + " |")
+    out += ["", "</details>", ""]
+    return "\n".join(out)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--head", required=True)
+    ap.add_argument("--base", required=True)
+    ap.add_argument("--thresholds", default="")
+    ap.add_argument("--renames", default="")
+    ap.add_argument("--report", default="report.json")
+    ap.add_argument("--summary", default="")
+    ap.add_argument("--note", default="")
+    ap.add_argument("--run-url", default="")
+    ap.add_argument("--dumps", default="")
+    a = ap.parse_args(argv)
+    cfg = settings(a.thresholds)
+    renames = bench_record.renames(a.renames)
+    try:
+        head = bench_record.load(a.head)
+        report = head_to_head(head, bench_record.load(a.base), cfg, renames,
+                              a.dumps)
+    except (OSError, ValueError) as e:
+        print(f"::error title=benchmark-compare::no comparison: {e}")
+        return 1
+    bench_report.check(report, report["head_sha"])
+    Path(a.report).write_text(json.dumps(report, indent=1) + "\n")
+    _, text = bench_report.note(report, a.run_url or "…", code)
+    line = f"- **Perf:** {text}"
+    if a.note:
+        Path(a.note).write_text(line + "\n")
+    md = summary_md(report, cfg, "\n".join(
+        [line] + [f"  - {w}" for w in bench_report.why(report, code)]))
+    for path in filter(None, (a.summary,
+                              os.environ.get("GITHUB_STEP_SUMMARY"))):
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(md)
+    reds = [r for r in report["rows"] if r["class"] == "red"]
+    gated = [r for r in reds if r["metric"] in cfg["gate"]]
+    gho = os.environ.get("GITHUB_OUTPUT")
+    if gho:
+        with open(gho, "a") as fh:
+            fh.write(f"regressions={len(reds)}\n")
+    print(line)
+    if gated:
+        print(f"::error title=benchmark-compare::{len(gated)} red rows "
+              "of a gating metric, e.g. " + ", ".join(
+                  f"{r['name']} {r['metric']} {bench_report.delta(r)}"
+                  for r in gated[:3]), flush=True)
+    return 1 if gated else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
