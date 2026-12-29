@@ -1091,9 +1091,9 @@ class TestPerf(unittest.TestCase):
 
     def test_the_note(self):
         got, _ = self.perf(perf_pr())
-        key, text, more = got["notes"][status.PERF_KIND]
-        # No row with a why (no dumps): nothing folded.
-        self.assertEqual(more, [])
+        key, text, more, watched = got["notes"][status.PERF_KIND]
+        # No row with a why (no dumps), no watch list: nothing folded.
+        self.assertEqual((more, watched), ([], []))
         self.assertTrue(text.startswith(
             "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, head-to-head vs "
             "`17f689d` on `z840-x86_64-u2404-r1`; worst ` IsSubclass ` "

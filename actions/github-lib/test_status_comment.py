@@ -302,14 +302,41 @@ class TestMore(unittest.TestCase):
         self.assertLessEqual(len(body), sc.MAX_BODY)
         self.assertEqual(d["builds"][0]["notes"]["Perf"], dict(
             key="p", text="t", at=d["builds"][0]["notes"]["Perf"]["at"]))
+        # The watched lines go first.
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["m"],
+                                        ["x" * 1500] * sc.MAX_WATCHED)})
+        self.assertGreater(len(sc.render(d)), sc.MAX_BODY)
+        self.assertLessEqual(len(sc.fit(d)), sc.MAX_BODY)
+        self.assertEqual((d["builds"][0]["notes"]["Perf"]["more"],
+                          "watched" in d["builds"][0]["notes"]["Perf"]),
+                         (["m"], False))
+
+    def test_watched_functions_likewise(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p1", "t", [], ["old"])}, push=True)
+        sc.record(d, B, notes={"Perf": ("p2", "t", ["m"], ["w <x>"] + [
+            "l"] * 50)}, push=True)
+        top = sc.render(d).split("History", 1)[0]
+        self.assertIn("  </details>\n  <details><summary>Watched functions"
+                      "</summary>\n\n  - w &lt;x&gt;\n  - l\n", top)
+        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["watched"]),
+                         sc.MAX_WATCHED)
+        self.assertNotIn("watched", d["builds"][1]["notes"]["Perf"])
+        self.assertEqual(sc.load(sc.render(d)), d)
+        d["builds"][0]["notes"]["Perf"]["watched"].append("l")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.load(sc.render(d)), sc.empty())
 
     def test_read_back_cleaned(self):
         d = self.data()
-        d["builds"][0]["notes"]["Perf"]["more"] = ["x -->\n<b>"]
+        for f in sc.FOLDED:
+            d["builds"][0]["notes"]["Perf"][f] = ["x -->\n<b>"]
         blob = base64.b64encode(json.dumps(d).encode()).decode()
         got = sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
-        self.assertEqual(got["builds"][0]["notes"]["Perf"]["more"],
-                         ["x --&gt; &lt;b&gt;"])
+        for f in sc.FOLDED:
+            self.assertEqual(got["builds"][0]["notes"]["Perf"][f],
+                             ["x --&gt; &lt;b&gt;"])
 
 
 class TestNow(unittest.TestCase):

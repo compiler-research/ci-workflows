@@ -22,6 +22,9 @@ builds `bench_region.c` with the system's `cc`.
   <details><summary>Where it moved</summary>
   - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): this patch's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
   </details>
+  <details><summary>Watched functions</summary>
+  - 🔴 ` Cpp::GetFunctionAddress ` in ` GetFunctionAddress_str `: 3,410 → 3,528 inclusive (+3.5%), 412 → 530 self instructions per call
+  </details>
 ```
 
 Each row is one benchmark (a name) and one metric, base against head,
@@ -60,6 +63,14 @@ both built and run in the same job.
   code" says the project's own code did not grow: the cost moved into
   clang, LLVM or the C library, which a rebuild or a different inlining
   can do.
+- **Watched functions**, folded under the line whenever the repository
+  watches some ([hot rows](#hot-rows-and-watched-functions)): each
+  watched function in each hot case, base → head, its inclusive
+  instructions per call (with what it calls) and its self ones (its own
+  code). 🔴 beyond the hot threshold, 1%; "watched functions 🔴 1" on the
+  line counts them. "Not in the
+  head's dump" means the compiler inlined it, or the case no longer calls
+  it. 🔥 marks a hot row in the summary.
 - **time** and **RSS** are shown as mean ± standard deviation over the K
   runs of each side, base → head. They are never 🔴 and never fail the
   check: on a shared runner they move with the machine. A ⚠ marks a

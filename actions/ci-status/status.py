@@ -515,7 +515,8 @@ def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
     key, text = bench_report.note(report, run_url(env, run), code,
                                   commands)
     return {"notes": {PERF_KIND: (key, text,
-                                  bench_report.why(report, code))},
+                                  bench_report.why(report, code),
+                                  bench_report.watched_lines(report, code))},
             "red": bench_report.red_rows(report)}
 
 

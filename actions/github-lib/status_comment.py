@@ -48,8 +48,13 @@ MAX_NOTE = 5000
 TOO_LONG = "(note too long)"
 # A note's optional "more", added within VERSION 1: at most MAX_MORE lines
 # folded under it at the top (the Perf note's red rows: where they moved).
-# The latest note of a kind keeps them; the history shows none.
+# The latest note of a kind keeps them; the history shows none. Its
+# optional "watched", likewise: the Perf note's Watched functions block,
+# at most MAX_WATCHED lines.
 MAX_MORE = 8
+MAX_WATCHED = 40
+FOLDED = {"more": ("Where it moved", MAX_MORE),
+          "watched": ("Watched functions", MAX_WATCHED)}
 MAX_BODY = 60000      # GitHub takes 65536 characters
 SHA = re.compile(r"[0-9a-f]{40}")
 WHEN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ")
@@ -120,9 +125,10 @@ def checked(data) -> bool:
                     and text(n.get("key"))
                     and text(n.get("text")) and text(n.get("at"))
                     and WHEN.fullmatch(n["at"])
-                    and isinstance(n.get("more", []), list)
-                    and len(n.get("more", [])) <= MAX_MORE
-                    and all(map(text, n.get("more", [])))):
+                    and all(isinstance(n.get(f, []), list)
+                            and len(n.get(f, [])) <= most
+                            and all(map(text, n.get(f, [])))
+                            for f, (_, most) in FOLDED.items())):
                 return False
         events = b.get("events", [])
         if not (isinstance(events, list) and all(
@@ -211,8 +217,9 @@ def load(body: str):
         b["changes"] = clean(b["changes"])
         for n in b["notes"].values():
             n["text"] = clean(n["text"])
-            if "more" in n:
-                n["more"] = [clean(t) for t in n["more"]]
+            for f in FOLDED:
+                if f in n:
+                    n[f] = [clean(t) for t in n[f]]
         for e in b.get("events", []):
             e["text"] = clean(e["text"])
     if "now" in data:
@@ -233,11 +240,11 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
     """Adds to data what build \\p sha brings; whether anything is new.
 
     \\p notes maps a kind to (key, text), or (key, text, lines to fold
-    under it). A note whose key is the last one of its kind is dropped,
-    and so is one whose key is \\p default's for its kind when the kind has
-    no note yet: the defaults are not news. With
-    \\p push, the build is added even with nothing new: it is a push, and
-    pushes are listed in the order they come.
+    under it[, its Watched functions lines]). A note whose key is the last
+    one of its kind is dropped, and so is one whose key is \\p default's
+    for its kind when the kind has no note yet: the defaults are not news.
+    With \\p push, the build is added even with nothing new: it is a push,
+    and pushes are listed in the order they come.
     """
     notes, default = notes or {}, default or {}
     # A build that is new here goes on top: the push records each first,
@@ -254,11 +261,12 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
         if (prev["key"] if prev else default.get(kind)) == key:
             continue
         for b in data["builds"]:
-            b["notes"].get(kind, {}).pop("more", None)
+            for f in FOLDED:
+                b["notes"].get(kind, {}).pop(f, None)
         build["notes"][kind] = {"key": key, "text": clean(text), "at": now()}
-        if more and more[0]:
-            build["notes"][kind]["more"] = [clean(t) for t in
-                                            more[0][:MAX_MORE]]
+        for (f, (_, most)), lines in zip(FOLDED.items(), more):
+            if lines:
+                build["notes"][kind][f] = [clean(t) for t in lines[:most]]
         new = True
     if fresh and new:
         data["builds"].insert(0, build)
@@ -366,9 +374,10 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     for kind in kinds:
         b, n = last(data, kind)
         top.append(f"- **{kind}:** {n['text']}{since(b)}")
-        if n.get("more"):
-            top += ["  <details><summary>Where it moved</summary>", "",
-                    *(f"  - {t}" for t in n["more"]), "", "  </details>"]
+        for f, (summary, _) in FOLDED.items():
+            if n.get(f):
+                top += [f"  <details><summary>{summary}</summary>", "",
+                        *(f"  - {t}" for t in n[f]), "", "  </details>"]
     now_ = data.get("now", {})
     top += [f"- **{k}:** {now_[k]}" for k in NOW if k in now_]
     updated = max([b["at"] for b in builds]
@@ -414,20 +423,22 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
 def fit(data: dict, checks: str = "") -> str:
     """render(), dropping the oldest builds until it fits, a kind whose
     latest note was in one of them leaving the top too; then the lines
-    folded under the notes, which a hostile report can fill."""
+    folded under the notes, which a hostile report can fill: the watched
+    functions' first, then where it moved."""
     dropped = False
     while True:
         body = render(data, checks, dropped)
         if len(body) <= MAX_BODY:
             return body
-        folded = [n for b in data["builds"] for n in b["notes"].values()
-                  if "more" in n]
+        notes = [n for b in data["builds"] for n in b["notes"].values()]
+        f = next((f for f in reversed(FOLDED) if any(f in n for n in notes)),
+                 None)
         if len(data["builds"]) > 1:
             data["builds"].pop()
             dropped = True
-        elif folded:
-            for n in folded:
-                del n["more"]
+        elif f:
+            for n in notes:
+                n.pop(f, None)
         else:
             return body
 
