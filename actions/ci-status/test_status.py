@@ -337,8 +337,69 @@ class TestCodecov(unittest.TestCase):
         self.assertEqual(status.pulls_of(gh, BASE1), [])
 
 
+BLIND = {"verdict": "blind", "blind": ["S.A", "S.B"],
+         "comments_only": ["S.A"]}
+RUN_URL = "https://github.com/o/r/actions/runs/5"
+
+
+class TestObserves(unittest.TestCase):
+    def note(self, record):
+        return status.observed(record, RUN_URL)["notes"][status.OBSERVES_KIND]
+
+    def test_observed(self):
+        self.assertEqual(self.note({"verdict": "observed", "blind": []}),
+                         ("observed", "✅"))
+
+    def test_blind_with_the_comment_hint(self):
+        key, text = self.note(BLIND)
+        self.assertEqual(key, "❌ 2 blind: ` S.A ` (only comments or layout "
+                              "changed), ` S.B `; move a comment-only edit "
+                              "out of the change, or label "
+                              "`no-baseline-check`")
+        # The run's link changes with each run, the note does not.
+        self.assertEqual(text, f"{key} · [run]({RUN_URL})")
+        # No hint without a comment-only edit, nor for one not blind.
+        for other in ([], ["S.C"]):
+            self.assertEqual(self.note(dict(BLIND, comments_only=other))[0],
+                             "❌ 2 blind: ` S.A `, ` S.B `")
+
+    def test_names_are_bounded_code_spans(self):
+        blind = ["@x [y](z) `<!--`", "n" * 400] + [f"t{i}" for i in range(5)]
+        key, _ = self.note({"verdict": "blind", "blind": blind})
+        self.assertEqual(key, "❌ 7 blind: `` @x [y](z) `<!--` ``, ` "
+                         + "n" * 150 + "… `, ` t0 `, ` t1 `, ` t2 ` and 2 "
+                         "more")
+
+    def test_not_a_summary_record(self):
+        for bad in ([], {}, {"verdict": "skipped"},
+                    {"verdict": "blind", "blind": []},
+                    {"verdict": "blind", "blind": [1]},
+                    {"verdict": "observed", "blind": ["S.A"]},
+                    dict(BLIND, comments_only="S.A")):
+            with self.assertRaises(ValueError, msg=bad):
+                self.note(bad)
+
+    def observes(self, record=BLIND):
+        raw = None if record is None else json.dumps(record).encode()
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=raw) as fetch:
+            got = status.observes("gh", ENV, {"id": 5})
+        fetch.assert_called_once_with("gh", {"id": 5}, status.OBSERVES,
+                                      status.SUMMARY)
+        return got
+
+    def test_the_runs_summary(self):
+        self.assertEqual(self.observes()["notes"][status.OBSERVES_KIND][1],
+                         self.note(BLIND)[1])
+
+    def test_no_summary_no_note(self):
+        self.assertEqual(self.observes(record=None), {})
+
+
 # A pull request's CI run, as workflow_run gives it.
-RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW}}
+RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW,
+                        "path": ".github/workflows/ci.yml",
+                        "repository": {"full_name": "o/r"}}}
 
 
 def runs(*rs):
@@ -720,6 +781,26 @@ class TestMain(unittest.TestCase):
             self.assertEqual(self.main(RUN, step="macos",
                                        SHOW="changes")[0], 0)
         macos.assert_not_called()
+
+    def test_the_completed_step_notes_the_finished_run(self):
+        data = status.status_comment.empty()
+        status.status_comment.record(data, NEW, push=True)
+        done = {"workflow_run": dict(RUN["workflow_run"], id=5)}
+        note = {"notes": {status.OBSERVES_KIND: ("observed", "✅")}}
+        with mock.patch.object(status, "observes",
+                               return_value=note) as ob, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a: change(data)):
+            self.main(done, step="completed", SHOW="observes",
+                      RUN_WORKFLOW=".github/workflows/ci.yml")
+            # Not asked for: nothing is looked up.
+            self.main(done, step="completed", SHOW="macos",
+                      RUN_WORKFLOW=".github/workflows/ci.yml")
+            # Without the expected workflow, no artifact is read.
+            self.main(done, step="completed", SHOW="observes")
+        ob.assert_called_once_with(mock.ANY, mock.ANY, done["workflow_run"])
+        self.assertEqual(data["builds"][0]["notes"][status.OBSERVES_KIND]
+                         ["text"], "✅")
 
     def test_a_bad_linked_repo(self):
         with self.assertRaisesRegex(SystemExit, "owner/name"):

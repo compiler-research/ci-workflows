@@ -24,6 +24,16 @@ when they change. Folded below, every push with the notes it brought:
   say, with whether each passed and a link to the report, when they finish.
   With `comment: false` in `.codecov.yml`, Codecov's own comment goes and
   this line is the summary; the report has the per-file detail.
+- **Tests observe the change** (with `observes` in `show`, and
+  `completed` among the caller's `workflow_run` types): the verdict of
+  [observes-change](observes-change.md) once the CI run has finished,
+  from the `observes-summary` artifact its verdict job uploads: "✅", or
+  "❌ 2 blind: `S.A` (only comments or layout changed), `S.B`; move a
+  comment-only edit out of the change, or label `no-baseline-check`"
+  (the default `skip-label`), with a link to the run; at most 5 names.
+  No artifact means no note: no verdict job, no touched tests, the skip
+  label, or a verdict that failed as no row reported. A re-run whose
+  verdict job uploads nothing keeps the earlier attempt's note.
 - **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
   `status: true`: findings on changed lines first, the others only when
   there are any, or ✅ and no findings.
@@ -122,9 +132,18 @@ that a writer from before dropped come back.
 A pull request from a fork runs with a token that cannot comment, and
 GitHub blocks `pull_request_target` in public repositories by default
 (since 2026-12-02). The job that writes the comment runs on `workflow_run`
-of the repository's CI, as soon as a CI run is requested, or on Codecov's
-`check_run`: from the base branch's workflow, with a token that can write,
-and it never checks out or runs the pull request's code. It finds the open
+of the repository's CI, as soon as a CI run is requested and, for the
+observes note, once it has completed, or on Codecov's `check_run`: from
+the base branch's workflow, with a token that can write, and it never
+checks out or runs the pull request's code. The artifacts of a finished
+run (observes) are the pull request's data: they are read only from
+runs of `run-workflow` in this repository (`workflow_run` matches
+workflows by name, which a fork's workflow can take), only an artifact
+the API lists once and at most 1 MiB, downloaded through the API with the
+redirect followed without the token, and only its one expected file, a
+regular file of at most 1 MiB, read into memory, never extracted; the JSON
+may hold no NaN or Infinity, and every field is checked before a note is
+made of it. It finds the open
 pull requests whose head is the run's commit, takes the build before from
 its own comment, reads GitHub's answers about the pull request, and fetches
 its commits into a bare repository with hooks off for `range-diff`. Branch
@@ -148,8 +167,11 @@ only its own comment and its own range-diff. Each push holds a runner for
 as long as its builds' picks take, at most 16 minutes in all, the steps'
 bounds; about two minutes when none of its builds has a pick, as runs can
 show late. Leave `macos` out of `show` where no build calls
-`pick-macos.yml`. It spends a few dozen of the repository's API requests,
-1000 an hour for its token, shared with every other workflow; while Actions
+`pick-macos.yml`. The completed run's job waits for nothing: `gh run
+download` fetches the artifact, of which at most 1 MiB is read, and only
+the verdict, the count and test names in code spans reach the comment.
+A push spends a few dozen of the repository's API requests, 1000 an
+hour for its token, shared with every other workflow; while Actions
 is slow, a poll every 40 seconds of the runs and of each run not yet
 decided brings that to about a hundred. Waiting adds at most 31 calls (1
 for the runs, plus 2 per repository with at most 5, one page of 30 runs
@@ -175,9 +197,10 @@ fails rather than run another commit.
 name: CI status
 on:
   # The repository's CI, which runs on every push to a pull request.
+  # Requested: a push's notes; completed: the observes note.
   workflow_run:
     workflows: [CI]
-    types: [requested]
+    types: [requested, completed]
   # Codecov's checks; drop this without codecov in show.
   check_run:
     types: [completed]
@@ -194,13 +217,17 @@ jobs:
     # A newer push to the branch makes the older build's notes moot.
     # Codecov's check runs are never cancelled, each in a group of its own:
     # GitHub files a run on check_run under the default branch's latest
-    # commit, which a cancelled one would show as cancelled.
+    # commit, which a cancelled one would show as cancelled. Nor is a
+    # completed run's, quick, in a group of its own: in the branch's, the
+    # completion of a run a newer push cancelled would cancel that push's.
     concurrency:
       group: >-
-        ci-status-${{ github.event.check_run.id || format('{0}:{1}',
-        github.event.workflow_run.head_repository.full_name,
+        ci-status-${{ github.event.check_run.id ||
+        (github.event.action == 'completed' &&
+        format('run-{0}', github.event.workflow_run.id)) ||
+        format('{0}:{1}', github.event.workflow_run.head_repository.full_name,
         github.event.workflow_run.head_branch) }}
-      cancel-in-progress: ${{ github.event_name == 'workflow_run' }}
+      cancel-in-progress: ${{ github.event.action == 'requested' }}
     uses: compiler-research/ci-workflows/.github/workflows/ci-status.yml@main
     permissions:
       actions: read          # the build's runs and jobs
@@ -208,7 +235,8 @@ jobs:
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
-      show: changes,linked,macos,codecov,infra,waiting
+      show: changes,linked,macos,codecov,infra,waiting,observes
+      run-workflow: .github/workflows/ci.yml
       linked-repo: compiler-research/cppjit
       runner-repos: >-
         compiler-research/cppjit,vgvassilev/clad,compiler-research/CppInterOp
@@ -216,7 +244,8 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting` |
+| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes` |
+| `run-workflow` | empty | the followed workflow's path; `observes` reads artifacts only from its runs, and nothing without it |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 | `runner-repos` | empty | up to 5 `owner/name`, names distinct |

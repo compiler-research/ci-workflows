@@ -15,13 +15,16 @@ code spans and into git as plain arguments.
                     the other jobs queued with the same labels in
                     RUNNER_REPOS
   status.py codecov Codecov's patch and project results, on its check_run
+  status.py completed
+                    whether the tests observe the change, from the summary
+                    record the finished run uploaded
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS, HISTORY and
-BOT_COMMANDS; writes the range-diff to GITHUB_STEP_SUMMARY. See
+GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS, HISTORY, BOT_COMMANDS
+and RUN_WORKFLOW; writes the range-diff to GITHUB_STEP_SUMMARY. See
 docs/ci-status.md.
 """
 
@@ -39,11 +42,13 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+import artifact  # noqa: E402
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import short  # noqa: E402
 
-SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting"}
+SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting",
+        "observes"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -58,7 +63,8 @@ POLL = 40
 GRACE = 60
 # What each step may take, however slowly GitHub or git answer: within the
 # job's timeout together, as a timed-out job fails a check.
-BUDGET = {"push": 360, "macos": WAIT + GRACE, "waiting": 60, "codecov": 120}
+BUDGET = {"push": 360, "macos": WAIT + GRACE, "waiting": 60, "codecov": 120,
+          "completed": 60}
 # Runs that wait for a maintainer's approval, or a deployment's, do nothing
 # meanwhile: no pick to wait for.
 STALLED = {"action_required", "waiting"}
@@ -95,6 +101,12 @@ CI_WORKFLOWS = "compiler-research/ci-workflows"
 # an older rebuild off one page of all of them.
 REBUILDS = (f"/repos/{CI_WORKFLOWS}/actions/workflows/publish-recipe.yml/"
             f"runs?status=in_progress&per_page={RUNS}")
+# observes-change's summary record, which the action downloads from the
+# run's artifact. The pull request's own run wrote it: only its test names
+# reach the comment, in code spans, at most MAX_NAMES, cut to MAX_NAME.
+OBSERVES, SUMMARY = "observes-summary", "observes-change-summary.json"
+OBSERVES_KIND = "Tests observe the change"
+MAX_NAMES, MAX_NAME = 5, 150
 
 
 def merge_base(gh, base: str, sha: str):
@@ -429,6 +441,47 @@ def codecov(gh, sha: str) -> dict:
     return {"notes": {"Coverage": (key, key + link)}}
 
 
+def names(got) -> list:
+    if not (isinstance(got, list) and all(isinstance(n, str) for n in got)):
+        raise ValueError("not a list of test names")
+    return got
+
+
+def observed(record, url: str) -> dict:
+    """The note of an observes-change summary record; \\p url links its
+    run."""
+    verdict = record.get("verdict") if isinstance(record, dict) else None
+    blind = names(record.get("blind", [])) if verdict else []
+    if verdict == "observed" and not blind:
+        return {"notes": {OBSERVES_KIND: ("observed", "✅")}}
+    if verdict != "blind" or not blind:
+        raise ValueError("not a summary record")
+    comments = set(names(record.get("comments_only", [])))
+    parts = [code(n if len(n) <= MAX_NAME else n[:MAX_NAME] + "…")
+             + (" (only comments or layout changed)" if n in comments else "")
+             for n in blind[:MAX_NAMES]]
+    more = len(blind) - MAX_NAMES
+    key = (f"❌ {len(blind)} blind: {', '.join(parts)}"
+           + (f" and {more} more" if more > 0 else ""))
+    if comments & set(blind):
+        key += ("; move a comment-only edit out of the change, or label "
+                f"`{status_comment.SKIP}`")
+    return {"notes": {OBSERVES_KIND: (key, f"{key} · [run]({url})")}}
+
+
+def run_url(env, run: dict) -> str:
+    web = f"{env['GITHUB_SERVER_URL']}/{env['GITHUB_REPOSITORY']}"
+    return f"{web}/actions/runs/{int(run['id'])}"
+
+
+def observes(gh, env, run: dict) -> dict:
+    """The note of the summary record run \\p run uploaded, if any."""
+    raw = artifact.fetch(gh, run, OBSERVES, SUMMARY)
+    if raw is None:
+        return {}
+    return observed(json.loads(raw), run_url(env, run))
+
+
 def pulls_of(gh, sha: str) -> list:
     """The open pull requests whose head is sha: a check run on a fork's
     commit does not name them, and another fork's can share the commit."""
@@ -438,7 +491,8 @@ def pulls_of(gh, sha: str) -> list:
 def main(argv=None) -> int:
     step = (argv or sys.argv[1:] or [""])[0]
     if step not in BUDGET:
-        raise SystemExit("usage: status.py push|macos|waiting|codecov")
+        raise SystemExit("usage: status.py push|macos|waiting|codecov|"
+                         "completed")
     env = os.environ
     with open(env["GITHUB_EVENT_PATH"]) as fh:
         event = json.load(fh)
@@ -464,7 +518,8 @@ def main(argv=None) -> int:
             len({r.split("/")[-1] for r in repos}) < len(repos):
         raise SystemExit(f"error: runner-repos {', '.join(repos)}: not at "
                          f"most {MAX_REPOS} owner/name of different names")
-    if step != "push" and step not in show:
+    if step != "push" and step not in show and not (
+            step == "completed" and "observes" in show):
         return 0
     # The job runs on Linux; Windows, where the tests also run, has no
     # SIGALRM, and no bound then.
@@ -557,6 +612,14 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
         got = best_effort("waiting", waiting, gh, env, sha, repos)
     elif step == "codecov":
         got = best_effort("Codecov", codecov, gh, sha)
+    elif step == "completed":
+        # Why: workflow_run matches its workflows by name, which a fork's
+        # workflow can take: artifacts only of the expected file's runs.
+        expected = best_effort("artifacts", artifact.check_run, run,
+                               env["GITHUB_REPOSITORY"],
+                               env.get("RUN_WORKFLOW", ""))
+        got = best_effort("observes", observes, gh, env, run) \
+            if expected else None
     infra = None
     if step == "push" and "infra" in show:
         infra = best_effort("infra", rebuilds, gh, env)
