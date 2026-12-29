@@ -15,6 +15,67 @@ RFC; this page is its user's guide.
 All three use Python's standard library only; `benchmark-measure` also
 builds `bench_region.c` with the system's `cc`.
 
+## The reusable workflow
+
+`.github/workflows/benchmarks.yml` is the whole job: a caller names a
+CMake preset that configures and builds one side, and the command that
+runs its cases.
+
+```yaml
+benchmarks:
+  if: github.event_name == 'pull_request'
+  uses: compiler-research/ci-workflows/.github/workflows/benchmarks.yml@main
+  permissions: {contents: read, pull-requests: read}
+  with:
+    llvm-version: '23'                        # setup-llvm, optional
+    cmake-preset: benchmarks                  # configure and build preset
+    bench-command: build/bin/CppInterOpTests --bench   # the measured regions
+    startup-args: --startup                   # optional: the start-up process
+    hot-args: --hot=50                        # optional: the hot cases' time
+    watch-file: build/bench-watch.json        # optional, the base's is used
+    text-of: build/lib/libCppInterOp.so       # optional: a .text row
+    check-mode-file: build/include/CppInterOp/Config.h   # optional
+    check-mode-macro: CPPINTEROP_ENABLE_ABI_BREAKING_CHECKS
+```
+
+It checks out the merge commit and the base it was made on (the merge
+commit's first parent), builds both (`cmake --preset` and `cmake
+--build --preset` in each checkout, with ccache as the compiler
+launcher; the preset reads setup-llvm's `LLVM_DIR` and `Clang_DIR` from
+the environment), measures them (callgrind, allocations, the start-up's
+and the hot cases' time), merges the records
+and compares them with the base's `thresholds`, `renames` and watch file
+(by default `.github/benchmarks/thresholds.json` and `renames.json`), so
+that a pull request's edit of them applies from the next one on ([what
+the gate is](#what-the-gate-is)). A head that does not build, or whose
+step records nothing, fails the job, with the last lines of the run's
+stderr in the log: a benchmark that crashes is not a clean comparison. A
+base without the preset (the pull request that adds it), or that does
+not build, is not the pull request's doing: the head runs alone, and
+the Perf line says "not measured" and why; so does a base that runs
+and records nothing in every step. A base step that records nothing (a
+crash under valgrind only, say) gives a warning; a metric the base
+recorded none of is "not measured (the base recorded none)", and the
+rows of a metric it recorded in another step are n/c. With
+`check-mode-file`, a side whose header defines `check-mode-macro` to 1
+has its checks on; when base and head differ, their costs are not
+comparable, nothing is measured, and the Perf line says "not measured:
+the check mode differs between base and head". The actions come from the
+commit of ci-workflows that the caller's `uses:` names
+(`job.workflow_sha`), as ci-status's do. The job needs a `pull_request`
+event and fails on any other; it takes two builds and a callgrind run of
+every case, so the caller's workflow should cancel a superseded push
+(`concurrency` with `cancel-in-progress`).
+
+A caller that requires [`actions/all-passed`](../actions/all-passed)
+lists the job under its `ignore:` (e.g. `ignore: benchmarks / *`):
+all-passed fails on a job it does not wait for that is still running or
+failed, and a report-only benchmarks job must not block a merge. A
+repository that gates (`gate` in thresholds.json) wants the opposite:
+it puts the job in all-passed's `needs` instead, or requires the
+`benchmarks / benchmarks` check in its branch protection, or the gate
+never blocks a merge.
+
 ## Reading the Perf line
 
 ```
@@ -308,6 +369,7 @@ be read, no row is accepted, with a warning.
 
 ## Kill switch
 
-`vars.BENCHMARKS_DISABLED == '1'`: each benchmark job carries
+`vars.BENCHMARKS_DISABLED == '1'`: the reusable workflow's job does
+nothing; a repository that uses the actions in a job of its own gives it
 `if: vars.BENCHMARKS_DISABLED != '1'`, and the ci-status caller leaves
 `perf` out of `show`.
