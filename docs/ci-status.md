@@ -87,6 +87,16 @@ when they change. Folded below, every push with the notes it brought:
   by hand: "T+50m · baseline skip (label set by `login`)", from the
   pull request's events, or "(label set by hand, seen then)" when they
   cannot be read.
+- **Runs** (with `runs` in `show`, and `completed` among the caller's
+  `workflow_run` types): in the push's history, how each attempt of its
+  CI run ended when it did not end well: "CI cancelled", with "; 2b3c4d5
+  was pushed since" when the pull request's head had moved on by then,
+  or the jobs no runner took, cancelled before any step ran, as
+  `all-passed` tells them ("2 jobs ended with no runner: `a`, `b`", at
+  most 3 names). A matrix with `fail-fast` cancels its queued jobs when
+  one fails, and those count too. Who cancelled a run is not said: that
+  needs a source verified to name them. It costs a call for the run's
+  jobs.
 - **Commands**: what the latest three comments with
   [bot commands](bot-commands.md) asked and what was done, written by
   `bot-commands.yml`, which makes the comment if there is none yet; each
@@ -197,7 +207,7 @@ fails rather than run another commit.
 name: CI status
 on:
   # The repository's CI, which runs on every push to a pull request.
-  # Requested: a push's notes; completed: the observes note.
+  # Requested: a push's notes; completed: the observes note and Runs.
   workflow_run:
     workflows: [CI]
     types: [requested, completed]
@@ -235,7 +245,7 @@ jobs:
       contents: read         # the merge bases
       pull-requests: write   # the comment
     with:
-      show: changes,linked,macos,codecov,infra,waiting,observes
+      show: changes,linked,macos,codecov,infra,waiting,observes,runs
       run-workflow: .github/workflows/ci.yml
       linked-repo: compiler-research/cppjit
       runner-repos: >-
@@ -244,7 +254,7 @@ jobs:
 
 | Input | Default | |
 | --- | --- | --- |
-| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes` |
+| `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes`, `runs` |
 | `run-workflow` | empty | the followed workflow's path; `observes` reads artifacts only from its runs, and nothing without it |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |

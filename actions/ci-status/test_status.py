@@ -396,6 +396,63 @@ class TestObserves(unittest.TestCase):
         self.assertEqual(self.observes(record=None), {})
 
 
+def finished(conclusion="cancelled", attempt=2):
+    return {"id": 5, "run_attempt": attempt, "head_sha": NEW,
+            "conclusion": conclusion}
+
+
+class TestEnded(unittest.TestCase):
+    def ended(self, run, head=NEW, job_list=()):
+        gh = FakeGitHub({"actions/runs/5/jobs": {"jobs": list(job_list)}})
+        self.paths = gh.paths
+        return status.ended(gh, run, dict(pr(), head={"sha": head}))
+
+    def test_cancelled(self):
+        self.assertEqual(self.ended(finished()),
+                         [("run 5/2 cancelled", "CI cancelled")])
+        # No jobs asked: a cancelled run's would all look unstarted.
+        self.assertEqual(self.paths, [])
+        self.assertEqual(self.ended(finished(attempt=1))[0][0],
+                         "run 5/1 cancelled")
+
+    def test_cancelled_with_a_newer_push(self):
+        self.assertEqual(self.ended(finished(), head=OLD)[0][1],
+                         "CI cancelled; 1111111 was pushed since")
+
+    def test_jobs_no_runner_took(self):
+        def job(name, conclusion="cancelled", steps=()):
+            return {"name": name, "conclusion": conclusion,
+                    "steps": list(steps)}
+        jobs = [job("e"), job("d"), job("c"), job("b"), job("a `x`"),
+                job("ran", steps=[{"name": "Set up job"}]),
+                job("failed", "failure")]
+        self.assertEqual(self.ended(finished("failure"), job_list=jobs), [(
+            "run 5/2 no runner", "5 jobs ended with no runner: `` a `x` ``"
+            ", ` b `, ` c ` and 2 more")])
+        self.assertEqual(self.ended(finished("success"), job_list=jobs[:1]),
+                         [("run 5/2 no runner",
+                           "1 job ended with no runner: ` e `")])
+        self.assertEqual(self.ended(finished("success"), job_list=jobs[5:]),
+                         [])
+
+    def test_the_pull_requests_of_a_runs_branch(self):
+        def p(repo, ref, sha=OLD):
+            return {"head": {"repo": repo and {"full_name": repo},
+                             "ref": ref, "sha": sha}}
+        mine = p("dev/r", "feature")
+        gh = FakeGitHub({"pulls": [p("o/r", "feature"), p("dev/r", "x"),
+                                   p(None, "feature"), mine]})
+        run = {"head_repository": {"full_name": "dev/r"},
+               "head_branch": "feature"}
+        self.assertEqual(status.pulls_of(gh, NEW, run), [mine])
+        self.assertEqual(status.pulls_of(gh, NEW), [])
+        # A run whose head repository is gone matches nothing.
+        self.assertEqual(status.pulls_of(
+            gh, NEW, dict(run, head_repository=None)), [])
+        # One list of pull requests.
+        self.assertEqual(len(gh.paths), 3)
+
+
 # A pull request's CI run, as workflow_run gives it.
 RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW,
                         "path": ".github/workflows/ci.yml",
@@ -782,25 +839,86 @@ class TestMain(unittest.TestCase):
                                        SHOW="changes")[0], 0)
         macos.assert_not_called()
 
-    def test_the_completed_step_notes_the_finished_run(self):
-        data = status.status_comment.empty()
-        status.status_comment.record(data, NEW, push=True)
-        done = {"workflow_run": dict(RUN["workflow_run"], id=5)}
+    def completed(self, data, show, prs=None, events=(("k", "ended"),),
+                  workflow=".github/workflows/ci.yml", **run):
+        """main() on run 5's completion, of build NEW, into \\p data."""
+        done = {"workflow_run": dict(RUN["workflow_run"], id=5, **run)}
         note = {"notes": {status.OBSERVES_KIND: ("observed", "✅")}}
         with mock.patch.object(status, "observes",
                                return_value=note) as ob, \
+                mock.patch.object(status, "ended",
+                                  return_value=list(events)) as en, \
+                mock.patch.object(status, "pulls_of",
+                                  return_value=prs or [pr()]) as po, \
                 mock.patch.object(status.status_comment, "update",
-                                  lambda gh, n, change, *a: change(data)):
-            self.main(done, step="completed", SHOW="observes",
-                      RUN_WORKFLOW=".github/workflows/ci.yml")
-            # Not asked for: nothing is looked up.
-            self.main(done, step="completed", SHOW="macos",
-                      RUN_WORKFLOW=".github/workflows/ci.yml")
-            # Without the expected workflow, no artifact is read.
-            self.main(done, step="completed", SHOW="observes")
-        ob.assert_called_once_with(mock.ANY, mock.ANY, done["workflow_run"])
-        self.assertEqual(data["builds"][0]["notes"][status.OBSERVES_KIND]
-                         ["text"], "✅")
+                                  lambda gh, n, change, *a:
+                                  self.updates.append(change(data))):
+            self.main(done, step="completed", SHOW=show,
+                      BOT_COMMANDS="true",
+                      RUN_WORKFLOW=workflow)
+        return ob, en, po
+
+    def comment(self, *shas):
+        self.updates = []
+        data = status.status_comment.empty()
+        for sha in shas:
+            status.status_comment.record(data, sha, push=True)
+        return data
+
+    def test_the_completed_step_notes_the_finished_run(self):
+        data = self.comment(NEW)
+        ob, en, po = self.completed(data, "observes,runs")
+        ob.assert_called_once_with(mock.ANY, mock.ANY, mock.ANY)
+        b = data["builds"][0]
+        self.assertEqual(b["notes"][status.OBSERVES_KIND]["text"], "✅")
+        self.assertEqual([e["text"] for e in b["events"]], ["ended"])
+        # Only a cancelled run's pull request is looked for by branch.
+        self.assertIsNone(po.call_args.args[2])
+
+    def test_the_completed_step_does_what_show_asks(self):
+        data = self.comment(NEW)
+        ob, en, _ = self.completed(data, "runs")
+        ob.assert_not_called()
+        self.assertEqual(data["builds"][0]["notes"], {})
+        ob, en, _ = self.completed(self.comment(NEW), "observes")
+        en.assert_not_called()
+        # Without the expected workflow, no artifact is read.
+        ob, en, _ = self.completed(self.comment(NEW), "observes,runs",
+                                   workflow="")
+        ob.assert_not_called()
+        ob, en, po = self.completed(self.comment(NEW), "macos")
+        ob.assert_not_called()
+        en.assert_not_called()
+        po.assert_not_called()
+        # Nothing to note: the comment is not read.
+        self.completed(self.comment(NEW), "runs", events=())
+        self.assertEqual(self.updates, [])
+
+    def test_a_cancelled_head_not_yet_in_the_comment(self):
+        data = self.comment(OLD)
+        *_, po = self.completed(data, "runs", conclusion="cancelled")
+        self.assertEqual(po.call_args.args[2]["conclusion"], "cancelled")
+        self.assertEqual([b["sha"] for b in data["builds"]], [NEW, OLD])
+        self.assertEqual(data["builds"][0]["events"][0]["text"], "ended")
+
+    def test_a_run_a_newer_push_followed(self):
+        data = self.comment(NEW, OLD)    # OLD is the head now
+        moved = dict(pr(), head={"sha": OLD, "ref": "feature"},
+                     labels=[{"name": "full-baseline"}])
+        self.completed(data, "observes,runs", prs=[moved],
+                       conclusion="cancelled")
+        head, old = data["builds"]
+        self.assertEqual((head["sha"], old["sha"]), (OLD, NEW))
+        # Not the head's note, nor its labels' history; only its own.
+        self.assertEqual(head.get("events", []), [])
+        self.assertEqual(old["notes"], {})
+        self.assertEqual([e["text"] for e in old["events"]], ["ended"])
+        self.assertNotIn("settings", data)
+        # A build the comment does not have is not made.
+        data = self.comment(OLD)
+        self.completed(data, "runs", prs=[moved], conclusion="cancelled")
+        self.assertEqual([b["sha"] for b in data["builds"]], [OLD])
+        self.assertNotIn("events", data["builds"][0])
 
     def test_a_bad_linked_repo(self):
         with self.assertRaisesRegex(SystemExit, "owner/name"):

@@ -12,7 +12,7 @@ on:
       show:
         description: >-
           What to report, comma-separated: changes, linked, macos, codecov,
-          infra, waiting, observes.
+          infra, waiting, observes, runs.
         type: string
         default: 'changes,linked,macos,codecov'
       linked-repo:

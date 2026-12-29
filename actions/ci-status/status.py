@@ -17,7 +17,8 @@ code spans and into git as plain arguments.
   status.py codecov Codecov's patch and project results, on its check_run
   status.py completed
                     whether the tests observe the change, from the summary
-                    record the finished run uploaded
+                    record the finished run uploaded; whether it was
+                    cancelled, or which jobs no runner took
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
@@ -48,7 +49,7 @@ from gh_rest import GitHub, code, escape  # noqa: E402
 from status_comment import short  # noqa: E402
 
 SHOW = {"changes", "linked", "macos", "codecov", "infra", "waiting",
-        "observes"}
+        "observes", "runs"}
 LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 REPO = re.compile(r"[\w.-]+/[\w.-]+", re.ASCII)
 MAX_DIFF = 900 << 10   # bytes; a step summary takes 1 MiB
@@ -107,6 +108,7 @@ REBUILDS = (f"/repos/{CI_WORKFLOWS}/actions/workflows/publish-recipe.yml/"
 OBSERVES, SUMMARY = "observes-summary", "observes-change-summary.json"
 OBSERVES_KIND = "Tests observe the change"
 MAX_NAMES, MAX_NAME = 5, 150
+MAX_JOBS = 3   # the jobs no runner took that the history names
 
 
 def merge_base(gh, base: str, sha: str):
@@ -482,10 +484,43 @@ def observes(gh, env, run: dict) -> dict:
     return observed(json.loads(raw), run_url(env, run))
 
 
-def pulls_of(gh, sha: str) -> list:
+def unstarted(job: dict) -> bool:
+    """A job that no runner took, as actions/all-passed tells it."""
+    return job.get("conclusion") == "cancelled" and not job.get("steps")
+
+
+def ended(gh, run: dict, pr: dict) -> list:
+    """How finished run \\p run ended, as (key, text) events of its build,
+    once per attempt: cancelled, maybe after a newer push to \\p pr; else
+    the jobs no runner took, which a cancelled run's would not tell."""
+    key = f"run {int(run['id'])}/{int(run.get('run_attempt') or 1)}"
+    if run.get("conclusion") == "cancelled":
+        text = "CI cancelled"
+        if pr["head"]["sha"] != run["head_sha"]:
+            text += f"; {short(pr['head']['sha'])} was pushed since"
+        return [(f"{key} cancelled", text)]
+    names = sorted(j["name"] for j in
+                   jobs(gh, f"actions/runs/{int(run['id'])}") if unstarted(j))
+    more = len(names) - MAX_JOBS
+    return [(f"{key} no runner", f"{len(names)} job{'s' * (len(names) != 1)}"
+             f" ended with no runner: "
+             + ", ".join(code(n) for n in names[:MAX_JOBS])
+             + (f" and {more} more" if more > 0 else ""))] if names else []
+
+
+def pulls_of(gh, sha: str, run=None) -> list:
     """The open pull requests whose head is sha: a check run on a fork's
-    commit does not name them, and another fork's can share the commit."""
-    return [p for p in gh.all("pulls") if p["head"]["sha"] == sha]
+    commit does not name them, and another fork's can share the commit.
+    With none, those from \\p run's branch, if given, whatever their head
+    now."""
+    pulls = gh.all("pulls")
+    got = [p for p in pulls if p["head"]["sha"] == sha]
+    repo = (run or {}).get("head_repository") or {}
+    if got or not repo.get("full_name"):
+        return got
+    return [p for p in pulls
+            if (p["head"].get("repo") or {}).get("full_name")
+            == repo["full_name"] and p["head"]["ref"] == run["head_branch"]]
 
 
 def main(argv=None) -> int:
@@ -519,7 +554,7 @@ def main(argv=None) -> int:
         raise SystemExit(f"error: runner-repos {', '.join(repos)}: not at "
                          f"most {MAX_REPOS} owner/name of different names")
     if step != "push" and step not in show and not (
-            step == "completed" and "observes" in show):
+            step == "completed" and show & {"observes", "runs"}):
         return 0
     # The job runs on Linux; Windows, where the tests also run, has no
     # SIGALRM, and no bound then.
@@ -547,7 +582,12 @@ def change(data: dict, sha: str, got: dict, settings=None,
     build sha's history, as by(settings) tells, only then asked."""
     got = dict(got)
     now = got.pop("now", {})
+    events, old = got.pop("events", []), got.pop("old", False)
     news = status_comment.record(data, sha, **got)
+    # event() makes the build, on top: not for one a newer push followed.
+    if not old or any(b["sha"] == sha for b in data["builds"]):
+        for key, text in events:
+            news = status_comment.event(data, sha, key, text) or news
     if settings is not None:
         news = status_comment.settle(
             data, sha, settings,
@@ -602,7 +642,9 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
         sha = run["head_sha"]
     # By the commit: a run on a fork's commit names no pull request, and
     # another fork's can share the commit.
-    prs = best_effort("pull request", pulls_of, gh, sha) or []
+    prs = best_effort("pull request", pulls_of, gh, sha, run
+                      if step == "completed" and "runs" in show
+                      and run.get("conclusion") == "cancelled" else None) or []
     if not prs:
         print("::notice title=ci-status::no pull request to note this on")
         return
@@ -615,11 +657,11 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
     elif step == "completed":
         # Why: workflow_run matches its workflows by name, which a fork's
         # workflow can take: artifacts only of the expected file's runs.
-        expected = best_effort("artifacts", artifact.check_run, run,
-                               env["GITHUB_REPOSITORY"],
-                               env.get("RUN_WORKFLOW", ""))
-        got = best_effort("observes", observes, gh, env, run) \
-            if expected else None
+        expected = "observes" in show and best_effort(
+            "artifacts", artifact.check_run, run, env["GITHUB_REPOSITORY"],
+            env.get("RUN_WORKFLOW", ""))
+        note = best_effort("observes", observes, gh, env, run) \
+            if expected else {}
     infra = None
     if step == "push" and "infra" in show:
         infra = best_effort("infra", rebuilds, gh, env)
@@ -629,13 +671,22 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
                                  pr["number"], sha)
             got = dict(push(gh, env, pr, before, show), push=True,
                        now={"Infra": infra, "Waiting": None})
+        old = pr["head"]["sha"] != sha
+        if step == "completed":
+            # A newer push followed: only the build's history takes how
+            # its run ended.
+            got = dict({} if old else note or {}, old=old)
+            if "runs" in show:
+                got["events"] = best_effort("runs", ended, gh, run, pr) or []
+            if not got.get("notes") and not got.get("events"):
+                continue
         if not got:
             continue
         # With bot commands, the settings the labels give, so that one set
-        # by hand shows too.
+        # by hand shows too; in the head's history only.
         settings = status_comment.settings_of(
             [lab.get("name") for lab in pr.get("labels") or []]) \
-            if bot else None
+            if bot and not old else None
         num = pr["number"]
         best_effort("status comment", status_comment.update, gh, num,
                     lambda data: change(data, sha, got, settings,

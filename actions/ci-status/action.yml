@@ -5,7 +5,8 @@ description: >-
   name in the author's fork of a linked repository; where the macOS jobs
   ran; Codecov's results; whether ci-workflows was rebuilding its caches;
   which jobs waited for a self-hosted runner; whether the tests observe
-  the change. For the workflow_run and check_run job of
+  the change; whether a run was cancelled, or which jobs no runner took.
+  For the workflow_run and check_run job of
   .github/workflows/ci-status.yml, which never runs the pull request's
   code. See docs/ci-status.md.
 
@@ -13,7 +14,7 @@ inputs:
   show:
     description: >-
       What to report, comma-separated: changes, linked, macos, codecov,
-      infra, waiting, observes.
+      infra, waiting, observes, runs.
     default: 'changes,linked,macos,codecov'
   linked-repo:
     description: >-
