@@ -70,6 +70,15 @@ both built and run in the same job.
   (2% more instructions, half an allocation per call, 4096 B); beyond
   that it is new again. The line suggests the command for the worst new
   row, ready to copy.
+- **not measured**: the line says why: the check mode differs between
+  base and head (nothing is measured), the base has no benchmarks (the
+  pull request adds them), or the base did not build or recorded
+  nothing. There are no rows then. **… not measured (the base recorded
+  none)** names the metrics that the head recorded and the base did not
+  (a callgrind or alloc step that crashed on the base only): they have
+  no rows, and a warning in the log says so; their gate does not judge
+  the pull request. The two time steps share their metrics: one of them
+  that crashed on the base only leaves its rows n/c.
 - **Where it moved**, folded under the line, for 🔴 rows: the
   change in instructions per call by where they ran. **this patch's
   code** is the project's own library (functions outside clang and LLVM
@@ -245,7 +254,9 @@ K (`repetitions`) is at least 3, or 1 for `callgrind`. With `keep-dumps:
 library at the process's exit: `getrusage` would report the high-water
 mark of the Python process that started it. A run that fails, times out
 or records no region gives no sample, and the last 20 lines of its stderr
-go to the log; a side that records nothing at all fails the step.
+go to the log; a head that records nothing at all fails the step, and a
+base that does is a warning (benchmark-compare reports the metrics the
+base did not record as not measured).
 
 The preload is set in the measured process's environment only; a child
 that inherits it writes lines of another pid, which are dropped. Python
@@ -271,6 +282,9 @@ of the defaults; a hot row of a category takes the stricter of each.
 Only `gate` metrics (`ir`, `allocs`, `text_size`) fail the job, and only
 once a repository lists them: with none, the check is report only. Time
 and RSS cannot gate. A run record that does not load fails the job too.
+A metric the base did not record at all is not measured, so its gate
+does not judge the pull request: the Perf line says "not measured", and
+a warning names the gated metric.
 
 ### What the gate is
 

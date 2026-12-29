@@ -34,6 +34,11 @@ inputs:
       benchmark-measure's dumps output (keep-dumps), for where the
       instructions of a red row moved, and for the watched functions.
     default: ''
+  skipped:
+    description: >-
+      Why the base, or both sides, were not measured, for a report that
+      says so (bench_report.SKIPPED): check-mode, no-base, base-failed.
+    default: ''
   watch:
     description: >-
       bench-watch.json (docs/benchmarks.md): the hot rows, judged by
@@ -55,6 +60,7 @@ runs:
       env:
         HEAD_RECORD: ${{ inputs.head }}
         BASE_RECORD: ${{ inputs.base }}
+        SKIPPED: ${{ inputs.skipped }}
         THRESHOLDS: ${{ inputs.thresholds }}
         RENAMES: ${{ inputs.renames }}
         DUMPS: ${{ inputs.dumps }}
@@ -66,7 +72,7 @@ runs:
         mkdir -p "$RUNNER_TEMP/benchmark-report"
         rc=0
         python3 "$GITHUB_ACTION_PATH/compare.py" --head "$HEAD_RECORD" \
-          --base "$BASE_RECORD" \
+          --base "$BASE_RECORD" --skipped "$SKIPPED" \
           --dumps "$DUMPS" --watch "$WATCH" --pull-request "$PULL_REQUEST" \
           --thresholds "$THRESHOLDS" --renames "$RENAMES" \
           --report "$RUNNER_TEMP/benchmark-report/report.json" \

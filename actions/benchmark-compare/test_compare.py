@@ -890,13 +890,25 @@ class TestReport(unittest.TestCase):
         r = full_report()
         sha = r["head_sha"]
         self.assertIs(bench_report.check(r, sha), r)
+        lost = dict(r, unmeasured=["ir"],
+                    rows=[x for x in r["rows"] if x["metric"] != "ir"])
+        self.assertIs(bench_report.check(lost, sha), lost)
         red = next(x for x in r["rows"] if "why" in x)
         text = next(x for x in r["rows"] if x["metric"] == "text_size")
         bad = [dict(r, version=2), dict(r, version=True),
                dict(r, head_sha="0" * 40),
                dict(r, env="Z840"), dict(r, base_sha="0a8ed84"),
                dict(r, mode="windowed"), dict(r, extra=1),
-               dict(r, rebuilds=0),
+               dict(r, rebuilds=0), dict(r, skipped="tired"),
+               dict(r, skipped=["no-base"]), dict(r, skipped="no-base"),
+               dict(r, rows=[], skipped="no-base"),
+               dict({k: v for k, v in r.items() if k != "watched"},
+                    skipped="no-base"),
+               dict(r, rows=[text], unmeasured={"ir": 1}),
+               dict(r, unmeasured=["ir"]),
+               dict(r, rows=[text], unmeasured=["nope"]),
+               dict(r, rows=[text], unmeasured=["ir", "ir"]),
+               dict(r, rows=[text], unmeasured=[["ir"]]),
                dict(r, threshold={}),
                dict(r, threshold=dict(r["threshold"], peak_rss=-1)),
                dict(r, rows=[dict(r["rows"][0], spread=[[1, 1], [1, 1]])]),
@@ -983,6 +995,74 @@ class TestMain(unittest.TestCase):
         report = json.loads((out / "report.json").read_text())
         self.assertEqual(classes(report, "ir"), {"red": 368})
         self.assertEqual(self.run_main(head=dict(HEAD, results=[]))[0], 0)
+
+    def test_not_measured(self):
+        nothing = dict(HEAD, results=[])
+        gate = self.thresholds('{"gate": ["ir", "allocs"]}')
+        for why, head, args, says in (
+                ("check-mode", nothing, ["--skipped", "check-mode"],
+                 "the check mode differs between base and head"),
+                # The base has no CMake preset: the head alone was run.
+                ("no-base", HEAD, ["--skipped", "no-base"],
+                 "the base has no benchmarks"),
+                # Its benchmark crashed: a base record of no results.
+                ("base-failed", HEAD, [],
+                 "the base did not build, or recorded nothing")):
+            rc, out = self.run_main("--thresholds", gate, *args, head=head,
+                                    base=dict(BASE, results=[]))
+            self.assertEqual(rc, 0, why)
+            note = (out / "note.md").read_text()
+            self.assertTrue(note.startswith(f"- **Perf:** not measured: {says}"
+                                            " · "), note)
+            self.assertNotIn("head-to-head", note)
+            report = json.loads((out / "report.json").read_text())
+            self.assertEqual((report["skipped"], report["rows"]), (why, []))
+        # Nor are the watched functions, whose base was not measured.
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        w = Path(d.name, "w.json")
+        w.write_text(json.dumps({"version": 1, "watch": WATCH_FILE}))
+        _, out = self.run_main("--skipped", "no-base", "--watch", str(w),
+                               "--dumps", DUMPS)
+        self.assertNotIn("watched",
+                         json.loads((out / "report.json").read_text()))
+        with self.assertRaises(SystemExit), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.run_main("--skipped", "tired")
+        # Neither side recorded: no comparison, not the base's fault.
+        _, out = self.run_main(head=nothing, base=dict(BASE, results=[]))
+        self.assertNotIn("skipped",
+                         json.loads((out / "report.json").read_text()))
+
+    def test_a_metric_the_base_did_not_record(self):
+        # The base's callgrind step crashed; its alloc and time steps ran.
+        base = dict(BASE, results=[r for r in BASE["results"]
+                                   if r["metric"] != "ir"])
+        gate = self.thresholds('{"gate": ["ir"]}')
+        rc, out = self.run_main("--thresholds", gate, base=base)
+        self.assertEqual(rc, 0)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["unmeasured"], ["ir"])
+        self.assertEqual(classes(report, "ir"), {})
+        note = (out / "note.md").read_text()
+        self.assertTrue(note.startswith(
+            "- **Perf:** instructions per call not measured (the base "
+            "recorded none) · 🔴 "), note)
+        self.assertIn(" — allocations per call, head-to-head", note)
+        # One the line does not show has its name too, and its own key.
+        other = dict(report, unmeasured=["alloc_bytes"])
+        self.assertIn("allocated bytes not measured",
+                      bench_report.note(other, "u", str)[1])
+        self.assertNotEqual(bench_report.note(other, "u", str)[0],
+                            bench_report.note(report, "u", str)[0])
+        self.assertIn("::warning title=benchmark-compare::the base recorded "
+                      "no ir: not measured, and not gated", self.log)
+        self.run_main(base=base)
+        self.assertIn("recorded no ir: not measured\n", self.log)
+        # A base that recorded every metric: no key.
+        _, out = self.run_main()
+        self.assertNotIn("unmeasured",
+                         json.loads((out / "report.json").read_text()))
 
     def test_the_watch_input(self):
         _, out = self.run_main("--watch", str(FIX / "bench-watch.json"),

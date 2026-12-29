@@ -34,9 +34,11 @@ K is at least 3, or 1 for callgrind, whose Ir does not move between runs.
 A region that a run did not record, or a run that failed or timed out,
 gives that run no sample, and the run's last lines of stderr go to the log;
 a result with fewer than K's minimum of samples is left out with a warning,
-so the compare step shows it as not comparable. A side that records
+so the compare step shows it as not comparable. A head that records
 nothing at all fails the step (exit 1), after its record is written: a
-crashing benchmark must not pass as a clean comparison.
+crashing benchmark must not pass as a clean comparison. A base that
+records nothing is a warning only, as the pull request did not break it:
+benchmark-compare reports the base's missing metrics not measured.
 
 With --keep-dumps DIR (callgrind), each region's dump of the last run is
 kept as DIR/<side>/<bench_record.dump_file(name)>, gzipped, behind a
@@ -396,11 +398,14 @@ def main(argv=None) -> int:
             fh.write(f"record={a.out}\n")
             if a.base_command:
                 fh.write(f"base-record={a.base_out}\n")
-    empty = [side for side in out if not got[side]]
-    for side in empty:
-        print(f"::error title=benchmark-measure::the {side} recorded "
-              "nothing: see the warnings above", flush=True)
-    return 1 if empty else 0
+    if "base" in out and not got["base"]:
+        warn("the base recorded nothing: see the warnings above; the base "
+             "is not measured")
+    if not got["head"]:
+        print("::error title=benchmark-measure::the head recorded nothing: "
+              "see the warnings above", flush=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """Compares the run records of a pull request's base and head.
 
   compare.py --head H --base B [--dumps DIR] [--pull-request N]
-             [settings] [outputs]
+             [--skipped WHY] [settings] [outputs]
 
   settings: --thresholds F (.github/benchmarks/thresholds.json)
             --renames F    (.github/benchmarks/renames.json)
@@ -55,6 +55,14 @@ stops an honest regression: the job runs the pull request's code, which
 could change what this step reads, so it is not a security boundary
 (docs/benchmarks.md). A record that does not load fails the job too: it
 is no comparison.
+
+With --skipped (bench_report.SKIPPED), the base was not measured, or
+nothing was: the report has no rows and says why. A base record of no
+results beside a head's is "base-failed": the base's benchmark broke,
+which is not the pull request's doing. A metric the head recorded and
+the base did not (one step crashed on the base only) has no rows either:
+the report's "unmeasured" lists it, the note says it was not measured,
+and a warning says so, and that its gate, if any, did not judge it.
 """
 
 import argparse
@@ -247,8 +255,14 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
     categories = categories or {}
     category = {renames.get(n, n): c for c, ns in categories.items()
                 for n in ns}
+    # A metric the head has and the base recorded none of (its step
+    # failed on the base only) is not measured, not n/c row by row. A
+    # base of no results at all is the caller's "base-failed".
+    lost = sorted({m for _, m in h} - {m for _, m in b}) if b else []
     rows, profiles = [], {}
     for name, metric in sorted(h.keys() | b.keys()):
+        if metric in lost:
+            continue
         bs, hs = b.get((name, metric)), h.get((name, metric))
         profile = profiles[name] = strictest(
             cfg["category"].get(category.get(name), {}),
@@ -290,6 +304,8 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
               "base_sha": base["commit"],
               "threshold": {m: cfg["threshold"][m] for m in WATCH},
               "rows": out}
+    if lost:
+        report["unmeasured"] = lost
     if categories:
         report["categories"] = list(categories)
         # A category's own time threshold, which its rows' lines show.
@@ -612,6 +628,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dumps", default="")
     ap.add_argument("--watch", default="")
     ap.add_argument("--pull-request", type=int, default=0)
+    ap.add_argument("--skipped", default="",
+                    choices=["", *bench_report.SKIPPED])
     a = ap.parse_args(argv)
     cfg = settings(a.thresholds)
     renames = bench_record.renames(a.renames)
@@ -622,11 +640,21 @@ def main(argv=None) -> int:
             os.environ["GITHUB_REPOSITORY"], os.environ.get(
                 "GITHUB_TOKEN", ""), a.pull_request) \
             if a.pull_request else {}
-        report = head_to_head(head, bench_record.load(a.base), cfg, renames,
-                              a.dumps, accepted, watch, categories)
+        base = bench_record.load(a.base)
+        report = head_to_head(head, base, cfg, renames, a.dumps, accepted,
+                              watch, categories)
     except (OSError, ValueError) as e:
         print(f"::error title=benchmark-compare::no comparison: {e}")
         return 1
+    skipped = a.skipped or ("base-failed" if head["results"]
+                            and not base["results"] else "")
+    if skipped:
+        report.update(skipped=skipped, rows=[])
+        report.pop("watched", None)
+    for m in report.get("unmeasured", []):
+        print(f"::warning title=benchmark-compare::the base recorded no "
+              f"{m}: not measured" + (", and not gated" if m in cfg["gate"]
+                                      else ""), flush=True)
     bench_report.check(report, report["head_sha"])
     Path(a.report).write_text(json.dumps(report, indent=1) + "\n")
     _, text = bench_report.note(report, a.run_url or "…", code)

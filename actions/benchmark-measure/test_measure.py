@@ -226,7 +226,7 @@ class TestRuns(Harness):
             self.assertNotIn("peak_rss", {r["metric"]
                                           for r in head["results"]})
 
-    def test_a_side_that_records_nothing_fails(self):
+    def test_a_head_that_records_nothing_fails(self):
         # The time counter's process rows count as something; alloc has
         # only the regions.
         for how in ("noregion", "fail"):
@@ -242,6 +242,13 @@ class TestRuns(Harness):
         (base, head), out = self.measure("time", f"{self.bin} 1",
                                          f"{self.bin} 1")
         self.assertEqual(self.rc, 0)
+        # The base's: not the pull request's doing, a warning.
+        (base, head), out = self.measure("alloc", f"{self.bin} 1",
+                                         f"{self.bin} 1 fail")
+        self.assertEqual((base["results"], self.rc), ([], 0))
+        self.assertTrue(head["results"])
+        self.assertIn("::warning title=benchmark-measure::the base recorded "
+                      "nothing", out)
 
     def test_a_start_up_without_a_region_is_timed(self):
         (head,), out = self.measure("time", f"{self.bin} 1 noregion",

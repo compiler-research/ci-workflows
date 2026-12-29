@@ -28,6 +28,16 @@ MARK = {"red": "🔴", "green": "🟢", "neutral": "⚪"}
 MAX_WORST = 3
 KEYS = {"version", "head_sha", "mode", "env", "base_sha", "threshold",
         "rows"}
+# Why a report has no rows, added within VERSION 1: the report's
+# "skipped", one of these, which the note says in their words.
+SKIPPED = {"check-mode": "the check mode differs between base and head",
+           "no-base": "the base has no benchmarks",
+           "base-failed": "the base did not build, or recorded nothing"}
+# Added within VERSION 1: the report's "unmeasured", the metrics the head
+# recorded and the base did not (its step failed on the base only): no
+# rows of them, and the note says that they were not measured.
+NAMED = dict(SHOWN, alloc_bytes="allocated bytes", real_time="time",
+             peak_rss="RSS", retained_bytes="retained bytes")
 # Added within VERSION 1, with a watch list (bench-watch.json): the
 # report's "watched", each watched function's inclusive and self
 # instructions per call in a case, [inclusive, self] or null a side (its
@@ -93,7 +103,7 @@ def checked_spread(sp) -> bool:
 def check(data, head_sha: str) -> dict:
     """\\p data if it is a report of \\p head_sha, else raises Invalid."""
     if not (isinstance(data, dict) and KEYS <= set(data) <= KEYS
-            | {"watched", "categories"}):
+            | {"watched", "categories", "skipped", "unmeasured"}):
         raise Invalid("not a report")
     if type(data["version"]) is not int or data["version"] != VERSION:
         raise Invalid(f"version {data['version']!r}")
@@ -106,6 +116,11 @@ def check(data, head_sha: str) -> dict:
     if not (isinstance(data["base_sha"], str)
             and SHA.fullmatch(data["base_sha"])):
         raise Invalid("base_sha is not 40-hex")
+    if "skipped" in data and not (isinstance(data["skipped"], str)
+                                  and data["skipped"] in SKIPPED
+                                  and data["rows"] == []
+                                  and "watched" not in data):
+        raise Invalid("skipped is unknown, or has rows")
     cats = data.get("categories", [])
     if not (isinstance(cats, list) and len(cats) <= MAX_CATEGORIES and all(
             isinstance(c, str) and CATEGORY.fullmatch(c) for c in cats)
@@ -154,6 +169,12 @@ def check(data, head_sha: str) -> dict:
         for k in ("base", "head"):
             if r[k] is not None and not finite(r[k]):
                 raise Invalid(f"{k} is not a finite number >= 0")
+    lost = data.get("unmeasured", [])
+    if not (isinstance(lost, list)
+            and all(isinstance(m, str) and m in METRICS for m in lost)
+            and len(set(lost)) == len(lost)
+            and not any(r["metric"] in lost for r in rows)):
+        raise Invalid("unmeasured is not a list of metrics without rows")
     return data
 
 
@@ -372,6 +393,13 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
     rows = report["rows"]
     by = {m: [r for r in rows if r["metric"] == m] for m in SHOWN}
     parts, key = [], [report["mode"], report["base_sha"][:7]]
+    if "skipped" in report:
+        parts.append(f"not measured: {SKIPPED[report['skipped']]}")
+        key.append(report["skipped"])
+    if report.get("unmeasured"):
+        parts.append(", ".join(NAMED.get(m, m) for m in report["unmeasured"])
+                     + " not measured (the base recorded none)")
+        key.append("unmeasured " + ",".join(report["unmeasured"]))
     where = f"head-to-head vs `{report['base_sha'][:7]}`"
     first = True
     for metric, shown in SHOWN.items():

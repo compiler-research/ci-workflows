@@ -4,9 +4,9 @@ description: >-
   time; time also gives the process's peak RSS) and write schema-1 run
   records; with base-command, base and head interleaved in this job. The
   command marks its regions with bench_region_begin/end (bench_region.c),
-  preloaded into its own environment only. Fails when a side records
-  nothing. Standard library and the system's cc only. See
-  docs/benchmarks.md.
+  preloaded into its own environment only. Fails when the head records
+  nothing; a base that records nothing is a warning. Standard library and
+  the system's cc only. See docs/benchmarks.md.
 
 inputs:
   command:
