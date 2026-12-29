@@ -61,7 +61,13 @@ when they change. Folded below, every push with the notes it brought:
   the bounds below or by a failed call says "at least"; a count of 0 is
   left out. It does not see private
   repositories, which the job's token cannot read, nor jobs routed by
-  runner group without the `self-hosted` label.
+  runner group without the `self-hosted` label. While the push's runs
+  wait for a maintainer's approval, as an outside contributor's can, it
+  says so instead, without listing jobs ("at T+2m, the push's runs waited
+  for a maintainer's approval to start (an outside contributor's pull
+  request)."); Codecov's results, which only the started runs bring,
+  remove that line (without `codecov` in `show`, the next push does), as
+  the approval itself triggers nothing here.
 
 - **Settings** (with [bot commands](bot-commands.md)): on top, what
   the pull request's labels set, `baseline: full` (`full-baseline`) or
@@ -131,8 +137,9 @@ leave a code span open.
 Every pull request's CI run triggers it, a re-run too. No CI run means no
 comment: a pull request into a branch CI does not run on, a `[skip ci]`
 push, or a CI renamed away from what `workflows:` names (it matches the
-workflow's `name:`). A first-time contributor's run that waits for
-approval may go unnoted until a later push. GitHub runs the default
+workflow's `name:`). A run that waits for a maintainer's approval is
+noted at once, as complete, and its approval, which makes a new attempt
+of it, starts no job here. GitHub runs the default
 branch's `ci-status.yml`, so a pull request changing it shows the change
 only once merged. A re-run of an older commit's CI cancels the current
 head's status job, whose macOS note is then lost. What a pull request
