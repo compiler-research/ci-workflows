@@ -26,7 +26,7 @@ when they change. Folded below, every push with the notes it brought:
   this line is the summary; the report has the per-file detail.
 - **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
   `status: true`: findings on changed lines first, the others only when
-  there are any.
+  there are any, or ✅ and no findings.
 - **Built with**: the branch of the same name in the author's fork of a
   linked repository, which `cppjit.yml` builds the pull request with
   (`owner:branch`), and its open pull request, or that it has none yet;
@@ -83,9 +83,10 @@ comments; a bot that answers the opening of a pull request at once, or a
 slow start of Actions, can come first. The other notes only add to it.
 
 A note is recorded only when it differs from the last one of its kind, and
-not while a kind is still at its default (hosted macOS, no linked branch,
-no clang-tidy finding). `show` decides what is looked up; a note recorded
-before a kind left `show` stays in the history. When the comment would
+not while a kind is still at its default (hosted macOS, no linked
+branch); a clean clang-tidy run is noted, as it says the review ran.
+`show` decides what is looked up; a note recorded before a kind left
+`show` stays in the history. When the comment would
 outgrow GitHub's limit, the oldest builds go, with any note only they held.
 A note that cannot be had, because GitHub or git failed or did not answer
 in time, is left out with a warning; GitHub's busy answers are asked again
