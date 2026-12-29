@@ -33,19 +33,7 @@ def fixture(name):
 
 BASE, HEAD = fixture("base.json.gz"), fixture("head.json.gz")
 MAIN, PR, ENV = BASE["commit"], HEAD["commit"], HEAD["env"]
-
-
-def watch_entries():
-    """The watch file's entries; it also has categories, which come
-    later."""
-    with tempfile.TemporaryDirectory() as d:
-        got = json.loads((FIX / "bench-watch.json").read_text())
-        del got["categories"]
-        Path(d, "w.json").write_text(json.dumps(got))
-        return compare.watch_file(str(Path(d, "w.json")))
-
-
-WATCH_FILE = watch_entries()
+WATCH_FILE, CATEGORIES = compare.watch_file(str(FIX / "bench-watch.json"))
 
 
 def rows(report, metric=None):
@@ -80,7 +68,8 @@ def fixtures_report(**kw):
 
 def full_report():
     """With the watch file and the kept dumps, as benchmarks.yml runs it."""
-    return fixtures_report(dumps=DUMPS, watch=WATCH_FILE)
+    return fixtures_report(dumps=DUMPS, watch=WATCH_FILE,
+                           categories=CATEGORIES)
 
 
 def settings_file(test, settings):
@@ -138,9 +127,12 @@ class TestOnTheFixtures(unittest.TestCase):
         _, text = bench_report.note(r, "…", code, commands=True)
         # MakeFunctionCallable(first) +1.1%: a hot row, red beyond 1%.
         self.assertTrue(text.startswith(
-            "🔴 13 · 🟢 3 · ⚪ 352 — instructions per call, head-to-head vs "
-            "`17f689d` on `z840-x86_64-u2404-r1`; worst "
-            "` MakeFunctionCallable(first) ` +1.1%, "), text)
+            "🔴 13 · 🟢 3 · ⚪ 352 — instructions per call (` reflection ` "
+            "🔴 4 🟢 2 ⚪ 213 · ` lookup ` 🔴 2 ⚪ 24 · ` AST mutation ` 🔴 2 "
+            "⚪ 49 · ` generation ` 🔴 5 🟢 1 ⚪ 66), head-to-head vs "
+            "`17f689d` on "
+            "`z840-x86_64-u2404-r1`; worst ` MakeFunctionCallable(first) ` "
+            "+1.1%, "), text)
         self.assertIn(" · time ⚠ 3 moved > 10% (🔥 > 5%) · retained bytes "
                       "⚠ 3 grew; worst ` E IsSubclass(null) ` +185 B, "
                       "` IsSubclass ` +148 B, ` IsSubclass(same) ` +148 B · "
@@ -627,7 +619,7 @@ class TestHot(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d, "w.json")
             p.write_text(json.dumps({"version": 1, "watch": WATCH}))
-            self.assertEqual(compare.watch_file(str(p)), WATCH)
+            self.assertEqual(compare.watch_file(str(p)), (WATCH, {}))
             for bad in ({"version": 2, "watch": []}, {"version": 1},
                         {"version": 1, "watch": [{"id": "x"}]},
                         {"version": 1, "watch": [dict(WATCH[0], cases=[
@@ -637,7 +629,161 @@ class TestHot(unittest.TestCase):
                 p.write_text(json.dumps(bad))
                 with self.assertRaises(SystemExit):
                     compare.watch_file(str(p))
-        self.assertEqual(compare.watch_file(""), [])
+        self.assertEqual(compare.watch_file(""), ([], {}))
+
+
+class TestCategories(unittest.TestCase):
+    """bench-watch.json's categories, e.g. CppInterOp's API classes, with
+    thresholds.json's "category"."""
+
+    def test_each_category_its_thresholds_and_counts(self):
+        self.assertEqual(list(CATEGORIES), ["reflection", "lookup",
+                                            "AST mutation", "generation"])
+        cfg = settings_file(self, '{"category": {"reflection": {"ir": 1, '
+                            '"allocs": 0}, "generation": {"ir": 2}}}')
+        b, h = zip(*[(one(n, m, bs), one(n, m, hs)) for n in ("r", "g")
+                     for m, bs, hs in (("ir", [1000.0], [1015.0]),
+                                       ("allocs", [2.0] * 3, [2.1] * 3))])
+        r = pair(list(b), list(h), cfg,
+                 categories={"reflection": ["r"], "generation": ["g"],
+                             "lookup": []})
+        got = {(x["name"], x["metric"]): (x["class"], x["category"])
+               for x in r["rows"]}
+        self.assertEqual(got, {
+            ("r", "ir"): ("red", "reflection"),
+            ("r", "allocs"): ("red", "reflection"),
+            ("g", "ir"): ("neutral", "generation"),
+            ("g", "allocs"): ("neutral", "generation")})
+        self.assertEqual(r["categories"], ["reflection", "generation",
+                                           "lookup"])
+        bench_report.check(r, PR)
+        _, text = bench_report.note(r, "…", code)
+        self.assertIn("— instructions per call (` reflection ` 🔴 1 · "
+                      "` generation ` ⚪ 1), head-to-head", text)
+        r["rows"][0]["category"] = "other"
+        with self.assertRaises(bench_report.Invalid):
+            bench_report.check(r, PR)
+        for bad in ('{"category": {"x": {"peak_rss": 1}}}',
+                    '{"category": {"x": 1}}', '{"category": {"": {}}}',
+                    '{"category": {"[x](y)": {}}}'):
+            with self.assertRaises(SystemExit, msg=bad):
+                settings_file(self, bad)
+
+    def test_the_counts_add_up_to_the_lines(self):
+        # Accepted reds apart, as the line counts them, and n/c.
+        b = [one(n, "ir", [100.0]) for n in ("a", "b", "c", "d")]
+        h = [one(n, "ir", [x]) for n, x in (("a", 110.0), ("b", 110.0),
+                                            ("c", 0.0))]
+        r = pair(b, h, accepted={("a", "ir"): 10.0},
+                 categories={"k": ["a", "b", "c", "d"]})
+        _, text = bench_report.note(r, "…", code)
+        self.assertTrue(text.startswith(
+            "🔴 1 new · 1 accepted · ⚪ 0 · 2 n/c — instructions per call (` k "
+            "` 🔴 1 new, 1 accepted n/c 2), "), text)
+        r = pair(b[:1], h[:1], accepted={("a", "ir"): 10.0},
+                 categories={"k": ["a"]})
+        self.assertIn("(` k ` 🔴 0 new, 1 accepted)", bench_report.note(
+            r, "…", code)[1])
+
+    def test_a_category_name_is_shown_as_it_is(self):
+        # The report is a fork's: a name that is Markdown is refused.
+        r = pair([one("r", "ir", [1.0])], [one("r", "ir", [1.0])],
+                 categories={"k": ["r"]})
+        for bad in ("@compiler-research/core [x](https://evil.example)",
+                    "![](https://e.example/t.png)", "a`b", "x" * 41, " x"):
+            got = dict(r, categories=[bad],
+                       rows=[dict(r["rows"][0], category=bad)])
+            with self.assertRaises(bench_report.Invalid, msg=bad):
+                bench_report.check(got, PR)
+        # A name the pattern takes that GitHub would link: a code span.
+        for name in ("www.x.example", "evil.example login"):
+            got = dict(r, categories=[name],
+                       rows=[dict(r["rows"][0], category=name)])
+            bench_report.check(got, PR)
+            _, text = bench_report.note(got, "…", code)
+            self.assertIn(f"(` {name} ` ⚪ 1)", text)
+        # Each name once, at most 8.
+        for bad in (["k", "k"], ["k"] + [str(i) for i in range(8)]):
+            with self.assertRaises(bench_report.Invalid, msg=bad):
+                bench_report.check(dict(r, categories=bad), PR)
+        bench_report.check(dict(r, categories=["k"] + [
+            str(i) for i in range(7)]), PR)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "w.json")
+            p.write_text(json.dumps({"version": 1, "watch": [], "categories":
+                                     {"[x](https://e.example)": ["r"]}}))
+            with self.assertRaises(SystemExit):
+                compare.watch_file(str(p))
+
+    def test_a_categorys_time_threshold_is_shown(self):
+        cfg = settings_file(self, {"category": {"c": {"real_time": 3}}})
+        r = pair([one("x", "real_time", [100.0, 101.0, 100.0])],
+                 [one("x", "real_time", [105.0, 106.0, 105.0])], cfg,
+                 categories={"c": ["x"], "d": ["y"]})
+        x = r["rows"][0]
+        self.assertEqual((x["class"], r["threshold"]["category"]),
+                         ("look", {"c": {"real_time": 3}}))
+        bench_report.check(r, PR)
+        self.assertEqual(bench_report.limit(r, x), 3)
+        # A hot row of it: the stricter of the two, either way round.
+        for hot in (5, 1):
+            h = dict(x, hot=True)
+            self.assertEqual(bench_report.limit(dict(r, threshold=dict(
+                r["threshold"], hot={"real_time": hot})), h), min(hot, 3))
+        self.assertIn("time ⚠ 1 moved > 10% (` c ` > 3%)",
+                      bench_report.note(r, "…", code)[1])
+        self.assertTrue(bench_report.spread(x, bench_report.limit(r, x))
+                        .endswith("⚠ +5.0% (> 3%)"))
+        # The summary's rules say it; not a category of no row.
+        cfg["category"]["e"] = {"ir": 9}
+        md = compare.summary_md(r, cfg, "")
+        self.assertIn("over the runs. ` c ` instead: time beyond 3%.\n", md)
+        self.assertNotIn("` e `", md)
+        for bad in ({"e": {"real_time": 3}}, {"c": {"ir": 3}},
+                    {"c": {"real_time": -1}}):
+            with self.assertRaises(bench_report.Invalid, msg=bad):
+                bench_report.check(dict(r, threshold=dict(
+                    r["threshold"], category=bad)), PR)
+
+    def test_a_categorys_allocation_step(self):
+        for step, more, cls in ((0.5, 0.5, "neutral"), (0.5, 0.6, "red"),
+                                (0.25, 0.3, "red"), (0.25, 0.25, "neutral")):
+            cfg = settings_file(self, {"category": {"c": {"allocs": step}}})
+            r = pair([one("x", "allocs", [2.0] * 3)],
+                     [one("x", "allocs", [2.0 + more] * 3)], cfg,
+                     categories={"c": ["x"]})
+            self.assertEqual(r["rows"][0]["class"], cls, (step, more))
+
+    def test_hot_and_category_the_stricter_of_each(self):
+        self.assertEqual(compare.strictest({"ir": 3, "allocs": 0},
+                                           {"ir": 1, "real_time": 5}),
+                         {"ir": 1, "allocs": 0, "real_time": 5})
+        # +0.8%: under the hot 1%, over a category's 0.5%.
+        for t, cls in ((3, "neutral"), (0.5, "red")):
+            cfg = settings_file(self, '{"category": {"c": {"ir": %g}}}' % t)
+            r = pair([one("h", "ir", [1000.0])], [one("h", "ir", [1008.0])],
+                     cfg, watch=[{"id": "h", "symbols": [], "cases": ["h"]}],
+                     categories={"c": ["h"]})
+            self.assertEqual(r["rows"][0]["class"], cls)
+        # Without the hot profile, the category's 3% holds.
+        r = pair([one("h", "ir", [1000.0])], [one("h", "ir", [1015.0])],
+                 settings_file(self, '{"category": {"c": {"ir": 3}}}'),
+                 categories={"c": ["h"]})
+        self.assertEqual(r["rows"][0]["class"], "neutral")
+
+    def test_the_watch_files_categories(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "w.json")
+            ok = {"version": 1, "watch": [], "categories": {
+                "AST mutation": ["a", "b"], "lookup": ["c"]}}
+            p.write_text(json.dumps(ok))
+            self.assertEqual(compare.watch_file(str(p)),
+                             ([], ok["categories"]))
+            for bad in ({"a": ["x"], "b": ["x"]}, {"": ["x"]}, {"a": "x"},
+                        {str(i): [] for i in range(9)}):
+                p.write_text(json.dumps(dict(ok, categories=bad)))
+                with self.assertRaises(SystemExit):
+                    compare.watch_file(str(p))
 
 
 class TestWatched(unittest.TestCase):
@@ -696,6 +842,25 @@ class TestWatched(unittest.TestCase):
             r["watched"][0] = bad
             with self.assertRaises(bench_report.Invalid):
                 bench_report.check(r, PR)
+
+    def test_a_cases_threshold_its_categorys_or_the_hot_one(self):
+        d = self.dumps(self.X, {"base": 6, "head": 6})
+        for cats, cls in (('{"c": {"ir": 3}}', "red"),
+                          ('{"c": {"ir": 0.5}}', "red"),
+                          ('{"other": {"ir": 5}}', "red")):
+            cfg = settings_file(self, '{"category": %s}' % cats)
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = pair([], [], cfg, dumps=d, watch=WATCH[:1],
+                         categories={"c": ["x"]})
+            self.assertEqual(r["watched"][0]["class"], cls, cats)
+        # +2.9%: within a hot threshold of 3%, red at the category's 2%.
+        for cats, cls in (('{}', "neutral"), ('{"c": {"ir": 2}}', "red")):
+            cfg = settings_file(self, '{"hot": {"ir": 3}, "category": %s}'
+                                % cats)
+            with contextlib.redirect_stdout(io.StringIO()):
+                r = pair([], [], cfg, dumps=d, watch=WATCH[:1],
+                         categories={"c": ["x"]})
+            self.assertEqual(r["watched"][0]["class"], cls, cats)
 
     def test_no_dumps(self):
         # No dumps kept (callgrind not run): nothing said of the functions.
@@ -820,11 +985,8 @@ class TestMain(unittest.TestCase):
         self.assertEqual(self.run_main(head=dict(HEAD, results=[]))[0], 0)
 
     def test_the_watch_input(self):
-        d = tempfile.TemporaryDirectory()
-        self.addCleanup(d.cleanup)
-        w = Path(d.name, "w.json")
-        w.write_text(json.dumps({"version": 1, "watch": WATCH_FILE}))
-        _, out = self.run_main("--watch", str(w), "--dumps", DUMPS)
+        _, out = self.run_main("--watch", str(FIX / "bench-watch.json"),
+                               "--dumps", DUMPS)
         report = json.loads((out / "report.json").read_text())
         self.assertTrue(rows(report, "ir")["IsSubclass"]["hot"])
         self.assertEqual(len(report["watched"]), 20)

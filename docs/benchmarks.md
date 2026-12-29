@@ -38,6 +38,22 @@ both built and run in the same job.
   **retained bytes per call** are what a call keeps allocated: the live
   bytes at the region's end minus at its start, from the same counter;
   **.text size** is the library's code size.
+- **Categories**, after "instructions per call" in parentheses
+  ("`reflection` ⚪ 219 · `lookup` ⚪ 26 · `AST mutation` 🔴 1 ⚪ 50 ·
+  `generation` ⚪ 72"), count the rows of each category the repository
+  gives its cases (`categories` in bench-watch.json), as the line counts
+  them: new and accepted 🔴 apart, and n/c; each category can have its
+  own thresholds. CppInterOp's are the classes of its API, by
+  the rule of its error model (a function that mixes them is classified
+  by its worst case):
+  - **reflection**: questions about what exists (predicates, getters,
+    list lookups); bare metal: 1% and any further allocation is 🔴.
+  - **lookup**: reflection lookups by name that can miss; as reflection.
+  - **AST mutation**: reflection that changes the AST (completes a class,
+    instantiates, declares implicit members, forces a definition); 2%.
+  - **generation**: compiles, instantiates, JITs, links, loads,
+    constructs, destroys, calls or evaluates, and the interpreter's
+    lifetime, paths and streams; long operations: 2%.
 - 🔴 the row got worse beyond its threshold: more than 2% more
   instructions (and every head run above every base run), more than half
   an allocation per call more, or more than 4096 B more `.text`. Look at
@@ -67,10 +83,10 @@ both built and run in the same job.
   watches some ([hot rows](#hot-rows-and-watched-functions)): each
   watched function in each hot case, base → head, its inclusive
   instructions per call (with what it calls) and its self ones (its own
-  code). 🔴 beyond the hot threshold, 1%; "watched functions 🔴 1" on the
-  line counts them. "Not in the
-  head's dump" means the compiler inlined it, or the case no longer calls
-  it. 🔥 marks a hot row in the summary.
+  code). 🔴 beyond the case's instructions threshold: the hot one, 1%, or
+  its category's where that is stricter; "watched functions 🔴 1" on the
+  line counts them. "Not in the head's dump" means the compiler inlined
+  it, or the case no longer calls it. 🔥 marks a hot row in the summary.
 - **time** and **RSS** are shown as mean ± standard deviation over the K
   runs of each side, base → head. They are never 🔴 and never fail the
   check: on a shared runner they move with the machine. A ⚠ marks a
@@ -158,8 +174,14 @@ other repositories by hand:
 
 `id` names the entry; `symbols` are functions as callgrind demangles
 them, with or without parameters; `cases` are row names, each a hot row.
-All are 1-200 printable ASCII characters, at most 200 of each. A file
-that does not check out fails the step.
+An optional `categories` maps up to 8 category names to their rows, each
+row in at most one: `{"reflection": ["GetNamed", ...], ...}`; the Perf
+line counts them in that order, and thresholds.json's `category` gives
+each its thresholds; a category's `real_time` there is what its rows'
+time lines say they are held to. A category's name is 1-40 letters,
+digits, spaces and `._-`, shown in a code span as every name is; every
+other name is 1-200 printable ASCII characters, at most 200 of each. A
+file that does not check out fails the step.
 
 ## Run records
 
@@ -236,16 +258,19 @@ harnesses run with `PYTHONMALLOC=malloc` for `alloc`.
 ```json
 {"threshold": {"ir": 2, "real_time": 10, "peak_rss": 2},
  "hot": {"ir": 1, "allocs": 0, "retained_bytes": 0, "real_time": 5},
+ "category": {"reflection": {"ir": 1, "allocs": 0}},
  "gate": ["ir", "text_size"]}
 ```
 
 `threshold` is in percent, per metric: `ir` (2), `real_time` (10),
 `peak_rss` (2). `hot` is the hot rows' (above): percent for `ir` (1) and
 `real_time` (5); allocations and retained bytes per call (0) above which
-a row is 🔴, ⚠ (allocations are 🔴 above 0.5 per call by default). Only
-`gate` metrics (`ir`, `allocs`, `text_size`) fail the job, and only once
-a repository lists them: with none, the check is report only. Time and
-RSS cannot gate. A run record that does not load fails the job too.
+a row is 🔴, ⚠ (allocations are 🔴 above 0.5 per call by default). A
+`category` gives a category's rows the same kinds of thresholds instead
+of the defaults; a hot row of a category takes the stricter of each.
+Only `gate` metrics (`ir`, `allocs`, `text_size`) fail the job, and only
+once a repository lists them: with none, the check is report only. Time
+and RSS cannot gate. A run record that does not load fails the job too.
 
 ### What the gate is
 

@@ -6,8 +6,8 @@
 
   settings: --thresholds F (.github/benchmarks/thresholds.json)
             --renames F    (.github/benchmarks/renames.json)
-            --watch F      bench-watch.json: the hot rows, and the
-                           functions to watch
+            --watch F      bench-watch.json: the hot rows, the
+                           functions to watch and the rows' categories
   outputs:  --report F     report.json v1, the benchmark-report artifact
             --summary F    the full table, Markdown (the step summary)
             --run-url U    the Perf note's link, for --note
@@ -31,8 +31,11 @@ Per name and metric (docs/benchmarks.md, RFC section 5.1):
                     the head has not is red: a benchmark that stops
                     measuring a case must not pass the gate
 
-A hot row, a case that --watch lists, is judged by thresholds.json's
-"hot" instead (docs/benchmarks.md): instructions beyond 1%, any further
+A row of a category (bench-watch.json's "categories", e.g. an API
+class) is judged by thresholds.json's "category" for it instead of the
+defaults. A hot row, a case that --watch lists, is judged by
+thresholds.json's "hot" (docs/benchmarks.md), and by the stricter of the
+two where it has a category too: instructions beyond 1%, any further
 allocation per call red, time beyond 5% look, retained bytes look at any
 increase, the ranges apart. For each watched function and case, the kept
 dumps (--dumps) give its own (self) and inclusive instructions per call,
@@ -78,11 +81,15 @@ DEFAULT_T = {"ir": 2.0, "real_time": 10.0, "peak_rss": 2.0}
 # A hot row's: percent for ir and time; per call for allocs and retained
 # bytes, red (look) above it.
 HOT_T = {"ir": 1.0, "allocs": 0.0, "retained_bytes": 0.0, "real_time": 5.0}
+# A threshold's unit, as the Rules line says it.
+UNIT = {"ir": "%", "allocs": " per call", "retained_bytes": " B per call",
+        "real_time": "%"}
 ALLOC_STEP = 0.5          # per op
 TEXT_STEP = 4096          # bytes
 # The metrics compare can make red, of those the schema lets gate.
 GATES = ("ir", "allocs", "text_size")
-SETTINGS = {"threshold", "gate", "hot"}
+SETTINGS = {"threshold", "gate", "hot", "category"}
+MAX_CATEGORIES = bench_report.MAX_CATEGORIES
 # Entries of bench-watch.json, and names in each; at most
 # bench_report.MAX_WATCHED functions x cases in all.
 MAX_WATCH = 200
@@ -94,12 +101,13 @@ def settings(path) -> dict:
     """thresholds.json; a mistake in it fails the job."""
     if not path or not Path(path).exists():
         return {"threshold": dict(DEFAULT_T), "gate": [],
-                "hot": dict(HOT_T)}
+                "hot": dict(HOT_T), "category": {}}
     got = bench_record.loads(Path(path).read_bytes())
     if not isinstance(got, dict) or set(got) - SETTINGS:
         raise SystemExit(f"error: {path}: keys are {sorted(SETTINGS)}")
     t = dict(DEFAULT_T, **got.get("threshold", {}))
     hot = got.get("hot", {})
+    cats = got.get("category", {})
     gate = got.get("gate", [])
     if not all(m in DEFAULT_T and bench_record.finite(v)
                for m, v in t.items()):
@@ -109,17 +117,27 @@ def settings(path) -> dict:
             and all(map(bench_record.finite, hot.values()))):
         raise SystemExit(f"error: {path}: hot is {sorted(HOT_T)} -> a "
                          "number")
+    if not (isinstance(cats, dict) and all(
+            isinstance(k, str) and bench_report.CATEGORY.fullmatch(k)
+            and isinstance(v, dict) and set(v) <= set(HOT_T)
+            and all(map(bench_record.finite, v.values()))
+            for k, v in cats.items())):
+        raise SystemExit(f"error: {path}: category is a name (letters, "
+                         "digits, ' ._-') -> "
+                         f"{sorted(HOT_T)} -> a number")
     if not (isinstance(gate, list) and all(m in GATES for m in gate)):
         raise SystemExit(f"error: {path}: gate lists metrics that can gate"
                          f": {', '.join(GATES)}")
-    return {"threshold": t, "gate": gate, "hot": dict(HOT_T, **hot)}
+    return {"threshold": t, "gate": gate, "hot": dict(HOT_T, **hot),
+            "category": cats}
 
 
-def watch_file(path) -> list:
-    """bench-watch.json's entries, {"id", "symbols", "cases"}; none
-    without \\p path. A mistake in it fails the job."""
+def watch_file(path) -> tuple:
+    """bench-watch.json's entries, {"id", "symbols", "cases"}, and its
+    categories, name -> cases; none without \\p path. A mistake in it fails
+    the job."""
     if not path:
-        return []
+        return [], {}
     try:
         got = bench_record.loads(Path(path).read_bytes())
     except ValueError as e:
@@ -130,7 +148,8 @@ def watch_file(path) -> list:
             isinstance(x, str) and bench_record.NAME.fullmatch(x)
             for x in xs))
     if not (isinstance(got, dict) and got.get("version") == 1
-            and set(got) == {"version", "watch"}
+            and {"version", "watch"} <= set(got)
+            <= {"version", "watch", "categories"}
             and isinstance(got["watch"], list)
             and len(got["watch"]) <= MAX_WATCH
             and all(isinstance(e, dict)
@@ -141,7 +160,19 @@ def watch_file(path) -> list:
             <= bench_report.MAX_WATCHED):
         raise SystemExit(f"error: {path}: not a bench-watch.json of "
                          "version 1 (docs/benchmarks.md)")
-    return got["watch"]
+    cats = got.get("categories", {})
+    if not (isinstance(cats, dict) and len(cats) <= MAX_CATEGORIES
+            and all(isinstance(c, str) and bench_report.CATEGORY.fullmatch(c)
+                    for c in cats) and all(
+                isinstance(v, list) and len(v) <= bench_report.MAX_ROWS
+                and all(isinstance(x, str)
+                        and bench_record.NAME.fullmatch(x) for x in v)
+                for v in cats.values())
+            and sum(map(len, cats.values()))
+            == len({x for v in cats.values() for x in v})):
+        raise SystemExit(f"error: {path}: categories is a name (letters, "
+                         "digits, ' ._-') -> its rows, each row in one")
+    return got["watch"], cats
 
 
 def by_key(rec: dict, renames: dict) -> dict:
@@ -154,7 +185,8 @@ def pct(b: float, h: float) -> float:
 
 
 def classify(metric: str, bs, hs, t: dict, hot=None) -> str:
-    """One row's class; \\p hot, a hot row's thresholds."""
+    """One row's class; \\p hot, the row's own thresholds (its category's,
+    a hot row's)."""
     t = dict(t, **hot) if hot else t
     if bs is None or hs is None:
         return "nc"
@@ -171,11 +203,11 @@ def classify(metric: str, bs, hs, t: dict, hot=None) -> str:
         # is history only: its range rule would fire by chance.
         if max(bs) - min(bs) >= ALLOC_STEP or max(hs) - min(hs) >= ALLOC_STEP:
             return "neutral"
-        # One rule for the default and a hot row's: red above the step.
+        # One rule for the default and a profile's: red above the step.
         step = (hot or {}).get("allocs", ALLOC_STEP)
         return ("red" if h - b > step and up else
                 "green" if b - h > ALLOC_STEP and down else "neutral")
-    if metric == "retained_bytes" and hot:
+    if metric == "retained_bytes" and "retained_bytes" in (hot or {}):
         return "look" if h - b > hot["retained_bytes"] and up else "info"
     if metric == "text_size":
         return ("red" if h - b > TEXT_STEP else
@@ -204,17 +236,23 @@ def slack(metric: str, profile: dict, cfg: dict) -> float:
 
 
 def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
-                 dumps=None, accepted=None, watch=()) -> dict:
+                 dumps=None, accepted=None, watch=(),
+                 categories=None) -> dict:
     """\\p dumps: the directory of the kept callgrind dumps; \\p accepted:
-    (name, metric) -> the amount it was accepted at; \\p watch:
-    bench-watch.json's entries."""
+    (name, metric) -> the amount it was accepted at; \\p watch and
+    \\p categories: bench-watch.json's."""
     h, b = by_key(head, renames), by_key(base, renames)
     accepted = accepted or {}
     hot = {renames.get(n, n) for e in watch for n in e["cases"]}
+    categories = categories or {}
+    category = {renames.get(n, n): c for c, ns in categories.items()
+                for n in ns}
     rows, profiles = [], {}
     for name, metric in sorted(h.keys() | b.keys()):
         bs, hs = b.get((name, metric)), h.get((name, metric))
-        profile = profiles[name] = cfg["hot"] if name in hot else {}
+        profile = profiles[name] = strictest(
+            cfg["category"].get(category.get(name), {}),
+            cfg["hot"] if name in hot else {})
         if metric in WATCH:
             c = look(bs, hs, profile.get(metric, cfg["threshold"][metric]))
         elif bs and hs is None and metric in cfg["gate"]:
@@ -237,6 +275,8 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             row["accepted"] = True
         if name in hot:
             row["hot"] = True
+        if name in category:
+            row["category"] = category[name]
         if metric in WATCH and c != "nc" and min(len(bs), len(hs)) > 1:
             row["spread"] = [bench_report.mean_sd(bs),
                              bench_report.mean_sd(hs)]
@@ -250,20 +290,41 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
               "base_sha": base["commit"],
               "threshold": {m: cfg["threshold"][m] for m in WATCH},
               "rows": out}
+    if categories:
+        report["categories"] = list(categories)
+        # A category's own time threshold, which its rows' lines show.
+        own = {c: {m: v for m, v in cfg["category"][c].items()
+                   if m in WATCH}
+               for c in categories if c in cfg["category"]}
+        own = {c: p for c, p in own.items() if p}
+        if own:
+            report["threshold"]["category"] = own
     if watch:
         report["threshold"]["hot"] = {m: cfg["hot"][m] for m in WATCH
                                       if m in cfg["hot"]}
     # Without the dumps (a run that kept none), nothing to say of them.
     if watch and dumps:
-        report["watched"] = watched(dumps, watch, renames,
-                                    cfg["hot"]["ir"])
+        # A case's instructions threshold: its category's or the hot one,
+        # the stricter, as its own row's.
+        report["watched"] = watched(dumps, watch, renames, lambda case: (
+            strictest(cfg["category"].get(category.get(case), {}),
+                      cfg["hot"])["ir"]))
     return report
 
 
-def watched(dumps, watch, renames: dict, t: float) -> list:
+def strictest(*profiles) -> dict:
+    """Per metric, the lowest threshold of \\p profiles: the stricter."""
+    out = {}
+    for p in profiles:
+        for m, v in p.items():
+            out[m] = min(v, out.get(m, v))
+    return out
+
+
+def watched(dumps, watch, renames: dict, t) -> list:
     """Per watched function and case: inclusive and self instructions per
-    call, base and head, from the kept dumps; red beyond \\p t %. A name
-    matches every overload; the inclusive cost is the largest of the
+    call, base and head, from the kept dumps; red beyond \\p t(case) %. A
+    name matches every overload; the inclusive cost is the largest of the
     functions it matches (the outermost, where overloads call each other),
     the self cost their sum. A side without the case's dump is not
     measured (nc); a head whose dump has no such function, "info"."""
@@ -296,9 +357,9 @@ def watched(dumps, watch, renames: dict, t: float) -> list:
                 b, h = (cost(s, case, symbol) for s in ("base", "head"))
                 c = "nc"
                 if b and h and b[0]:
-                    d = pct(b[0], h[0])
-                    c = ("red" if d > t else
-                         "green" if d < -t else "neutral")
+                    d, most = pct(b[0], h[0]), t(case)
+                    c = ("red" if d > most else
+                         "green" if d < -most else "neutral")
                 elif h == []:
                     c = "info"
                 out.append({"symbol": symbol, "case": case,
@@ -483,7 +544,11 @@ def summary_md(report: dict, cfg: dict, note: str) -> str:
                f" Hot rows (🔥): instructions beyond ±{cfg['hot']['ir']:g}%, "
                "any further allocation per call 🔴, time ⚠ beyond "
                f"{cfg['hot']['real_time']:g}%, retained bytes ⚠ when they "
-               "grow."),
+               "grow.")
+            + "".join(f" {code(c)} instead: " + ", ".join(
+                f"{shown(m)} beyond {v:g}{UNIT[m]}" for m, v in p.items())
+                + "." for c, p in cfg["category"].items()
+                if c in report.get("categories", [])),
             "Gating metrics: "
             + (", ".join(shown(m) for m in cfg["gate"])
                + " (a row of one that the head lost is 🔴)" if cfg["gate"]
@@ -550,7 +615,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     cfg = settings(a.thresholds)
     renames = bench_record.renames(a.renames)
-    watch = watch_file(a.watch)
+    watch, categories = watch_file(a.watch)
     try:
         head = bench_record.load(a.head)
         accepted = accepted_rows(
@@ -558,7 +623,7 @@ def main(argv=None) -> int:
                 "GITHUB_TOKEN", ""), a.pull_request) \
             if a.pull_request else {}
         report = head_to_head(head, bench_record.load(a.base), cfg, renames,
-                              a.dumps, accepted, watch)
+                              a.dumps, accepted, watch, categories)
     except (OSError, ValueError) as e:
         print(f"::error title=benchmark-compare::no comparison: {e}")
         return 1

@@ -9,6 +9,7 @@ the comment as a code span. See docs/benchmarks.md.
 """
 
 import math
+import re
 
 from bench_record import ENV, METRICS, NAME, SHA, Invalid, finite, loads
 
@@ -33,6 +34,13 @@ KEYS = {"version", "head_sha", "mode", "env", "base_sha", "threshold",
 # class "info": not in the head's dump; "nc": a side has no dump); the
 # threshold's "hot", a hot row's for WATCH metrics; a row's "hot": true.
 WATCHED = {"symbol", "case", "base", "head", "class"}
+# With categories (bench-watch.json's, e.g. an API class): the report's
+# "categories", their names in order, and a row's "category", one of them;
+# the threshold's "category", a category's own for WATCH metrics. The note
+# shows a category's name in a code span, as every name; it is letters,
+# digits and " ._-" all the same.
+CATEGORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}")
+MAX_CATEGORIES = 8
 MAX_WATCHED = 400
 ROW = {"name", "metric", "base", "head", "class"}
 # Never red, never failing: shown as mean ± sd, ⚠ beyond their threshold
@@ -44,7 +52,7 @@ WATCH = ("real_time", "peak_rss")
 # most MAX_TOP functions that changed most);
 # and a WATCH row its runs' spread ("spread": [[mean, sd] of the base, of
 # the head]).
-OPTIONAL = {"accepted", "why", "spread", "hot"}
+OPTIONAL = {"accepted", "why", "spread", "hot", "category"}
 ORIGINS = ("own", "clang/LLVM", "libstdc++", "libc", "other")
 ORIGIN = {"own": "this patch's code"}
 MAX_TOP, MAX_WHY = 2, 8
@@ -85,7 +93,7 @@ def checked_spread(sp) -> bool:
 def check(data, head_sha: str) -> dict:
     """\\p data if it is a report of \\p head_sha, else raises Invalid."""
     if not (isinstance(data, dict) and KEYS <= set(data) <= KEYS
-            | {"watched"}):
+            | {"watched", "categories"}):
         raise Invalid("not a report")
     if type(data["version"]) is not int or data["version"] != VERSION:
         raise Invalid(f"version {data['version']!r}")
@@ -98,12 +106,21 @@ def check(data, head_sha: str) -> dict:
     if not (isinstance(data["base_sha"], str)
             and SHA.fullmatch(data["base_sha"])):
         raise Invalid("base_sha is not 40-hex")
+    cats = data.get("categories", [])
+    if not (isinstance(cats, list) and len(cats) <= MAX_CATEGORIES and all(
+            isinstance(c, str) and CATEGORY.fullmatch(c) for c in cats)
+            and len(set(cats)) == len(cats)):
+        raise Invalid("categories is not a list of names")
     t = data["threshold"]
-    hot = t.get("hot", {}) if isinstance(t, dict) else None
+
+    def profile(p):
+        return (isinstance(p, dict) and set(p) <= set(WATCH)
+                and all(map(finite, p.values())))
+    by = t.get("category", {}) if isinstance(t, dict) else None
     if not (isinstance(t, dict) and set(WATCH) <= set(t) <= set(WATCH)
-            | {"hot"} and all(finite(t[m]) for m in WATCH)
-            and isinstance(hot, dict) and set(hot) <= set(WATCH)
-            and all(map(finite, hot.values()))):
+            | {"hot", "category"} and all(finite(t[m]) for m in WATCH)
+            and profile(t.get("hot", {})) and isinstance(by, dict)
+            and all(c in cats and profile(p) for c, p in by.items())):
         raise Invalid("threshold is not metric -> percent")
     w = data.get("watched", [])
     if not (isinstance(w, list) and len(w) <= MAX_WATCHED and all(
@@ -122,6 +139,7 @@ def check(data, head_sha: str) -> dict:
         if not (isinstance(r, dict) and ROW <= set(r) <= ROW | OPTIONAL
                 and r.get("accepted", True) is True
                 and r.get("hot", True) is True
+                and ("category" not in r or r["category"] in cats)
                 and checked_why(r.get("why", {}))
                 and ("spread" not in r or r["metric"] in WATCH
                      and checked_spread(r["spread"]))):
@@ -207,10 +225,13 @@ def spread(r: dict, t: float) -> str:
 
 
 def limit(report: dict, r: dict) -> float:
-    """The threshold of WATCH row \\p r: a hot row's, if it is one."""
-    t = report["threshold"]
-    return t.get("hot", {}).get(r["metric"], t[r["metric"]]) \
-        if r.get("hot") else t[r["metric"]]
+    """The threshold of WATCH row \\p r: its category's or a hot row's,
+    the stricter, if it has one, else the default."""
+    t, m = report["threshold"], r["metric"]
+    own = [p[m] for p in (t.get("category", {}).get(r.get("category"), {}),
+                          t.get("hot", {}) if r.get("hot") else {})
+           if m in p]
+    return min(own) if own else t[m]
 
 
 def watched_lines(report: dict, code) -> list:
@@ -296,6 +317,24 @@ def counts(rows: list) -> str:
     return " · ".join(parts)
 
 
+def by_category(report: dict, rows: list, code) -> str:
+    """\\p rows' counts per category, in the report's order and as
+    counts() gives the line's: "`reflection` ⚪ 219 · `AST mutation` 🔴 1
+    new, 1 accepted ⚪ 50 n/c 2"."""
+    out = []
+    for c in report.get("categories", []):
+        n = tally([r for r in rows if r.get("category") == c])
+        marks = [f"{MARK[k]} {n[k]}" for k in MARK if n[k]]
+        if n["accepted"]:
+            red = f"🔴 {n['red']} new, {n['accepted']} accepted"
+            marks = [red] + marks[1:] if n["red"] else [red] + marks
+        if n["nc"]:
+            marks.append(f"n/c {n['nc']}")
+        if marks:
+            out.append(f"{code(c)} {' '.join(marks)}")
+    return " · ".join(out)
+
+
 def why(report: dict, code) -> list:
     """One line per row with a why, worst first: what the comment folds
     under the Perf note; \\p code makes a code span."""
@@ -352,7 +391,12 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
         text = counts(rs)
         key.append(f"{metric} {text} " + ",".join(r["name"] for r in reds))
         if first:
-            text += f" — {shown}, {where} on `{report['env']}`"
+            text += f" — {shown}"
+            per = by_category(report, rs, code)
+            if per:
+                text += f" ({per})"
+                key.append(per)
+            text += f", {where} on `{report['env']}`"
             first = False
         else:
             text = f"{shown} {text}"
@@ -368,8 +412,13 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
              and r["metric"] == "real_time" and r["name"] not in named]
     if looks:
         hot = t.get("hot", {}).get("real_time")
+        own = [f"🔥 > {hot:g}%"] if hot is not None else []
+        own += [f"{code(c)} > {p['real_time']:g}%"
+                for c, p in t.get("category", {}).items()
+                if "real_time" in p and any(r.get("category") == c
+                                            for r in looks)]
         parts.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%"
-                     + (f" (🔥 > {hot:g}%)" if hot is not None else ""))
+                     + (f" ({', '.join(own)})" if own else ""))
         key.append(f"look {len(looks)}")
     kept = [r for r in rows if r["class"] == "look"
             and r["metric"] == "retained_bytes"]
