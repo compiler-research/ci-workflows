@@ -6,6 +6,8 @@
 
   settings: --thresholds F (.github/benchmarks/thresholds.json)
             --renames F    (.github/benchmarks/renames.json)
+            --watch F      bench-watch.json: the hot rows, and the
+                           functions to watch
   outputs:  --report F     report.json v1, the benchmark-report artifact
             --summary F    the full table, Markdown (the step summary)
             --run-url U    the Perf note's link, for --note
@@ -29,8 +31,14 @@ Per name and metric (docs/benchmarks.md, RFC section 5.1):
                     the head has not is red: a benchmark that stops
                     measuring a case must not pass the gate
 
---dumps holds benchmark-measure's kept callgrind dumps (base/, head/): the
-red rows say where their instructions moved.
+A hot row, a case that --watch lists, is judged by thresholds.json's
+"hot" instead (docs/benchmarks.md): instructions beyond 1%, any further
+allocation per call red, time beyond 5% look, retained bytes look at any
+increase, the ranges apart. For each watched function and case, the kept
+dumps (--dumps) give its own (self) and inclusive instructions per call,
+red beyond the case's instructions threshold. --dumps holds
+benchmark-measure's kept callgrind dumps (base/, head/): the red rows say
+where their instructions moved.
 
 With --pull-request, the rows the CI users accepted with /ci perf accept
 (docs/bot-commands.md) are read from the pull request's status comment,
@@ -67,11 +75,17 @@ from gh_rest import GitHub, code  # noqa: E402
 # Shown as mean ± sd and marked ⚠ beyond their threshold; never red.
 WATCH = bench_report.WATCH
 DEFAULT_T = {"ir": 2.0, "real_time": 10.0, "peak_rss": 2.0}
+# A hot row's: percent for ir and time; per call for allocs and retained
+# bytes, red (look) above it.
+HOT_T = {"ir": 1.0, "allocs": 0.0, "retained_bytes": 0.0, "real_time": 5.0}
 ALLOC_STEP = 0.5          # per op
 TEXT_STEP = 4096          # bytes
 # The metrics compare can make red, of those the schema lets gate.
 GATES = ("ir", "allocs", "text_size")
-SETTINGS = {"threshold", "gate"}
+SETTINGS = {"threshold", "gate", "hot"}
+# Entries of bench-watch.json, and names in each; at most
+# bench_report.MAX_WATCHED functions x cases in all.
+MAX_WATCH = 200
 MARK = {"red": "🔴", "green": "🟢", "neutral": "⚪", "nc": "n/c",
         "look": "⚠", "info": ""}
 
@@ -79,20 +93,55 @@ MARK = {"red": "🔴", "green": "🟢", "neutral": "⚪", "nc": "n/c",
 def settings(path) -> dict:
     """thresholds.json; a mistake in it fails the job."""
     if not path or not Path(path).exists():
-        return {"threshold": dict(DEFAULT_T), "gate": []}
+        return {"threshold": dict(DEFAULT_T), "gate": [],
+                "hot": dict(HOT_T)}
     got = bench_record.loads(Path(path).read_bytes())
     if not isinstance(got, dict) or set(got) - SETTINGS:
         raise SystemExit(f"error: {path}: keys are {sorted(SETTINGS)}")
     t = dict(DEFAULT_T, **got.get("threshold", {}))
+    hot = got.get("hot", {})
     gate = got.get("gate", [])
     if not all(m in DEFAULT_T and bench_record.finite(v)
                for m, v in t.items()):
         raise SystemExit(f"error: {path}: threshold is "
                          f"{sorted(DEFAULT_T)} -> percent")
+    if not (isinstance(hot, dict) and set(hot) <= set(HOT_T)
+            and all(map(bench_record.finite, hot.values()))):
+        raise SystemExit(f"error: {path}: hot is {sorted(HOT_T)} -> a "
+                         "number")
     if not (isinstance(gate, list) and all(m in GATES for m in gate)):
         raise SystemExit(f"error: {path}: gate lists metrics that can gate"
                          f": {', '.join(GATES)}")
-    return {"threshold": t, "gate": gate}
+    return {"threshold": t, "gate": gate, "hot": dict(HOT_T, **hot)}
+
+
+def watch_file(path) -> list:
+    """bench-watch.json's entries, {"id", "symbols", "cases"}; none
+    without \\p path. A mistake in it fails the job."""
+    if not path:
+        return []
+    try:
+        got = bench_record.loads(Path(path).read_bytes())
+    except ValueError as e:
+        raise SystemExit(f"error: {path}: {e}")
+
+    def names(xs):
+        return (isinstance(xs, list) and len(xs) <= MAX_WATCH and all(
+            isinstance(x, str) and bench_record.NAME.fullmatch(x)
+            for x in xs))
+    if not (isinstance(got, dict) and got.get("version") == 1
+            and set(got) == {"version", "watch"}
+            and isinstance(got["watch"], list)
+            and len(got["watch"]) <= MAX_WATCH
+            and all(isinstance(e, dict)
+                    and set(e) == {"id", "symbols", "cases"}
+                    and names([e["id"]]) and names(e["symbols"])
+                    and names(e["cases"]) for e in got["watch"])
+            and sum(len(e["symbols"]) * len(e["cases"]) for e in got["watch"])
+            <= bench_report.MAX_WATCHED):
+        raise SystemExit(f"error: {path}: not a bench-watch.json of "
+                         "version 1 (docs/benchmarks.md)")
+    return got["watch"]
 
 
 def by_key(rec: dict, renames: dict) -> dict:
@@ -104,8 +153,9 @@ def pct(b: float, h: float) -> float:
     return 100.0 * (h - b) / b
 
 
-def classify(metric: str, bs, hs, t: dict) -> str:
-    """One row's class."""
+def classify(metric: str, bs, hs, t: dict, hot=None) -> str:
+    """One row's class; \\p hot, a hot row's thresholds."""
+    t = dict(t, **hot) if hot else t
     if bs is None or hs is None:
         return "nc"
     up, down = min(hs) > max(bs), max(hs) < min(bs)
@@ -121,8 +171,12 @@ def classify(metric: str, bs, hs, t: dict) -> str:
         # is history only: its range rule would fire by chance.
         if max(bs) - min(bs) >= ALLOC_STEP or max(hs) - min(hs) >= ALLOC_STEP:
             return "neutral"
-        return ("red" if h - b > ALLOC_STEP and up else
+        # One rule for the default and a hot row's: red above the step.
+        step = (hot or {}).get("allocs", ALLOC_STEP)
+        return ("red" if h - b > step and up else
                 "green" if b - h > ALLOC_STEP and down else "neutral")
+    if metric == "retained_bytes" and hot:
+        return "look" if h - b > hot["retained_bytes"] and up else "info"
     if metric == "text_size":
         return ("red" if h - b > TEXT_STEP else
                 "green" if b - h > TEXT_STEP else "neutral")
@@ -139,31 +193,34 @@ def look(bs, hs, t: float) -> str:
     return "look" if abs(d) > t and apart else "info"
 
 
-def slack(metric: str, cfg: dict) -> float:
+def slack(metric: str, profile: dict, cfg: dict) -> float:
     """How much further than its accepted amount a red row may rise and
     stay accepted: one threshold of its red rule, in that rule's unit."""
     if metric == "ir":
-        return cfg["threshold"]["ir"]
+        return profile.get("ir", cfg["threshold"]["ir"])
     if metric == "allocs":
-        return ALLOC_STEP
+        return profile.get("allocs", ALLOC_STEP)
     return TEXT_STEP
 
 
 def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
-                 dumps=None, accepted=None) -> dict:
+                 dumps=None, accepted=None, watch=()) -> dict:
     """\\p dumps: the directory of the kept callgrind dumps; \\p accepted:
-    (name, metric) -> the amount it was accepted at."""
+    (name, metric) -> the amount it was accepted at; \\p watch:
+    bench-watch.json's entries."""
     h, b = by_key(head, renames), by_key(base, renames)
     accepted = accepted or {}
-    rows = []
+    hot = {renames.get(n, n) for e in watch for n in e["cases"]}
+    rows, profiles = [], {}
     for name, metric in sorted(h.keys() | b.keys()):
         bs, hs = b.get((name, metric)), h.get((name, metric))
+        profile = profiles[name] = cfg["hot"] if name in hot else {}
         if metric in WATCH:
-            c = look(bs, hs, cfg["threshold"][metric])
+            c = look(bs, hs, profile.get(metric, cfg["threshold"][metric]))
         elif bs and hs is None and metric in cfg["gate"]:
             c = "red"
         else:
-            c = classify(metric, bs, hs, cfg["threshold"])
+            c = classify(metric, bs, hs, cfg["threshold"], profile)
         rows.append((name, metric, c))
     out = []
     own = [n for n, m in h if m == "text_size"]
@@ -176,8 +233,10 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
                "head": mid(hs) if hs else None, "class": c}
         was = accepted.get((name, metric))
         if c == "red" and was is not None and bench_report.amount(row) \
-                <= was + slack(metric, cfg):
+                <= was + slack(metric, profiles[name], cfg):
             row["accepted"] = True
+        if name in hot:
+            row["hot"] = True
         if metric in WATCH and c != "nc" and min(len(bs), len(hs)) > 1:
             row["spread"] = [bench_report.mean_sd(bs),
                              bench_report.mean_sd(hs)]
@@ -186,11 +245,74 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             if w:
                 row["why"] = w
         out.append(row)
-    return {"version": bench_report.VERSION, "head_sha": head["commit"],
-            "mode": "head-to-head", "env": head["env"],
-            "base_sha": base["commit"],
-            "threshold": {m: cfg["threshold"][m] for m in WATCH},
-            "rows": out}
+    report = {"version": bench_report.VERSION, "head_sha": head["commit"],
+              "mode": "head-to-head", "env": head["env"],
+              "base_sha": base["commit"],
+              "threshold": {m: cfg["threshold"][m] for m in WATCH},
+              "rows": out}
+    if watch:
+        report["threshold"]["hot"] = {m: cfg["hot"][m] for m in WATCH
+                                      if m in cfg["hot"]}
+    # Without the dumps (a run that kept none), nothing to say of them.
+    if watch and dumps:
+        report["watched"] = watched(dumps, watch, renames,
+                                    cfg["hot"]["ir"])
+    return report
+
+
+def watched(dumps, watch, renames: dict, t: float) -> list:
+    """Per watched function and case: inclusive and self instructions per
+    call, base and head, from the kept dumps; red beyond \\p t %. A name
+    matches every overload; the inclusive cost is the largest of the
+    functions it matches (the outermost, where overloads call each other),
+    the self cost their sum. A side without the case's dump is not
+    measured (nc); a head whose dump has no such function, "info"."""
+    cache, out, seen = {}, [], set()
+
+    def cost(side, case, symbol):
+        """[inclusive, self]; [] if the dump has no such function, None
+        without the dump."""
+        if (side, case) not in cache:
+            try:
+                cache[side, case] = costs(Path(dumps, side,
+                                               bench_record.dump_file(case)))
+            except (OSError, ValueError, IndexError):
+                cache[side, case] = None
+        if not cache[side, case]:
+            return None
+        own, incl, ops = cache[side, case]
+        keys = [k for k in incl if k[1] == symbol
+                or (k[1] or "").startswith(symbol + "(")]
+        if not keys:
+            return []
+        return [round(max(incl[k] for k in keys) / ops, 1),
+                round(sum(own[k] for k in keys) / ops, 1)]
+    for e in watch:
+        for case in (renames.get(c, c) for c in e["cases"]):
+            for symbol in e["symbols"]:
+                if (symbol, case) in seen:
+                    continue
+                seen.add((symbol, case))
+                b, h = (cost(s, case, symbol) for s in ("base", "head"))
+                c = "nc"
+                if b and h and b[0]:
+                    d = pct(b[0], h[0])
+                    c = ("red" if d > t else
+                         "green" if d < -t else "neutral")
+                elif h == []:
+                    c = "info"
+                out.append({"symbol": symbol, "case": case,
+                            "base": b or None, "head": h or None,
+                            "class": c})
+    # An error case may not call it; no case at all, it is inlined.
+    for symbol in sorted({w["symbol"] for w in out}):
+        ws = [w for w in out if w["symbol"] == symbol]
+        if not any(w["head"] for w in ws) and \
+                any(w["class"] == "info" for w in ws):
+            print(f"::warning title=benchmark-compare::{symbol} is in no "
+                  "case's dump: inlined, or misspelt? Watch its caller "
+                  "(docs/benchmarks.md)")
+    return out
 
 
 def accepted_rows(repo: str, token: str, pr: int) -> dict:
@@ -212,21 +334,25 @@ def accepted_rows(repo: str, token: str, pr: int) -> dict:
 CG_NAME = re.compile(r"^\((\d+)\)(?: (.*))?$")
 
 
-def self_cost(path: Path) -> tuple:
-    """((object, function) -> self Ir, ops) of a kept dump: the first
-    event of each cost line not after a calls= line; each dump in the file
-    has its own name compression."""
-    cost, ops = defaultdict(int), 1
+def costs(path: Path) -> tuple:
+    """((object, function) -> self Ir, -> inclusive Ir, ops) of a kept
+    dump. A cost line's first event is its function's own, or, after a
+    calls= line, the call's, which only the inclusive cost adds (a call of
+    the function itself excepted). Each dump in the file has its own name
+    compression."""
+    cost, incl, ops = defaultdict(int), defaultdict(int), 1
     names, ob, fn, npos = {"ob": {}, "fn": {}}, None, None, 1
-    after_calls = False
+    after_calls, callee = False, None
     with gzip.open(path, "rt", errors="replace") as fh:
         for line in fh:
             c = line[:1]
             if c.isdigit() or c in "+-*":
-                if not after_calls:
-                    parts = line.split()
-                    if len(parts) > npos:
+                parts = line.split()
+                if len(parts) > npos:
+                    if not after_calls:
                         cost[ob, fn] += int(parts[npos])
+                    if not after_calls or callee != fn:
+                        incl[ob, fn] += int(parts[npos])
                 after_calls = False
             elif line.startswith("desc: Ops: "):
                 ops = max(1, int(line.split()[2]))
@@ -247,9 +373,11 @@ def self_cost(path: Path) -> tuple:
                     ob = v
                 elif k == "fn":
                     fn = v
+                elif k == "cfn":
+                    callee = v
                 elif k == "calls":
                     after_calls = True
-    return cost, ops
+    return cost, incl, ops
 
 
 def origin(ob: str, fn: str, own: list) -> str:
@@ -278,8 +406,8 @@ def attribution(dumps: str, name: str, own: list) -> dict:
     name's kept dumps, or {} without them."""
     f = bench_record.dump_file(name)
     try:
-        (bc, bo), (hc, ho) = (self_cost(Path(dumps, s, f))
-                              for s in ("base", "head"))
+        (bc, _, bo), (hc, _, ho) = (costs(Path(dumps, s, f))
+                                    for s in ("base", "head"))
     except (OSError, ValueError, IndexError) as e:
         print(f"::warning title=benchmark-compare::{name}: no attribution:"
               f" {e}")
@@ -310,7 +438,7 @@ def fmt(metric: str, v) -> str:
         return "—"
     if metric in ("allocs",):
         return f"{v:.1f}"
-    if metric == "alloc_bytes":
+    if metric in ("alloc_bytes", "retained_bytes"):
         return f"{v:,.0f} B"
     if metric == "real_time":
         return f"{v:,.0f} ns" if v >= 100 else f"{v:.1f} ns"
@@ -350,7 +478,12 @@ def summary_md(report: dict, cfg: dict, note: str) -> str:
             "are never 🔴/🟢 and never fail the check: ⚠ when the mean "
             f"moved by more than {t['real_time']:g}% (time) or "
             f"{t['peak_rss']:g}% (peak RSS) and the runs do not overlap; "
-            "base and head are mean ± sd over the runs.",
+            "base and head are mean ± sd over the runs."
+            + ("" if "watched" not in report else
+               f" Hot rows (🔥): instructions beyond ±{cfg['hot']['ir']:g}%, "
+               "any further allocation per call 🔴, time ⚠ beyond "
+               f"{cfg['hot']['real_time']:g}%, retained bytes ⚠ when they "
+               "grow."),
             "Gating metrics: "
             + (", ".join(shown(m) for m in cfg["gate"])
                + " (a row of one that the head lost is 🔴)" if cfg["gate"]
@@ -379,18 +512,25 @@ def summary_md(report: dict, cfg: dict, note: str) -> str:
                                                    "look")}))
         line = [marks or ("n/c" if any(r and r["class"] == "nc"
                                        for r in rs) else "⚪"),
-                cell_name(n)]
+                cell_name(n) + (" 🔥" if any(r and r.get("hot")
+                                             for r in rs) else "")]
         for m, r in zip(metrics, rs):
             if not r:
                 line += ["—", "—", ""]
                 continue
-            d = (f"{r['head'] - r['base']:+,.0f} B" if m == "alloc_bytes"
+            d = (f"{r['head'] - r['base']:+,.0f} B"
+                 if m in ("alloc_bytes", "retained_bytes")
                  and r["base"] is not None and r["head"] is not None
                  else bench_report.delta(r))
             line += [side_cell(m, r, 0), side_cell(m, r, 1),
                      (d + " " + MARK[r["class"]]).strip()]
         out.append("| " + " | ".join(line) + " |")
     out += ["", "</details>", ""]
+    if "watched" in report:
+        out += ["<details><summary>Watched functions "
+                f"({len(report['watched'])})</summary>", "",
+                *(f"- {w}" for w in bench_report.watched_lines(report, code)),
+                "", "</details>", ""]
     return "\n".join(out)
 
 
@@ -405,10 +545,12 @@ def main(argv=None) -> int:
     ap.add_argument("--note", default="")
     ap.add_argument("--run-url", default="")
     ap.add_argument("--dumps", default="")
+    ap.add_argument("--watch", default="")
     ap.add_argument("--pull-request", type=int, default=0)
     a = ap.parse_args(argv)
     cfg = settings(a.thresholds)
     renames = bench_record.renames(a.renames)
+    watch = watch_file(a.watch)
     try:
         head = bench_record.load(a.head)
         accepted = accepted_rows(
@@ -416,7 +558,7 @@ def main(argv=None) -> int:
                 "GITHUB_TOKEN", ""), a.pull_request) \
             if a.pull_request else {}
         report = head_to_head(head, bench_record.load(a.base), cfg, renames,
-                              a.dumps, accepted)
+                              a.dumps, accepted, watch)
     except (OSError, ValueError) as e:
         print(f"::error title=benchmark-compare::no comparison: {e}")
         return 1

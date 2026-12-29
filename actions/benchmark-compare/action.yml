@@ -32,7 +32,14 @@ inputs:
   dumps:
     description: >-
       benchmark-measure's dumps output (keep-dumps), for where the
-      instructions of a red row moved.
+      instructions of a red row moved, and for the watched functions.
+    default: ''
+  watch:
+    description: >-
+      bench-watch.json (docs/benchmarks.md): the hot rows, judged by
+      thresholds.json's "hot", and the functions whose inclusive and self
+      instructions per call the Perf note's Watched functions block shows.
+      A caller that checks the base out apart names the base's.
     default: ''
 
 outputs:
@@ -51,6 +58,7 @@ runs:
         THRESHOLDS: ${{ inputs.thresholds }}
         RENAMES: ${{ inputs.renames }}
         DUMPS: ${{ inputs.dumps }}
+        WATCH: ${{ inputs.watch }}
         GITHUB_TOKEN: ${{ inputs.token }}
         PULL_REQUEST: ${{ github.event.pull_request.number || '0' }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -59,7 +67,7 @@ runs:
         rc=0
         python3 "$GITHUB_ACTION_PATH/compare.py" --head "$HEAD_RECORD" \
           --base "$BASE_RECORD" \
-          --dumps "$DUMPS" --pull-request "$PULL_REQUEST" \
+          --dumps "$DUMPS" --watch "$WATCH" --pull-request "$PULL_REQUEST" \
           --thresholds "$THRESHOLDS" --renames "$RENAMES" \
           --report "$RUNNER_TEMP/benchmark-report/report.json" \
           --run-url "$RUN_URL" || rc=$?

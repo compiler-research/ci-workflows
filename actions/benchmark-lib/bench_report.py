@@ -27,6 +27,13 @@ MARK = {"red": "🔴", "green": "🟢", "neutral": "⚪"}
 MAX_WORST = 3
 KEYS = {"version", "head_sha", "mode", "env", "base_sha", "threshold",
         "rows"}
+# Added within VERSION 1, with a watch list (bench-watch.json): the
+# report's "watched", each watched function's inclusive and self
+# instructions per call in a case, [inclusive, self] or null a side (its
+# class "info": not in the head's dump; "nc": a side has no dump); the
+# threshold's "hot", a hot row's for WATCH metrics; a row's "hot": true.
+WATCHED = {"symbol", "case", "base", "head", "class"}
+MAX_WATCHED = 400
 ROW = {"name", "metric", "base", "head", "class"}
 # Never red, never failing: shown as mean ± sd, ⚠ beyond their threshold
 # (the report's "threshold", in %).
@@ -37,7 +44,7 @@ WATCH = ("real_time", "peak_rss")
 # most MAX_TOP functions that changed most);
 # and a WATCH row its runs' spread ("spread": [[mean, sd] of the base, of
 # the head]).
-OPTIONAL = {"accepted", "why", "spread"}
+OPTIONAL = {"accepted", "why", "spread", "hot"}
 ORIGINS = ("own", "clang/LLVM", "libstdc++", "libc", "other")
 ORIGIN = {"own": "this patch's code"}
 MAX_TOP, MAX_WHY = 2, 8
@@ -77,7 +84,8 @@ def checked_spread(sp) -> bool:
 
 def check(data, head_sha: str) -> dict:
     """\\p data if it is a report of \\p head_sha, else raises Invalid."""
-    if not (isinstance(data, dict) and set(data) == KEYS):
+    if not (isinstance(data, dict) and KEYS <= set(data) <= KEYS
+            | {"watched"}):
         raise Invalid("not a report")
     if type(data["version"]) is not int or data["version"] != VERSION:
         raise Invalid(f"version {data['version']!r}")
@@ -91,15 +99,29 @@ def check(data, head_sha: str) -> dict:
             and SHA.fullmatch(data["base_sha"])):
         raise Invalid("base_sha is not 40-hex")
     t = data["threshold"]
-    if not (isinstance(t, dict) and set(t) == set(WATCH)
-            and all(map(finite, t.values()))):
+    hot = t.get("hot", {}) if isinstance(t, dict) else None
+    if not (isinstance(t, dict) and set(WATCH) <= set(t) <= set(WATCH)
+            | {"hot"} and all(finite(t[m]) for m in WATCH)
+            and isinstance(hot, dict) and set(hot) <= set(WATCH)
+            and all(map(finite, hot.values()))):
         raise Invalid("threshold is not metric -> percent")
+    w = data.get("watched", [])
+    if not (isinstance(w, list) and len(w) <= MAX_WATCHED and all(
+            isinstance(x, dict) and set(x) == WATCHED
+            and all(isinstance(x[k], str) and NAME.fullmatch(x[k])
+                    for k in ("symbol", "case"))
+            and x["class"] in CLASSES
+            and all(x[k] is None or isinstance(x[k], list)
+                    and len(x[k]) == 2 and all(map(finite, x[k]))
+                    for k in ("base", "head")) for x in w)):
+        raise Invalid("watched is malformed")
     rows = data["rows"]
     if not isinstance(rows, list) or len(rows) > MAX_ROWS:
         raise Invalid("rows is not a list of at most 5000")
     for r in rows:
         if not (isinstance(r, dict) and ROW <= set(r) <= ROW | OPTIONAL
                 and r.get("accepted", True) is True
+                and r.get("hot", True) is True
                 and checked_why(r.get("why", {}))
                 and ("spread" not in r or r["metric"] in WATCH
                      and checked_spread(r["spread"]))):
@@ -128,7 +150,10 @@ def delta(r: dict) -> str:
     if r["base"] is None or r["head"] is None:
         return "n/c"
     if r["metric"] == "allocs":
-        return f"{r['head'] - r['base']:+.1f} per call"
+        d = r["head"] - r["base"]
+        # A hot row's: less than one allocation in ten calls is red too.
+        return f"{d:+.2f} per call" if 0 < abs(d) < 0.1 else \
+            f"{d:+.1f} per call"
     if r["metric"] == "text_size":
         return f"{r['head'] - r['base']:+.0f} B"
     if not r["base"]:
@@ -179,6 +204,40 @@ def spread(r: dict, t: float) -> str:
     if abs(d) > t:
         return f"{text} ({d:+.1f}%, runs overlap)"
     return f"{text} ({d:+.1f}%, ≤ {t:g}%)"
+
+
+def limit(report: dict, r: dict) -> float:
+    """The threshold of WATCH row \\p r: a hot row's, if it is one."""
+    t = report["threshold"]
+    return t.get("hot", {}).get(r["metric"], t[r["metric"]]) \
+        if r.get("hot") else t[r["metric"]]
+
+
+def watched_lines(report: dict, code) -> list:
+    """The Watched functions block: one line per function and case, red
+    first, then by how far the inclusive cost rose."""
+    def up(x):
+        b, h = x["base"], x["head"]
+        return h[0] - b[0] if b and h else 0.0
+    order = {"red": 0, "green": 1, "info": 3, "nc": 4}     # the rest: 2
+    out = []
+    for x in sorted(report.get("watched", []),
+                    key=lambda x: (order.get(x["class"], 2), -up(x))):
+        b, h = x["base"], x["head"]
+        what = f"{code(x['symbol'])} in {code(x['case'])}"
+        if not h:
+            out.append(f"{what}: not in the head's dump (inlined, or not "
+                       "called: watch its caller)" if x["class"] == "info"
+                       else f"{what}: not measured (no dump of the case)")
+            continue
+        mark = {"red": "🔴 ", "green": "🟢 "}.get(x["class"], "")
+        text = f"{h[0]:,.0f} inclusive, {h[1]:,.0f} self"
+        if b:
+            d = f" ({100 * (h[0] - b[0]) / b[0]:+.1f}%)" if b[0] else ""
+            text = (f"{b[0]:,.0f} → {h[0]:,.0f} inclusive{d}, "
+                    f"{b[1]:,.0f} → {h[1]:,.0f} self")
+        out.append(f"{mark}{what}: {text} instructions per call")
+    return out
 
 
 def rise(r: dict) -> float:
@@ -261,8 +320,8 @@ def why(report: dict, code) -> list:
         if "by" in w and w["by"].get("own", 0) <= 0 < rise(r):
             line += " — not this patch's code"
         if r["name"] in times:
-            line += "; time " + spread(times[r["name"]],
-                                       report["threshold"]["real_time"])
+            x = times[r["name"]]
+            line += "; time " + spread(x, limit(report, x))
         out.append(line)
     return out
 
@@ -306,16 +365,31 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
              and "spread" in r][:MAX_PROCESSES]
     named = {r["name"] for r in procs}
     looks = [r for r in rows if r["class"] == "look"
-             and r["metric"] != "peak_rss" and r["name"] not in named]
+             and r["metric"] == "real_time" and r["name"] not in named]
     if looks:
-        parts.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%")
+        hot = t.get("hot", {}).get("real_time")
+        parts.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%"
+                     + (f" (🔥 > {hot:g}%)" if hot is not None else ""))
         key.append(f"look {len(looks)}")
+    kept = [r for r in rows if r["class"] == "look"
+            and r["metric"] == "retained_bytes"]
+    if kept:
+        worst = sorted(kept, key=rise, reverse=True)[:MAX_WORST]
+        parts.append(f"retained bytes ⚠ {len(kept)} grew; worst " + ", ".join(
+            f"{code(r['name'])} {r['head'] - r['base']:+,.0f} B"
+            for r in worst))
+        key.append(f"kept {','.join(r['name'] for r in kept)}")
+    watch = report.get("watched", [])
+    if watch:
+        red = sum(x["class"] == "red" for x in watch)
+        parts.append(f"watched functions {'🔴 ' + str(red) if red else '⚪'}")
+        key.append("watched " + ",".join(x["class"] for x in watch))
     for p in procs:
-        text = f"{code(p['name'])}: RSS {spread(p, t['peak_rss'])}"
+        text = f"{code(p['name'])}: RSS {spread(p, limit(report, p))}"
         time = next((r for r in rows if r["name"] == p["name"]
                      and r["metric"] == "real_time" and "spread" in r), None)
         if time:
-            text += f" · time {spread(time, t['real_time'])}"
+            text += f" · time {spread(time, limit(report, time))}"
         parts.append(text)
         key.append(f"{p['name']} {p['class']} {time and time['class']}")
     if not parts:

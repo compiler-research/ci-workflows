@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Unit tests for compare.py and bench_report.py, on the records and some
-of the dumps benchmarks.yml wrote for compiler-research/CppInterOp#1306
-(fixtures/benchmarks), and on small records made here for the rules'
-edges."""
+"""Unit tests for compare.py and bench_report.py, on the records, the
+watch file and some of the dumps benchmarks.yml wrote for
+compiler-research/CppInterOp#1306 (fixtures/benchmarks), and on small
+records made here for the rules' edges."""
 
 import contextlib
 import gzip
@@ -34,6 +34,18 @@ def fixture(name):
 BASE, HEAD = fixture("base.json.gz"), fixture("head.json.gz")
 MAIN, PR, ENV = BASE["commit"], HEAD["commit"], HEAD["env"]
 
+
+def watch_entries():
+    """The watch file's entries; it also has categories, which come
+    later."""
+    with tempfile.TemporaryDirectory() as d:
+        got = json.loads((FIX / "bench-watch.json").read_text())
+        del got["categories"]
+        Path(d, "w.json").write_text(json.dumps(got))
+        return compare.watch_file(str(Path(d, "w.json")))
+
+
+WATCH_FILE = watch_entries()
 
 
 def rows(report, metric=None):
@@ -67,8 +79,8 @@ def fixtures_report(**kw):
 
 
 def full_report():
-    """With the kept dumps, as benchmarks.yml runs it."""
-    return fixtures_report(dumps=DUMPS)
+    """With the watch file and the kept dumps, as benchmarks.yml runs it."""
+    return fixtures_report(dumps=DUMPS, watch=WATCH_FILE)
 
 
 def settings_file(test, settings):
@@ -100,7 +112,7 @@ class TestOnTheFixtures(unittest.TestCase):
         t = rows(r, "text_size")["libCppInterOp.so"]
         self.assertEqual((t["class"], t["head"] - t["base"]),
                          ("neutral", 512))
-        # Retained bytes and time: no verdict.
+        # Retained bytes and time: no verdict, but on hot rows.
         self.assertEqual(classes(r, "retained_bytes"), {"info": 360})
         self.assertLessEqual(set(classes(r, "real_time")), {"info", "look"})
 
@@ -120,13 +132,29 @@ class TestOnTheFixtures(unittest.TestCase):
             f"(+0.0%, ≤ 10%) · {bench_report.NOISE} not measured yet · "
             f"[run](…) · {bench_report.HELP}")
 
+    def test_the_note_with_the_watch_file_and_the_dumps(self):
+        r = full_report()
+        bench_report.check(r, PR)
+        _, text = bench_report.note(r, "…", code, commands=True)
+        # MakeFunctionCallable(first) +1.1%: a hot row, red beyond 1%.
+        self.assertTrue(text.startswith(
+            "🔴 13 · 🟢 3 · ⚪ 352 — instructions per call, head-to-head vs "
+            "`17f689d` on `z840-x86_64-u2404-r1`; worst "
+            "` MakeFunctionCallable(first) ` +1.1%, "), text)
+        self.assertIn(" · time ⚠ 3 moved > 10% (🔥 > 5%) · retained bytes "
+                      "⚠ 3 grew; worst ` E IsSubclass(null) ` +185 B, "
+                      "` IsSubclass ` +148 B, ` IsSubclass(same) ` +148 B · "
+                      "watched functions 🔴 3 · ", text)
+        self.assertIn("accept: ` /ci perf accept MakeFunctionCallable(first) "
+                      "` or `/ci perf accept all` · [run](…)", text)
+
     def test_where_it_moved_from_the_dumps(self):
         why = bench_report.why(full_report(), code)
         self.assertEqual(why[0], (
             "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call): this "
             "patch's code +1842, libstdc++ +64, libc +295, other +10; "
             "` Cpp::IsSubclass ` +1842, ` _int_malloc ` +206; time 204.9 ± "
-            "33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 10%)"))
+            "33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 5%)"))
         # Construct's +94 is clang's and libc's: a rebuild's doing. Its
         # -16 at 0x000000000c221e80, a function with no symbol, is not
         # named.
@@ -136,13 +164,26 @@ class TestOnTheFixtures(unittest.TestCase):
                       "` llvm::FoldingSet::NodeEquals ` +15 — not this "
                       "patch's code", why)
 
+    def test_the_watched_functions(self):
+        got = {(w["symbol"], w["case"]): (w["base"], w["head"], w["class"])
+               for w in full_report()["watched"]}
+        self.assertEqual(len(got), 20)
+        self.assertEqual(got["Cpp::IsSubclass", "IsSubclass"],
+                         ([1673.0, 62.0], [3883.7, 1904.0], "red"))
+        self.assertEqual(got["Cpp::GetFunctionAddress",
+                             "GetFunctionAddress_str"],
+                         ([5924.0, 54.0], [5924.0, 54.0], "neutral"))
+        # A case whose dump is not kept here: n/c.
+        self.assertEqual(got["Cpp::GetFunctionAddress",
+                             "GetFunctionAddress_fn"], (None, None, "nc"))
+
     def test_costs_of_a_real_dump(self):
         # Every instruction is some function's own: the self costs add up
-        # to callgrind's totals.
+        # to callgrind's totals. Inclusive is at least self.
         for side in ("base", "head"):
             for name in ("IsSubclass", "Construct"):
                 path = FIX / "dumps" / side / bench_record.dump_file(name)
-                own, ops = compare.self_cost(path)
+                own, incl, ops = compare.costs(path)
                 with gzip.open(path, "rt") as fh:
                     totals = sum(map(int, re.findall(r"^totals: (\d+)",
                                                      fh.read(), re.M)))
@@ -150,6 +191,7 @@ class TestOnTheFixtures(unittest.TestCase):
                 # The kept form's "desc: Ops: N" line.
                 self.assertEqual(ops, {"IsSubclass": 200,
                                        "Construct": 100}[name])
+                self.assertTrue(all(incl[k] >= v for k, v in own.items()))
 
     def test_rows_are_matched_by_name_not_position(self):
         head = json.loads(json.dumps(HEAD))
@@ -221,10 +263,19 @@ class TestRules(unittest.TestCase):
     def test_a_zero_sample_is_not_comparable(self):
         self.assertEqual(self.cls("ir", [0.0] * 3, [5.0] * 3), "nc")
 
-    def test_allocations_above_the_step(self):
-        for more, cls in ((0.5, "neutral"), (0.6, "red")):
-            got = self.cls("allocs", [2.0] * 3, [2.0 + more] * 3)
-            self.assertEqual(got, cls, more)
+    def test_allocations_above_the_step_on_every_path(self):
+        # One comparison: red above the step, the default's 0.5 or a hot
+        # row's, which a step of 0.5 does not change.
+        for step, more, cls in ((None, 0.5, "neutral"), (None, 0.6, "red"),
+                                (0.5, 0.5, "neutral"), (0.5, 0.6, "red"),
+                                (0.25, 0.3, "red"), (0.25, 0.25, "neutral"),
+                                (0.0, 0.01, "red"), (0.0, 0.0, "neutral")):
+            hot = {} if step is None else {"watch": [
+                {"id": "x", "symbols": [], "cases": ["x"]}]}
+            cfg = settings_file(self, {"hot": {"allocs": step or 0}})
+            got = self.cls("allocs", [2.0] * 3, [2.0 + more] * 3, cfg,
+                           **hot)
+            self.assertEqual(got, cls, (step, more))
 
     def test_a_count_that_moves_within_a_side_does_not_gate(self):
         # Evaluate's allocations move by a step between the base's own runs
@@ -327,11 +378,12 @@ class TestAccepted(unittest.TestCase):
             r = pair([one("x", "ir", [100.0])], [one("x", "ir", [head])],
                      accepted={("x", "ir"): 2.5})
             self.assertEqual(r["rows"][0].get("accepted"), accepted, head)
-        # The metric's own threshold and unit: per call.
-        for head, accepted in ((3.5, True), (3.51, None)):
+        # The metric's own threshold and unit: a hot row's, per call.
+        for head, accepted in ((3.0, True), (3.01, None)):
             r = pair([one("x", "allocs", [2.0] * 3)],
                      [one("x", "allocs", [head] * 3)],
-                     accepted={("x", "allocs"): 1.0})
+                     accepted={("x", "allocs"): 1.0},
+                     watch=[{"id": "x", "symbols": [], "cases": ["x"]}])
             self.assertEqual(r["rows"][0].get("accepted"), accepted, head)
         for head, accepted in ((9000, True), (9001, None)):
             r = pair([one("l", "text_size", 0)],
@@ -483,6 +535,191 @@ class TestTimeAndRss(unittest.TestCase):
         bench_report.check(r, PR)
 
 
+# Overloads that call each other, and a function that calls itself.
+OVERLOADS = """desc: Ops: 2
+# callgrind format
+positions: line
+events: Ir
+ob=(1) /b/lib/libCppInterOp.so.23
+fn=(1) Cpp::F(int)
+1 10
+cfn=(2) Cpp::F(char)
+calls=1 2
+1 30
+fn=(2)
+1 30
+fn=(4) Cpp::Fx()
+1 1000
+fn=(3) Cpp::R()
+1 {r}
+cfn=(3)
+calls=1 2
+1 100
+totals: 0
+"""
+WATCH = [{"id": "X", "symbols": ["Cpp::GetX", "Cpp::Gone"], "cases": ["x"]},
+         {"id": "F", "symbols": ["Cpp::F", "Cpp::R"], "cases": ["f"]}]
+
+
+class TestHot(unittest.TestCase):
+    """A hot row (bench-watch.json) gets thresholds.json's "hot"."""
+
+    def compare(self, b, h, cfg=CFG, **kw):
+        return pair(b, h, cfg, watch=[{"id": "h", "symbols": [],
+                                       "cases": ["h"]}], **kw)
+
+    def test_the_hot_profile(self):
+        b, h = zip(*[(one(n, m, bs), one(n, m, hs)) for n in ("h", "n")
+                     for m, bs, hs in (
+                         ("ir", [1000.0], [1015.0]),
+                         ("allocs", [2.0] * 3, [2.1] * 3),
+                         ("retained_bytes", [0.0] * 3, [8.0] * 3),
+                         ("real_time", [100.0, 101, 99], [107.0, 106, 108]))])
+        r = self.compare(list(b), list(h))
+        got = {(x["name"], x["metric"]): (x["class"], x.get("hot"))
+               for x in r["rows"]}
+        self.assertEqual(got, {
+            ("h", "ir"): ("red", True), ("n", "ir"): ("neutral", None),
+            ("h", "allocs"): ("red", True), ("n", "allocs"): ("neutral", None),
+            ("h", "retained_bytes"): ("look", True),
+            ("n", "retained_bytes"): ("info", None),
+            ("h", "real_time"): ("look", True),
+            ("n", "real_time"): ("info", None)})
+        self.assertEqual(r["threshold"]["hot"], {"real_time": 5.0})
+        bench_report.check(r, PR)
+        times = {x["name"]: x for x in rows(r, "real_time").values()}
+        self.assertEqual([bench_report.limit(r, times[n]) for n in "hn"],
+                         [5.0, 10.0])
+        _, text = bench_report.note(r, "…", code)
+        self.assertIn("time ⚠ 1 moved > 10% (🔥 > 5%)", text)
+        self.assertIn("retained bytes ⚠ 1 grew; worst ` h ` +8 B", text)
+        # A red hot row may be under one allocation in ten calls.
+        self.assertEqual([bench_report.delta({"metric": "allocs",
+                                              "base": 2.0, "head": h})
+                          for h in (2.04, 2.5, 2.0)],
+                         ["+0.04 per call", "+0.5 per call", "+0.0 per call"])
+        # Overlapping runs, or no more: no class.
+        r = self.compare([one("h", "retained_bytes", [0.0, 9, 0]),
+                          one("h", "allocs", [2.0] * 3)],
+                         [one("h", "retained_bytes", [8.0] * 3),
+                          one("h", "allocs", [2.0] * 3)])
+        self.assertEqual([x["class"] for x in r["rows"]],
+                         ["neutral", "info"])
+        # The watch file names the base's rows: renamed, the head's.
+        r = pair([one("old", "ir", [1000.0])], [one("new", "ir", [1015.0])],
+                 renames={"old": "new"},
+                 watch=[{"id": "h", "symbols": [], "cases": ["old"]}])
+        self.assertEqual(r["rows"][0]["class"], "red")
+
+    def test_the_hot_thresholds_come_from_thresholds_json(self):
+        cfg = settings_file(self, '{"hot": {"ir": 3}}')
+        self.assertEqual(cfg["hot"], dict(compare.HOT_T, ir=3))
+        r = self.compare([one("h", "ir", [1000.0])],
+                         [one("h", "ir", [1015.0])], cfg)
+        self.assertEqual(r["rows"][0]["class"], "neutral")
+        for bad in ('{"hot": {"peak_rss": 1}}', '{"hot": {"ir": -1}}',
+                    '{"hot": {"instructions": 1}}', '{"hot": 1}'):
+            with self.assertRaises(SystemExit, msg=bad):
+                settings_file(self, bad)
+
+    def test_the_watch_file(self):
+        self.assertEqual(len(WATCH_FILE), 6)
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d, "w.json")
+            p.write_text(json.dumps({"version": 1, "watch": WATCH}))
+            self.assertEqual(compare.watch_file(str(p)), WATCH)
+            for bad in ({"version": 2, "watch": []}, {"version": 1},
+                        {"version": 1, "watch": [{"id": "x"}]},
+                        {"version": 1, "watch": [dict(WATCH[0], cases=[
+                            "a\nb"])]},
+                        {"version": 1, "watch": [dict(WATCH[0], cases=[
+                            str(i) for i in range(201)])]}):
+                p.write_text(json.dumps(bad))
+                with self.assertRaises(SystemExit):
+                    compare.watch_file(str(p))
+        self.assertEqual(compare.watch_file(""), [])
+
+
+class TestWatched(unittest.TestCase):
+    def dumps(self, x, f):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for side in ("base", "head"):
+            Path(d.name, side).mkdir()
+            for name, text in (("x", DUMP.format(**x[side])),
+                               ("f", OVERLOADS.format(r=f[side]))):
+                with gzip.open(Path(d.name, side, bench_record.dump_file(
+                        name)), "wt") as fh:
+                    fh.write(text)
+        return d.name
+
+    # (100 + 40) / 2 → (104 + 40) / 2 instructions per call: +2.9%.
+    X = {"base": {"own": 100, "libc": 0, "clang": 40, "incl": 40},
+         "head": {"own": 104, "libc": 0, "clang": 40, "incl": 40}}
+
+    def test_inclusive_and_self_per_call(self):
+        d = self.dumps(self.X, {"base": 6, "head": 6})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            r = pair([one("x", "ir", [1.0])], [one("x", "ir", [1.0])],
+                     dumps=d, watch=WATCH)
+        got = {(w["symbol"], w["case"]): (w["base"], w["head"], w["class"])
+               for w in r["watched"]}
+        self.assertEqual(got, {
+            ("Cpp::GetX", "x"): ([70.0, 50.0], [72.0, 52.0], "red"),
+            ("Cpp::Gone", "x"): (None, None, "info"),
+            # The outermost overload's inclusive cost; the self costs added.
+            ("Cpp::F", "f"): ([20.0, 20.0], [20.0, 20.0], "neutral"),
+            # A call of itself is not added to its own inclusive cost.
+            ("Cpp::R", "f"): ([3.0, 3.0], [3.0, 3.0], "neutral")})
+        self.assertEqual(out.getvalue().count("::warning"), 1)
+        self.assertIn("Cpp::Gone is in no case's dump", out.getvalue())
+        bench_report.check(r, PR)
+        self.assertEqual(bench_report.watched_lines(r, code), [
+            "🔴 ` Cpp::GetX ` in ` x `: 70 → 72 inclusive (+2.9%), 50 → 52 "
+            "self instructions per call",
+            "` Cpp::F ` in ` f `: 20 → 20 inclusive (+0.0%), 20 → 20 self "
+            "instructions per call",
+            "` Cpp::R ` in ` f `: 3 → 3 inclusive (+0.0%), 3 → 3 self "
+            "instructions per call",
+            "` Cpp::Gone ` in ` x `: not in the head's dump (inlined, or not "
+            "called: watch its caller)"])
+        _, text = bench_report.note(r, "…", code)
+        self.assertIn(" · watched functions 🔴 1 · ", text)
+        x = next(x for x in r["rows"] if x["name"] == "x")
+        x["hot"] = False
+        with self.assertRaises(bench_report.Invalid):
+            bench_report.check(r, PR)
+        x["hot"] = True
+        for bad in ({"symbol": "s"}, dict(r["watched"][0], base=[1]),
+                    dict(r["watched"][0], base=[1, -1]),
+                    dict(r["watched"][0], case="")):
+            r["watched"][0] = bad
+            with self.assertRaises(bench_report.Invalid):
+                bench_report.check(r, PR)
+
+    def test_no_dumps(self):
+        # No dumps kept (callgrind not run): nothing said of the functions.
+        r = pair([], [], watch=WATCH[:1])
+        self.assertNotIn("watched", r)
+        # A case without its dump: not measured, which is no inlining.
+        d = self.dumps(self.X, {"base": 6, "head": 6})
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            r = pair([], [], dumps=d, watch=[
+                {"id": "Y", "symbols": ["Cpp::GetX"], "cases": ["y"]}])
+        self.assertEqual(r["watched"], [{"symbol": "Cpp::GetX", "case": "y",
+                                         "base": None, "head": None,
+                                         "class": "nc"}])
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(bench_report.watched_lines(r, code), [
+            "` Cpp::GetX ` in ` y `: not measured (no dump of the case)"])
+        # The base's dump only missing: not measured either, not inlined.
+        Path(d, "base", bench_record.dump_file("x")).unlink()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r = pair([], [], dumps=d, watch=WATCH[:1])
+        self.assertEqual([(w["base"], w["class"]) for w in r["watched"]],
+                         [(None, "nc"), (None, "info")])
+
+
 class TestReport(unittest.TestCase):
     def test_check(self):
         r = full_report()
@@ -581,6 +818,20 @@ class TestMain(unittest.TestCase):
         report = json.loads((out / "report.json").read_text())
         self.assertEqual(classes(report, "ir"), {"red": 368})
         self.assertEqual(self.run_main(head=dict(HEAD, results=[]))[0], 0)
+
+    def test_the_watch_input(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        w = Path(d.name, "w.json")
+        w.write_text(json.dumps({"version": 1, "watch": WATCH_FILE}))
+        _, out = self.run_main("--watch", str(w), "--dumps", DUMPS)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(rows(report, "ir")["IsSubclass"]["hot"])
+        self.assertEqual(len(report["watched"]), 20)
+        md = (out / "s.md").read_text()
+        self.assertIn("| ⚠🔴 | ` IsSubclass ` 🔥 |", md)
+        self.assertIn("<details><summary>Watched functions (20)</summary>",
+                      md)
 
     def test_summary_escapes_pipes(self):
         _, out = self.run_main()

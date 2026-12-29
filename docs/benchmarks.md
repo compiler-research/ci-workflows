@@ -97,6 +97,59 @@ rule, more than 2%, and the Perf line says "rebuild noise not measured
 yet", without a warning: a red row can be such a row, which "Where it
 moved" may show ("not this patch's code").
 
+## Hot rows and watched functions
+
+A repository names its hot paths in `bench-watch.json`, which
+`benchmark-compare` takes as its `watch` input (the base's, as for the
+thresholds). Its cases are **hot rows** (🔥 in the summary), judged
+stricter, and its functions are **watched**:
+
+| metric | other rows | hot rows |
+| --- | --- | --- |
+| instructions per call | 🔴 beyond 2% | 🔴 beyond 1% |
+| allocations per call | 🔴 above +0.5 | 🔴 at any increase |
+| retained bytes per call | shown | ⚠ at any increase |
+| time per call (when measured) | ⚠ beyond 10% | ⚠ beyond 5% |
+
+As everywhere, the two sides' samples must not overlap, and only
+instructions and allocations can gate. A repository that measures time
+per call only for its hot cases (a `time` step with a command that runs
+them alone) gets the time rows of those.
+
+For each watched function and each case of its entry, `benchmark-compare`
+reads from the kept callgrind dumps (`dumps`, no extra run) the
+function's **self** instructions per call (its own) and its
+**inclusive** ones (with what it calls). A name without parameters,
+`Cpp::GetFunctionAddress`, matches every overload: self adds them up,
+inclusive is the largest (the outermost, where one overload calls
+another). A function that the compiler inlined has no entry of its own:
+the line says "not in the head's dump" and the step warns; watch its
+caller, or a helper that is not inlined. A case whose dump was not kept
+is "not measured"; without the dumps (no callgrind run), there is no
+Watched functions block. Allocations are not attributed to watched
+functions: that would need the call stack of every allocation; a hot
+case's own rows count them.
+
+`bench-watch.json`, version 1, is the contract between a repository and
+these actions; CppInterOp writes it from its `.td`
+(`CppInterOpTests --bench --list-watch`; how its regions are added,
+renamed and marked hot:
+[benchmarks/README.md](https://github.com/compiler-research/CppInterOp/blob/main/benchmarks/README.md)),
+other repositories by hand:
+
+```json
+{"version": 1,
+ "watch": [{"id": "GetFunctionAddress_str",
+            "symbols": ["Cpp::GetFunctionAddress"],
+            "cases": ["GetFunctionAddress_str",
+                      "E GetFunctionAddress_str(miss)"]}]}
+```
+
+`id` names the entry; `symbols` are functions as callgrind demangles
+them, with or without parameters; `cases` are row names, each a hot row.
+All are 1-200 printable ASCII characters, at most 200 of each. A file
+that does not check out fails the step.
+
 ## Run records
 
 `actions/benchmark-lib/run-record-v1.schema.json`, checked by
@@ -171,12 +224,15 @@ harnesses run with `PYTHONMALLOC=malloc` for `alloc`.
 
 ```json
 {"threshold": {"ir": 2, "real_time": 10, "peak_rss": 2},
+ "hot": {"ir": 1, "allocs": 0, "retained_bytes": 0, "real_time": 5},
  "gate": ["ir", "text_size"]}
 ```
 
 `threshold` is in percent, per metric: `ir` (2), `real_time` (10),
-`peak_rss` (2); allocations are 🔴 above 0.5 per call. Only `gate`
-metrics (`ir`, `allocs`, `text_size`) fail the job, and only once
+`peak_rss` (2). `hot` is the hot rows' (above): percent for `ir` (1) and
+`real_time` (5); allocations and retained bytes per call (0) above which
+a row is 🔴, ⚠ (allocations are 🔴 above 0.5 per call by default). Only
+`gate` metrics (`ir`, `allocs`, `text_size`) fail the job, and only once
 a repository lists them: with none, the check is report only. Time and
 RSS cannot gate. A run record that does not load fails the job too.
 
@@ -188,8 +244,8 @@ benchmarks job runs the pull request's code (its build and its
 binaries, before the compare step), with the caller's workflow, which is
 the pull request's own; a pull request that means to can drop the job,
 or change what the compare step reads. Reading the settings from the
-base only means that a pull request's edit of thresholds.json or
-renames applies from the next pull request on. A gate that a
+base only means that a pull request's edit of thresholds.json, renames
+or the watch file applies from the next pull request on. A gate that a
 pull request cannot change would run the compare step in a job of its
 own, which gets only the records, as an artifact, and its settings from
 a trusted checkout; no caller needs that yet.
