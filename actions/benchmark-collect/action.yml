@@ -1,0 +1,52 @@
+name: 'Benchmark collect'
+description: >-
+  Merge the schema-1 run records of one commit and label (benchmark-measure
+  writes one per counter and side) into one. Pure: no network, no token.
+  See docs/benchmarks.md.
+
+inputs:
+  inputs:
+    description: Newline-separated globs of input files.
+    required: true
+  env-label:
+    description: The environment label.
+    required: true
+  provenance:
+    description: >-
+      The merged record's provenance, a JSON object of at most 8 strings;
+      the inputs' is not kept.
+    default: '{}'
+  commit:
+    description: >-
+      The commit of the records to merge: a pull request's base, for its
+      side. Default: the pull request's head, or the run's commit.
+    default: ''
+
+outputs:
+  record:
+    description: The run record.
+    value: ${{ steps.collect.outputs.record }}
+
+runs:
+  using: composite
+  steps:
+    - id: collect
+      shell: bash
+      env:
+        INPUTS: ${{ inputs.inputs }}
+        ENV_LABEL: ${{ inputs.env-label }}
+        PROVENANCE: ${{ inputs.provenance }}
+        # On a pull request github.sha is the merge commit; the record is
+        # of the head, which ci-status matches the run against.
+        HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        COMMIT: ${{ inputs.commit }}
+      run: |
+        COMMIT="${COMMIT:-$HEAD_COMMIT}"
+        if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error title=benchmark-collect::commit is not 40-hex"
+          exit 1
+        fi
+        args=(--env-label "$ENV_LABEL" --provenance "$PROVENANCE" --commit "$COMMIT"
+              --out "$RUNNER_TEMP/record-$COMMIT.json")
+        while IFS= read -r g; do [ -n "$g" ] && args+=(--inputs "$g"); done <<< "$INPUTS"
+        python3 "$GITHUB_ACTION_PATH/collect.py" "${args[@]}"

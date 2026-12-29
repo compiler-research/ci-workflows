@@ -17,6 +17,8 @@ on:
       # bin/repro executes inside the container. Without this entry a PR that
       # touches only scripts/ runs no checks at all.
       - 'scripts/**'
+      # The benchmark actions' tests read the recorded fixtures.
+      - 'fixtures/**'
       - '.github/workflows/**'
       - '.github/actionlint.yaml'
 
