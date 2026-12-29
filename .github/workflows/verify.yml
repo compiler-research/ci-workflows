@@ -516,6 +516,9 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          # The callgrind counter's tests need valgrind.
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y --no-install-recommends valgrind > /dev/null
           for d in actions/benchmark-*/; do
             (cd "$d" &&
              python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v)
