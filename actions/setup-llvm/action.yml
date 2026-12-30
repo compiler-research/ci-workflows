@@ -157,6 +157,11 @@ outputs:
       rebuilding those sources has to check out. Set when fetch-ccache
       restored one.
     value: ${{ steps.recipe.outputs.src-commit }}
+  key:
+    description: |
+      The recipe cell's cache key, empty for flavor=system: it moves
+      with the LLVM artifact, so benchmark records name it.
+    value: ${{ steps.recipe.outputs.key }}
 
 runs:
   using: composite

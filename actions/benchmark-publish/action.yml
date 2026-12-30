@@ -1,0 +1,52 @@
+name: 'Benchmark publish'
+description: >-
+  Append run records to the results branch, append-only, never forced.
+  For a job of its own, on a GitHub-hosted runner, that runs no consumer
+  code and holds contents: write. mode nightly: the records of the
+  measurement job's artifact, checked against schema 1, the run's commit
+  and the environment label first, on schedule or on workflow_dispatch of
+  the default branch. See docs/benchmarks.md, Nightly.
+
+inputs:
+  mode:
+    description: nightly (the only mode so far).
+    default: nightly
+  records:
+    description: The directory of the run records to append.
+    required: true
+  env-label:
+    description: The records' environment label, as the measurement job's.
+    required: true
+  results-branch:
+    description: >-
+      The branch of the stored records. It is never created: without it,
+      nothing is written.
+    default: 'benchmark-results'
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        RECORDS: ${{ inputs.records }}
+        ENV_LABEL: ${{ inputs.env-label }}
+        BRANCH: ${{ inputs.results-branch }}
+        TOKEN: ${{ github.token }}
+        SERVER: ${{ github.server_url }}
+        REPO: ${{ github.repository }}
+        EVENT: ${{ github.event_name }}
+        REF: ${{ github.ref }}
+        SHA: ${{ github.sha }}
+        DEFAULT_REF: refs/heads/${{ github.event.repository.default_branch }}
+      run: |
+        # The token only in git's header for this host, never in a URL that
+        # a log or an error could print.
+        auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+        echo "::add-mask::$auth"
+        GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$SERVER/.extraheader" \
+        GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+          python3 -I "$GITHUB_ACTION_PATH/publish.py" --mode "$MODE" \
+            --records "$RECORDS" --remote "$SERVER/$REPO.git" \
+            --branch "$BRANCH" --env-label "$ENV_LABEL" --commit "$SHA" \
+            --event "$EVENT" --ref "$REF" --default-ref "$DEFAULT_REF"
