@@ -76,6 +76,33 @@ it puts the job in all-passed's `needs` instead, or requires the
 `benchmarks / benchmarks` check in its branch protection, or the gate
 never blocks a merge.
 
+## Where it runs
+
+Two configuration variables of the caller's repository or organization
+pick the machine; unset, the job runs on GitHub's `ubuntu-24.04`:
+
+- `BENCHMARKS_RUNS_ON`, the runner's labels as JSON, e.g.
+  `["self-hosted","bench"]`;
+- `BENCHMARKS_ENV_LABEL`, the run records' `env`, e.g.
+  `dell-bench-u24.04-r1` (the `env-label` input overrides it). A run
+  record's `env` is a lower-case letter or digit, then up to 39 of
+  `a-z`, `0-9`, `.`, `_`, `-`.
+
+Set and remove the two together: without `BENCHMARKS_ENV_LABEL`, a
+self-hosted runner's records are filed under GitHub's label.
+
+A self-hosted benchmark runner must be Ubuntu 24.04 x86_64 with sudo,
+python3, git, cmake, a C/C++ compiler and zstd. Both sides of a
+comparison always run in the same job on the same machine. The runner
+runs pull requests' code, forks' included: turn on "Require approval for
+all external contributors" and limit the runner to the benchmarking
+repositories (a runner group with "Selected repositories" and "Allow
+public repositories", or the Default group if that is all there is,
+which every repository of the organization can use unless restricted). A
+called workflow reaches only self-hosted runners available to the
+caller, and only when both have the same owner. An offline runner or a
+wrong label leaves the job queued.
+
 ## Reading the Perf line
 
 ```
