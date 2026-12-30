@@ -78,18 +78,20 @@ never blocks a merge.
 
 ## Where it runs
 
-Two configuration variables of the caller's repository or organization
-pick the machine; unset, the job runs on GitHub's `ubuntu-24.04`:
+Two inputs of the caller pick the machine and name its records; empty,
+the job runs on GitHub's `ubuntu-24.04`:
 
-- `BENCHMARKS_RUNS_ON`, the runner's labels as JSON, e.g.
-  `["self-hosted","bench"]`;
-- `BENCHMARKS_ENV_LABEL`, the run records' `env`, e.g.
-  `dell-bench-u24.04-r1` (the `env-label` input overrides it). A run
-  record's `env` is a lower-case letter or digit, then up to 39 of
+- `runs-on`, the runner's labels as JSON, e.g.
+  `'["self-hosted","bench"]'`;
+- `env-label`, the run records' `env`, e.g. `dell-bench-u24.04-r1`. A
+  run record's `env` is a lower-case letter or digit, then up to 39 of
   `a-z`, `0-9`, `.`, `_`, `-`.
 
-Set and remove the two together: without `BENCHMARKS_ENV_LABEL`, a
-self-hosted runner's records are filed under GitHub's label.
+Set and change the two together: without `env-label`, a self-hosted
+runner's records are filed under GitHub's label. They are inputs, not
+configuration variables, because GitHub passes no configuration
+variables to a pull request from a fork (its docs say so of secrets
+only; community discussion 44322).
 
 A self-hosted benchmark runner must be Ubuntu 24.04 x86_64 with sudo,
 python3, git, cmake, a C/C++ compiler and zstd. Both sides of a
