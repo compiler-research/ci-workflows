@@ -116,6 +116,10 @@ jobs:
             echo "$dupes"
             exit 1
           fi
+      - name: No release candidate outlives its release
+        # An llvm-release rc cell next to the bare major it precedes is
+        # stale; see bin/cells.py's stale_prereleases.
+        run: python3 bin/cells.py
       - name: Referenced recipes exist with required files
         run: |
           set -euo pipefail
