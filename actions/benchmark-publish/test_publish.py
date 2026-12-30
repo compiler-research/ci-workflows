@@ -53,10 +53,13 @@ class TestPublish(unittest.TestCase):
             "HEAD:refs/heads/benchmark-results")
 
     def publish(self, *recs, event="schedule", ref="refs/heads/main",
-                link=""):
+                link="", watch=None):
         d = Path(tempfile.mkdtemp(dir=self.tmp))
         for name, rec in zip(("head.json", "base.json"), recs):
             (d / name).write_text(json.dumps(rec))
+        if watch:
+            (d / "watch").mkdir()
+            (d / "watch/bench-watch.json").write_text(json.dumps(watch))
         if link:
             # A valid rebuild, outside, under a name or a link.
             out = Path(tempfile.mkdtemp(dir=self.tmp), "r.json")
@@ -68,7 +71,8 @@ class TestPublish(unittest.TestCase):
                           "--remote", self.remote,
                           "--branch", "benchmark-results", "--env-label", ENV,
                           "--commit", SHA, "--event", event, "--ref", ref,
-                          "--default-ref", "refs/heads/main"])
+                          "--default-ref", "refs/heads/main",
+                          "--watch", str(d / "watch/bench-watch.json")])
         return out.getvalue()
 
     def log(self):
@@ -78,11 +82,17 @@ class TestPublish(unittest.TestCase):
                 if not x.startswith("docs/")]
 
     def test_the_dashboard_data_is_in_the_records_commit(self):
-        self.publish(record())
+        # With the watch file the nightly sends: its categories are the
+        # dashboard's classes.
+        self.publish(record(), watch={"version": 1, "watch": [],
+                                      "categories": {"Lookup": ["GetNamed"]}})
         got = git("--git-dir", self.remote, "show", "--name-only",
                   "--format=", "benchmark-results").split()
         self.assertLessEqual({f"{DAY}.json", "docs/data/history.json",
                               "docs/data/ir.json"}, set(got))
+        history = json.loads(git("--git-dir", self.remote, "show",
+                                 "benchmark-results:docs/data/history.json"))
+        self.assertIn("Lookup", history["classes"])
 
     def test_a_night_is_one_commit_of_its_records(self):
         # Collected either side of midnight: one day.
