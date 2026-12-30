@@ -26,6 +26,8 @@ setup-cuda, ...) need nothing: gha.iter_calls walks into them.
 
 from __future__ import annotations
 
+import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -101,6 +103,32 @@ def load_catalog(path: Optional[Path] = None) -> List[Coord]:
 
 def in_catalog(coord: Coord, catalog: List[Coord]) -> bool:
     return any(all(coord[k] == c[k] for k in COORD_KEYS) for c in catalog)
+
+
+#: An llvm-release cell pinned to a release-candidate tag ('24.1.0-rc1';
+#: up to LLVM 17 the first release was N.0.0).
+_RC = re.compile(r"(\d+)\.\d+\.\d+-rc\d+")
+
+
+def stale_prereleases(catalog: List[Coord]) -> List[Tuple[Coord, Coord]]:
+    """(rc cell, released cell of its major) for each llvm-release
+    release-candidate cell the catalog keeps after its release.
+
+    No tag lookup: llvm-release builds a bare major ('23') from
+    release/N.x, which moves while a cell's key does not, so a bare-major
+    llvm-release cell is added only once N is final and is the proof.
+    """
+    rel = [c for c in catalog if c["recipe"] == "llvm-release"]
+    finals: Dict[str, Coord] = {}
+    for c in rel:
+        if c["version"].isdigit():
+            finals.setdefault(c["version"], c)
+    out = []
+    for c in rel:
+        m = _RC.fullmatch(c["version"])
+        if m and m.group(1) in finals:
+            out.append((c, finals[m.group(1)]))
+    return out
 
 
 # --------------------------------------------------------------- resolvers
@@ -223,3 +251,17 @@ def plainest_first(coord: Coord, nrows: int) -> Tuple[int, int, int]:
     digits = "".join(ch for ch in coord["version"].split(".")[0]
                      if ch.isdigit())
     return variant, -nrows, -(int(digits) if digits else 0)
+
+
+if __name__ == "__main__":
+    # verify.yml: fail on a release candidate that outlived its release.
+    catalog = load_catalog()
+    if not catalog:
+        print("::error file=cells.yaml::no cells read")
+        sys.exit(1)
+    stale = stale_prereleases(catalog)
+    for rc, final in stale:
+        print(f"::error file=cells.yaml::{coord_str(rc)}: LLVM "
+              f"{final['version']} is final (see {coord_str(final)}); "
+              f"drop the release-candidate row")
+    sys.exit(1 if stale else 0)

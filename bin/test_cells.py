@@ -186,6 +186,21 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(
             cells.load_catalog(Path(tempfile.mkdtemp()) / "nope.yaml"), [])
 
+    def test_a_release_candidate_next_to_its_release_is_stale(self):
+        mk = lambda r, v: {"recipe": r, "version": v, "os": "o", "arch": "a"}  # noqa: E731
+        cat = [mk("llvm-release", "23.1.0-rc2"), mk("llvm-release", "23"),
+               mk("llvm-release", "17.0.0-rc4"), mk("llvm-release", "17"),
+               # Other recipes prove nothing: asan and wasm build a bare
+               # major during the rc phase too.
+               mk("llvm-release", "24.1.0-rc1"), mk("llvm-asan", "24"),
+               mk("llvm-wasm", "24-emsdk6.0.8"), mk("llvm-wheel", "24.1.0"),
+               mk("llvm-release", "25.1.0-rc1")]
+        self.assertEqual(
+            [(cells.coord_str(r), cells.coord_str(f))
+             for r, f in cells.stale_prereleases(cat)],
+            [("llvm-release/23.1.0-rc2/o/a", "llvm-release/23/o/a"),
+             ("llvm-release/17.0.0-rc4/o/a", "llvm-release/17/o/a")])
+
     def test_plainest_first(self):
         mk = lambda r, v: {"recipe": r, "version": v, "os": "o", "arch": "a"}  # noqa: E731
         items = [(mk("llvm-asan", "23"), 1), (mk("llvm-release", "22"), 3),
