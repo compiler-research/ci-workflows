@@ -426,6 +426,15 @@ jobs:
           env-label: ${{ env.BENCH_ENV_LABEL }}
           provenance: ${{ steps.provenance.outputs.base }}
           out: ${{ runner.temp }}/benchmark-records/base.json
+      # The base's watch file goes with them: its categories and hot rows
+      # are the history dashboard's classes (docs/benchmarks.md).
+      - name: Keep the watch file with the records
+        if: inputs.mode == 'nightly' && steps.build.outputs.watch != ''
+        env:
+          WATCH: ${{ steps.build.outputs.watch }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/benchmark-records/watch"
+          cp "$WATCH" "$RUNNER_TEMP/benchmark-records/watch/bench-watch.json"
       # A nightly's two records, the history's (docs/benchmarks.md, Nightly).
       - name: Upload the records
         if: inputs.mode == 'nightly'

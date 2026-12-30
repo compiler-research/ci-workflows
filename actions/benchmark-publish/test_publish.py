@@ -72,8 +72,17 @@ class TestPublish(unittest.TestCase):
         return out.getvalue()
 
     def log(self):
-        return git("--git-dir", self.remote, "log", "--format=%s",
-                   "--name-only", "benchmark-results").split("\n")
+        """The branch's commits and their records (not their docs/)."""
+        return [x for x in git("--git-dir", self.remote, "log", "--format=%s",
+                               "--name-only", "benchmark-results").split("\n")
+                if not x.startswith("docs/")]
+
+    def test_the_dashboard_data_is_in_the_records_commit(self):
+        self.publish(record())
+        got = git("--git-dir", self.remote, "show", "--name-only",
+                  "--format=", "benchmark-results").split()
+        self.assertLessEqual({f"{DAY}.json", "docs/data/history.json",
+                              "docs/data/ir.json"}, set(got))
 
     def test_a_night_is_one_commit_of_its_records(self):
         # Collected either side of midnight: one day.

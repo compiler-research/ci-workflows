@@ -1,0 +1,47 @@
+name: benchmark-dashboard
+
+# Serves the benchmark history page (actions/benchmark-dashboard/site) from
+# this repository's GitHub Pages, once for every project: the page reads a
+# project's data from that project's benchmark-results branch
+# (docs/benchmarks.md, History dashboard). A maintainer sets Settings,
+# Pages, Source to "GitHub Actions" once.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'actions/benchmark-dashboard/site/**'
+      - '.github/workflows/benchmark-dashboard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'compiler-research/ci-workflows' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}benchmarks/
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Stage the page under benchmarks/
+        run: |
+          mkdir -p "$RUNNER_TEMP/site"
+          cp -r actions/benchmark-dashboard/site "$RUNNER_TEMP/site/benchmarks"
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: ${{ runner.temp }}/site
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

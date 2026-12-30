@@ -152,6 +152,17 @@ def attempt(files: dict, a, d: Path) -> str:
         new.append(name)
     if not new:
         return "nothing new"
+    # The dashboard's data from every record, in the same commit; a
+    # night's records are kept even if their data cannot be made.
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent
+                               / "benchmark-dashboard"))
+        import dashboard
+        dashboard.build(d, d / "docs", env=a.env_label, watch=a.watch,
+                        cache=a.read)
+        git(d, "add", "-A", "docs")
+    except (Exception, SystemExit) as e:
+        warn(f"the dashboard was not rebuilt: {e}")
     git(d, "-c", "user.name=github-actions[bot]", "-c",
         "user.email=41898282+github-actions[bot]@users.noreply.github.com",
         "commit", "-q", "-m", "Add benchmark records",
@@ -173,7 +184,11 @@ def main(argv=None) -> int:
     for opt in ("--records", "--remote", "--branch", "--env-label",
                 "--commit", "--event", "--ref", "--default-ref"):
         ap.add_argument(opt, required=True)
+    ap.add_argument("--watch", default="")
     a = ap.parse_args(argv)
+    if a.watch and not Path(a.watch).is_file():
+        a.watch = ""
+    a.read = {}  # the records the dashboard read, for the next attempt
     files = MODES[a.mode](a)
     if not files:
         return 0

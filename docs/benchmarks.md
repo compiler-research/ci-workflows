@@ -474,6 +474,153 @@ need for debug info.
 
 Annotations never fail the job: what goes wrong is a warning.
 
+## History dashboard
+
+The nightly records on a project's `benchmark-results` branch
+(`records/<env>/*.json`) are drawn by one static page, served from this
+repository's GitHub Pages for every project, and by charts a README can
+embed:
+
+```text
+https://compiler-research.org/ci-workflows/benchmarks/?repo=compiler-research/CppInterOp
+```
+
+`?repo=` names the project (by default `compiler-research/CppInterOp`);
+it must be a repository of `compiler-research`, or `vgvassilev/clad`,
+whose raw files alone the page's content security policy lets it read.
+Clad's data lives on `vgvassilev/clad`'s own `benchmark-results` branch;
+a caller outside `compiler-research` cannot use the organisation's
+self-hosted runners, so its nightly runs on GitHub's, and without a
+`bench-watch.json` its rows all show under the class `other`. The page reads the
+project's `docs/data/` (and a pull request's `pr/`) from its
+`benchmark-results` branch through `raw.githubusercontent.com`, so a
+night is shown as soon as it is pushed, with no Pages build. The
+workflow `benchmark-dashboard.yml` deploys the page (`site/`) when it
+changes on main; a maintainer sets this repository's Settings, Pages,
+Source to "GitHub Actions" once. The page keeps only its colour theme in
+`localStorage`.
+
+`actions/benchmark-dashboard/dashboard.py` writes the data and the
+charts. `benchmark-publish` runs it after it appended a night's
+records, before it commits, so that the data and the records change in
+one commit; data it cannot make is a warning, and the records are
+written anyway. The nightly uploads the base's `bench-watch.json` with
+its records (`watch/` of the artifact) for it. It runs no consumer code
+and needs nothing but the branch:
+
+```sh
+python3 -I actions/benchmark-dashboard/dashboard.py --root <checkout of benchmark-results> \
+  --watch bench-watch.json
+```
+
+It writes `docs/data/history.json`; per metric the records have
+(`ir`, `allocs`, `real_time`) `docs/data/<metric>.json` and one file a
+month, `docs/data/<metric>/<YYYY-MM>.json`, which stays the same once
+the month is over, so the branch grows by about a night's data a night;
+and the README charts `docs/summary.svg` and `docs/class-<class>.svg`,
+each with a `-dark` twin. The label is `--env`, by default the newest
+main record's. `--watch` is the repository's
+`bench-watch.json`: its `categories` are the page's classes (a row in
+none is `other`) and its cases are the hot rows. A record that does not
+check out, has no real date or is dated after tomorrow is skipped with a
+warning naming it: records are kept for good, and one must not break
+every later night.
+
+**What it shows.** One night is a UTC date: main's newest record of
+that date, the rebuild of its commit (`role: rebuild`) and that date's
+reference build (`role: reference`); a date with no record of main
+between the first and the last is missed (✗). The page keeps the last
+365 nights, from the first of a month. A change of `llvm-recipe` or
+`cxx` starts a segment (a dashed line). Per metric, as RFC section 5.2
+has it:
+
+- a line per class, the median of its rows' delta against the reference
+  window (the 20 nights of the segment ending 50 nights ago, or its
+  first 20), with the rebuild noise of the class medians as a grey band.
+  Deltas are percent, but allocations per call are a difference: a row
+  that goes from 0 to 1 allocation is +1;
+- a row's band: `max(T, 5σ)` of the segment's last 20 nights plus the
+  largest rebuild noise of those nights, around their median. T is
+  `benchmark-compare`'s: 2% for instructions, 0.5 allocations per call,
+  10% for time. A row has no band, and no verdict, until its segment has
+  20 nights; so a red in a new segment's first 20 nights is drawn at the
+  first night with a band, not at the commit that moved it;
+- **▲ red**: a row outside its band two nights running, slower, from the
+  first of them, for as long as it stays outside; once the rolling
+  baseline has taken the step in, the row is within its band again;
+- **○ machine moved**: the reference build's row (the median of its
+  cases' deltas, against the median of their bands) red, two nights
+  running; on such a night, reds the same way are not counted. It has no
+  verdict in its own first 20 nights of a segment;
+- **↗ drift**: a class's (or row's) current window median against the
+  reference window, beyond `T_drift`; it never gates;
+- a table of every row: its sparkline, delta now, rebuild noise and
+  status (✓ within band, ▲ red, △ slower one night, ▼ faster, ⚪ no
+  baseline), and a row's own history with its rolling baseline and band.
+  Time has no status (RFC section 5.3): it is history only until A/A
+  data gives it a band.
+
+`history.py` computes all of it; the page and the SVGs only draw it. The
+data files are version 1, defined by `datafile.py`: the page serves many
+projects and trusts none of their branches, so it makes those checks
+again on load, and draws nothing of a file that does not hold (another
+version, a date that is no date, a number that is no number). A
+row renamed in `renames.json` starts a new history here.
+
+**Links.** `#class-<class>` selects a class, `#row-<row name>` (URL-encoded)
+opens a row: `…/benchmarks/?repo=compiler-research/CppInterOp#class-lookup`.
+
+**A pull request.** `#pr-<number>` lays a pull request's head-vs-base
+numbers over the history, and `#pr-<number>@<head SHA>` one push of it;
+they compose with the others: `#pr-1251@<sha>&class-lookup`. The page
+reads `pr/<number>/<sha>.json` from the branch through
+`raw.githubusercontent.com`, and without a SHA the first
+of `pr/<number>/index.json`'s `shas`, the newest. Until the file is
+there it says "no results yet" over the history. Raw files are cached
+for up to 5 minutes (`max-age=300`): a link with the SHA is never stale,
+one without it can show the push before. A pull request's numbers come
+from one job on one machine; main's history moves night to night by
+each row's band. So each row's delta is read against its band on the
+last night: ▲ beyond it (`×64`: 64 times what main moves on its own), ≈
+within, ▼ faster beyond it, = unchanged; for allocations that is
+`benchmark-compare`'s 0.5 per call at least. The chart puts the class
+medians as if it merged after the last night, hollow and dashed, never
+as a night and never in a baseline; a row's view shows its step inside
+main's band. Time is not read against history: with time shown, the
+page says so and draws no pull request. Before the first night the page
+shows the pull request's banner and table only, each row's delta
+against T.
+
+The file, version 1, is defined by `prfile.py`, whose `check()` its
+writer stores through; the page checks it again (numbers, 40-hex SHAs,
+names on main's row list, or of 1-120 characters of
+`[A-Za-z0-9_ :+<>(),.&*~=!'-]` before the first night):
+
+```json
+{"version": 1, "pr": 1251, "title": "...", "sha": "<head, the file's name>",
+ "merge_sha": "<the merge commit measured>", "base_sha": "<40-hex>",
+ "env_claimed": "dell-bench-u24.04-r1", "env_expected": "dell-bench-u24.04-r1",
+ "date": "2026-12-29T10:00Z", "run": "https://github.com/<repo>/actions/runs/<id>",
+ "rows": {"GetNamed": {"ir": [1261.2, 1270.0], "allocs": [3, 3]}},
+ "accepted": ["GetNamed"], "new_rows": ["NewRow"], "text_size": [91486957, 91490000]}
+```
+
+`env_claimed` is the label the pull request's workflow file set, so a
+label other than main's nightlies' is a warning, never trusted;
+`new_rows` are rows main's list does not have, named but not drawn.
+
+**README charts.** They show the last 90 nights of instructions. GitHub
+picks the variant from its theme; `summary.svg` alone also follows the
+reader's colour scheme. raw.githubusercontent.com serves them as
+`image/svg+xml`:
+
+```html
+<a href="https://compiler-research.org/ci-workflows/benchmarks/?repo=compiler-research/CppInterOp"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/compiler-research/CppInterOp/benchmark-results/docs/summary-dark.svg">
+<img alt="Nightly benchmarks: instructions per call by class" src="https://raw.githubusercontent.com/compiler-research/CppInterOp/benchmark-results/docs/summary.svg">
+</picture></a>
+```
+
 ## Run records
 
 `actions/benchmark-lib/run-record-v1.schema.json`, checked by
