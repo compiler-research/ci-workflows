@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; script-src https://compiler-research.org/ci-workflows/; style-src https://compiler-research.org/ci-workflows/; connect-src https://raw.githubusercontent.com/compiler-research/ https://raw.githubusercontent.com/vgvassilev/clad/; base-uri 'none'; form-action 'none'">
+<title>Nightly benchmarks</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
+<script src="app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <h1>Nightly benchmarks</h1>
+  <div class="controls">
+    <div role="radiogroup" aria-label="Metric" id="metric" class="seg">
+      <label><input type="radio" name="metric" value="ir" checked> Ir</label>
+      <label><input type="radio" name="metric" value="allocs"> allocations</label>
+      <label><input type="radio" name="metric" value="real_time"> time</label>
+    </div>
+    <button id="theme" type="button" aria-label="Colour theme">◐ auto</button>
+  </div>
+</header>
+<main>
+  <p class="sub" id="sub">Loading…</p>
+  <section id="prbar" class="card prbar" aria-label="Pull request against main's history" hidden></section>
+  <section aria-label="Runner status" id="strip" class="strip hist"></section>
+
+  <section aria-labelledby="h-chart" class="card hist">
+    <div class="bar">
+      <h2 id="h-chart">API class medians, % vs the reference window</h2>
+      <div class="zoom" role="group" aria-label="Time range">
+        <button type="button" data-range="30">30 nights</button>
+        <button type="button" data-range="60">60</button>
+        <button type="button" data-range="all">all</button>
+      </div>
+    </div>
+    <div id="legend" class="legend" role="group" aria-label="API class (selects the table)"></div>
+    <div id="chart" class="chart" tabindex="0"
+         aria-label="Class medians over time. Left and right arrows move between nights, Enter pins a night, Escape unpins. Drag to zoom."></div>
+    <div id="tip" class="tip" role="status" aria-live="polite" hidden></div>
+    <ul id="notes" class="notes"></ul>
+  </section>
+
+  <section id="detail" class="card hist" aria-labelledby="h-detail" hidden>
+    <div class="bar">
+      <h2 id="h-detail" tabindex="-1"></h2>
+      <button type="button" id="close" aria-label="Close row detail">✕ close</button>
+    </div>
+    <dl id="facts" class="facts"></dl>
+    <div id="dchart" class="chart small" tabindex="0" aria-label="The row's history. Left and right arrows move between nights, Enter pins a night."></div>
+    <div id="dtip" class="tip" role="status" aria-live="polite" hidden></div>
+    <p class="legend-note" id="dnote"></p>
+  </section>
+
+  <section aria-labelledby="h-rows" class="card">
+    <div class="bar"><h2 id="h-rows">Rows</h2><span id="count" class="muted"></span></div>
+    <div class="filters">
+      <label class="hist">Class <select id="f-class"><option value="all">all</option></select></label>
+      <label>Row <input id="f-q" type="search" placeholder="filter by name" autocomplete="off"></label>
+      <label class="hist"><input id="f-hot" type="checkbox"> Hot only</label>
+      <label>Status <select id="f-status">
+        <option value="all">all</option><option value="slower" class="hist">▲ slower</option><option value="faster" class="hist">▼ faster</option>
+        <option value="drift" class="hist">↗↘ drift</option><option value="steady" class="hist">✓ steady</option>
+        <option value="pr-moves" class="pr-opt" hidden>rows the PR moves (▲▼)</option><option value="pr-up" class="pr-opt" hidden>PR ▲ beyond main's band</option></select></label>
+    </div>
+    <div class="scroll">
+      <table id="rows" class="pr-off">
+        <thead><tr>
+          <th scope="col"><button type="button" data-sort="name">Row</button></th>
+          <th scope="col" class="hist">Class</th>
+          <th scope="col" id="th-hist" class="hist">History</th>
+          <th scope="col" class="num pr-col"><button type="button" data-sort="pr" title="The PR's head-vs-base Δ, measured in one job">PR Δ</button></th>
+          <th scope="col" class="pr-col" id="th-vs" title="PR Δ ÷ the row's band on main (max(T, 5σ of the last 20 nights) + rebuild noise): ▲ beyond, ≈ within main's noise, ▼ faster beyond, = unchanged">vs main noise</th>
+          <th scope="col" class="num hist"><button type="button" data-sort="delta">Δ now</button></th>
+          <th scope="col" class="num hist"><button type="button" data-sort="noise">Noise</button></th>
+          <th scope="col" class="hist">Status</th>
+          <th scope="col" class="num only-empty">base → head</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<footer id="foot" class="muted"></footer>
+</body>
+</html>

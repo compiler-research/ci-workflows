@@ -49,4 +49,5 @@ runs:
           python3 -I "$GITHUB_ACTION_PATH/publish.py" --mode "$MODE" \
             --records "$RECORDS" --remote "$SERVER/$REPO.git" \
             --branch "$BRANCH" --env-label "$ENV_LABEL" --commit "$SHA" \
-            --event "$EVENT" --ref "$REF" --default-ref "$DEFAULT_REF"
+            --event "$EVENT" --ref "$REF" --default-ref "$DEFAULT_REF" \
+            --watch "$RECORDS/watch/bench-watch.json"
