@@ -28,6 +28,7 @@ benchmarks:
   permissions: {contents: read, pull-requests: read}
   with:
     llvm-version: '23'                        # setup-llvm, optional
+    llvm-flavor: noasserts                    # LLVM without assertions
     cmake-preset: benchmarks                  # configure and build preset
     bench-command: build/bin/CppInterOpTests --bench   # the measured regions
     startup-args: --startup                   # optional: the start-up process
@@ -104,6 +105,30 @@ which every repository of the organization can use unless restricted). A
 called workflow reaches only self-hosted runners available to the
 caller, and only when both have the same owner. An offline runner or a
 wrong label leaves the job queued.
+
+## Which LLVM
+
+`llvm-version` and `llvm-flavor` are setup-llvm's `version` and
+`flavor`; `llvm-flavor` is used only with `llvm-version`. Pass
+`llvm-flavor: noasserts`: llvm-release's recipe with assertions off
+([`llvm-release-noasserts`](../recipes/llvm-release-noasserts), LLVM 23
+on ubuntu-24.04 x86_64, the benchmark runners' platform), built from
+release/23.x on its own publish day, so not necessarily at the
+llvm-release cell's commit; both sides of a comparison use the one. The
+default flavor, kept so that a caller's numbers do not move unasked, is
+the llvm-release cell, which has LLVM's assertions on, and with them
+LLVM's ABI-breaking checks; a project that includes LLVM's
+HandleLLVMOptions compiles its own code with `-UNDEBUG` too.
+
+An assertion costs instructions that the users' builds do not run. On
+such an LLVM a comparison charges a pull request for them, or hides what
+it costs behind them: reproducing this job on CppInterOp #1251 over the
+assertions cell missed 2 of its 5 known instruction-count regressions
+and showed 2 rows red that are green without assertions; on an LLVM 23
+without assertions it found all 5.
+
+A flavor changes the cost of every row: change `env-label` with it (e.g.
+`-r1` to `-r2`), so that no series of records mixes the two LLVMs.
 
 ## Reading the Perf line
 

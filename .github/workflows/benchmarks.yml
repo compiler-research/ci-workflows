@@ -106,6 +106,14 @@ on:
         description: >-
           With an LLVM major, setup-llvm provisions it before the builds
           (LLVM_DIR, Clang_DIR); empty: none.
+      llvm-flavor:
+        type: string
+        default: ''
+        description: >-
+          setup-llvm's flavor, used only with llvm-version; empty: its
+          default, the llvm-release cell, which has assertions on.
+          'noasserts' is llvm-release's recipe without assertions, the
+          one to measure on (docs/benchmarks.md, which LLVM).
       runs-on:
         type: string
         default: ''
@@ -199,6 +207,7 @@ jobs:
         uses: ./.ci-workflows/actions/setup-llvm
         with:
           version: ${{ inputs.llvm-version }}
+          flavor: ${{ inputs.llvm-flavor }}
           os: ubuntu-24.04
 
       # ccache shares the objects of the two sides of this job only; CMake
