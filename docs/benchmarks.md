@@ -63,9 +63,10 @@ comparable, nothing is measured, and the Perf line says "not measured:
 the check mode differs between base and head". The actions come from the
 commit of ci-workflows that the caller's `uses:` names
 (`job.workflow_sha`), as ci-status's do. The job needs a `pull_request`
-event and fails on any other; it takes two builds and a callgrind run of
-every case, so the caller's workflow should cancel a superseded push
-(`concurrency` with `cancel-in-progress`).
+event and fails on any other ([nightly](#nightly) aside); it takes two
+builds and a callgrind run of every case, so the caller's workflow
+should cancel a superseded push (`concurrency` with
+`cancel-in-progress`).
 
 A caller that requires [`actions/all-passed`](../actions/all-passed)
 lists the job under its `ignore:` (e.g. `ignore: benchmarks / *`):
@@ -220,14 +221,60 @@ removes. On compiler-research/CppInterOp#1251, `GetDeallocationIndexes`
 +2.7% was such a row: rebuilding main moves it ±6.3%.
 
 A row's rebuild noise will be the largest difference between two builds
-of one commit over the last nights, from a nightly that builds main a
-second time and merges its records with `benchmark-collect`'s
-`provenance: '{"role": "rebuild"}'` (the schema has the role already).
-The nightly, and the reading of its records in `benchmark-compare`, come
-together in a later change. Until then every row is judged by the plain
-rule, more than 2%, and the Perf line says "rebuild noise not measured
-yet", without a warning: a red row can be such a row, which "Where it
-moved" may show ("not the project's code").
+of one commit over the last nights, from the [nightly](#nightly), which
+builds main a second time and gives that build's record
+`provenance.role: rebuild`. The reading of those records in
+`benchmark-compare` comes in a later change. Until then every row is
+judged by the plain rule, more than 2%, and the Perf line says "rebuild
+noise not measured yet", without a warning: a red row can be such a
+row, which "Where it moved" may show ("not the project's code").
+
+## Nightly
+
+With `mode: nightly`, on `schedule` or `workflow_dispatch`, the same
+job measures the run's commit against itself. `head/` is built as a
+pull request's head is; `rebuild/`, a second checkout of the commit, is
+built without ccache, in a directory whose name has another length, so
+that the two libraries are two independent builds of one source. The
+difference between their rows is the rebuild noise. On CppInterOp
+(c7a6f38 with its benchmarks preset, z840), the 369 instruction rows of
+two such builds differ by more than 1% on 14 rows, 2% on 9 and 10% on 3
+(IsAllocator +29%, IsDeallocator −25%, GetReferencedType −19%); a second
+build from the shared ccache, in a directory of the same length, gives
+the same code, its paths aside, and no difference on any row: it would
+measure nothing. The cold build costs about 2 minutes at 16 jobs
+there. The rebuild's record has `provenance.role: rebuild`. Both records
+name `llvm-recipe` (setup-llvm's cell key), `cxx` (`$CXX --version`, or
+`c++`'s) and `cpu`; a change of `llvm-recipe` or `cxx` starts a new
+segment of the history, which is how an LLVM upgrade shows. A nightly
+times every case, 5 runs a side interleaved, instead of the hot cases
+alone; it compares and annotates nothing, and uploads the two records
+as the `benchmark-records` artifact (7 days).
+
+On the Dell, the job gate writes `GATE_EXCLUSIVE=1` to
+`/tmp/job-gate.state` when a benchmark job has the machine to itself,
+and 0 when it waited too long and runs next to other jobs. A nightly
+keeps its time and RSS rows only with 1; otherwise (0, no gate, a
+hosted runner) it keeps the instruction and allocation counts, which do
+not depend on the load.
+
+```yaml
+on:
+  schedule: [{cron: '30 2 * * *'}]
+  workflow_dispatch:
+jobs:
+  benchmarks:
+    uses: compiler-research/ci-workflows/.github/workflows/benchmarks.yml@main
+    permissions: {contents: read, pull-requests: read}
+    with:
+      mode: nightly
+      # the pull request job's other inputs, unchanged
+```
+
+The two sides must be the pull request job's: the same `runs-on`,
+`env-label`, `llvm-version` and preset, or the nightly measures a
+different machine or toolchain than the pull requests it is read
+against.
 
 ## Hot rows and watched functions
 

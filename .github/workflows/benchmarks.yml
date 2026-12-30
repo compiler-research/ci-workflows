@@ -14,8 +14,9 @@ name: Benchmarks (reusable)
 # regression, and is no security boundary (docs/benchmarks.md, what the
 # gate is).
 #
-# It needs a pull_request event, and does nothing while the repository
-# variable BENCHMARKS_DISABLED is 1. It builds twice and runs the cases
+# It needs a pull_request event, or mode: nightly (docs/benchmarks.md,
+# Nightly), and does nothing while the repository variable
+# BENCHMARKS_DISABLED is 1. It builds twice and runs the cases
 # under callgrind: give the caller's workflow a concurrency group that
 # cancels a superseded push. A caller that requires actions/all-passed
 # lists the job under its ignore (e.g. `ignore: benchmarks / *`): the
@@ -35,6 +36,15 @@ name: Benchmarks (reusable)
 on:
   workflow_call:
     inputs:
+      mode:
+        type: string
+        default: pull-request
+        description: >-
+          pull-request: a pull request against its base. nightly, on
+          schedule or workflow_dispatch: the run's commit built twice, as
+          head and as its rebuild, for the rebuild noise; the records are
+          uploaded as the benchmark-records artifact, nothing is compared
+          (docs/benchmarks.md, Nightly).
       cmake-preset:
         type: string
         required: true
@@ -145,17 +155,19 @@ jobs:
       # the caller's uses: resolved to, as ci-status.yml's do: job.workflow_*
       # (docs.github.com/en/actions/reference/workflows-and-actions/
       # contexts). Without them (GitHub Enterprise Server), or on an event
-      # that is no pull request, the job stops before it builds anything.
+      # that is not the mode's, the job stops before it builds anything.
       - name: Find this workflow's commit
         env:
           REPO: ${{ job.workflow_repository }}
           SHA: ${{ job.workflow_sha }}
           EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.mode }}
         run: |
-          if [ "$EVENT" != pull_request ]; then
-            echo "::error title=benchmarks::a pull_request event is needed, not $EVENT"
-            exit 1
-          fi
+          case "$MODE/$EVENT" in
+            pull-request/pull_request | nightly/schedule | nightly/workflow_dispatch) ;;
+            *) echo "::error title=benchmarks::mode ${MODE} does not run on ${EVENT}"
+               exit 1 ;;
+          esac
           if [[ ! "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
                 ! "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error title=benchmarks::no commit to run the actions at"
@@ -170,7 +182,9 @@ jobs:
       # The head side is the merge commit, what the pull request adds to
       # its base; the records name the pull request's head. The base is the
       # merge commit's first parent, the base the merge was made on, which
-      # the event's base.sha can lag.
+      # the event's base.sha can lag. A nightly's base is its head, built
+      # again, without ccache, in rebuild/: a name of another length, so
+      # that the two libraries are two independent builds.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           path: head
@@ -178,13 +192,15 @@ jobs:
           persist-credentials: false
       - name: Find the base
         id: sides
+        env:
+          PARENT: ${{ inputs.mode == 'nightly' && 'HEAD' || 'HEAD^1' }}
         run: |
-          base="$(git -C head rev-parse HEAD^1)"
+          base="$(git -C head rev-parse "$PARENT")"
           echo "base=$base" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ steps.sides.outputs.base }}
-          path: base
+          path: ${{ inputs.mode == 'nightly' && 'rebuild' || 'base' }}
           persist-credentials: false
 
       - name: Install valgrind, ninja and ccache
@@ -195,15 +211,54 @@ jobs:
       # setup-llvm reads the recipes of ci-workflows' main, as its own
       # setup-recipe@main does.
       - name: Setup LLVM ${{ inputs.llvm-version }}
+        id: llvm
         if: inputs.llvm-version != ''
         uses: ./.ci-workflows/actions/setup-llvm
         with:
           version: ${{ inputs.llvm-version }}
           os: ubuntu-24.04
 
-      # ccache shares the objects of the two sides of this job only; CMake
-      # reads the launchers from the environment, so a preset need not
-      # name it.
+      # What the records were measured with (docs/benchmarks.md, run
+      # records): in the nightly history, a change of llvm-recipe or cxx
+      # starts a segment. A nightly's second build is its rebuild.
+      - name: Describe the toolchain
+        id: provenance
+        env:
+          RECIPE: ${{ steps.llvm.outputs.key }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          python3 -I - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, subprocess
+          try:
+              cxx = subprocess.run([os.environ.get("CXX") or "c++", "--version"],
+                                   capture_output=True, text=True).stdout.partition("\n")[0]
+          except OSError:
+              cxx = ""
+          with open("/proc/cpuinfo") as fh:
+              cpu = next((l.split(":", 1)[1].strip() for l in fh
+                          if l.startswith("model name")), "")
+          head = {k: v[:120] for k, v in (("llvm-recipe", os.environ["RECIPE"]),
+                                          ("cxx", cxx), ("cpu", cpu)) if v}
+          base = dict(head, role="rebuild") if os.environ["MODE"] == "nightly" else head
+          print("head=" + json.dumps(head))
+          print("base=" + json.dumps(base))
+          PY
+
+      # The Dell's job gate (docs/benchmarks.md, Nightly) writes
+      # GATE_EXCLUSIVE=1 when the job has the machine to itself. Without
+      # it, a nightly keeps the counts and drops the times.
+      - name: Read the gate state
+        id: gate
+        if: inputs.mode == 'nightly'
+        run: |
+          if ! grep -qx 'GATE_EXCLUSIVE=1' /tmp/job-gate.state 2>/dev/null; then
+            echo "::warning title=benchmarks::the machine is not known to be ours: no time or RSS rows"
+            echo "shared=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ccache shares the objects of the two sides of this job only (a
+      # nightly's rebuild uses none); CMake reads the launchers from the
+      # environment, so a preset need not name it.
       - name: Build both sides
         id: build
         env:
@@ -215,11 +270,15 @@ jobs:
           WATCH_FILE: ${{ inputs.watch-file }}
           MODE_FILE: ${{ inputs.check-mode-file }}
           MODE_MACRO: ${{ inputs.check-mode-macro }}
+          BASE_DIR: ${{ inputs.mode == 'nightly' && 'rebuild' || 'base' }}
+          NO_CCACHE: ${{ inputs.mode == 'nightly' && '1' || '' }}
         run: |
           set -eo pipefail
           [ -n "$PRESET" ] || { echo "::error title=benchmarks::cmake-preset is empty"; exit 1; }
+          # \p 2: non-empty builds without ccache.
           build() {
-            (cd "$1" && cmake --preset "$PRESET" && cmake --build --preset "$PRESET")
+            (cd "$1" && { [ -z "$2" ] || export CCACHE_DISABLE=1; } &&
+             cmake --preset "$PRESET" && cmake --build --preset "$PRESET")
           }
           # 0: the side lists the configure preset; 1: it has none (no
           # CMakePresets.json, or not among its presets); 2: its presets
@@ -236,14 +295,14 @@ jobs:
           # alone, and the report says the base was not measured (compare
           # tells a base that recorded nothing, "base-failed", itself).
           # The head is still measured in full: it must record.
-          base='base'
+          base="$BASE_DIR"
           skipped=''
           rc=0
-          has_preset base || rc=$?
+          has_preset "$base" || rc=$?
           if [ "$rc" -eq 1 ]; then
             base='' skipped=no-base
             echo "::notice title=benchmarks::the base has no CMake preset $PRESET: the head runs alone"
-          elif [ "$rc" -ne 0 ] || ! build base; then
+          elif [ "$rc" -ne 0 ] || ! build "$base" "$NO_CCACHE"; then
             base=''
             echo "::warning title=benchmarks::the base does not build: the head runs alone"
           fi
@@ -292,7 +351,7 @@ jobs:
           base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
           env-label: ${{ env.BENCH_ENV_LABEL }}
-          keep-dumps: 'true'
+          keep-dumps: ${{ inputs.mode != 'nightly' }}
       - name: Count allocations
         if: steps.build.outputs.skipped != 'check-mode'
         uses: ./.ci-workflows/actions/benchmark-measure
@@ -302,8 +361,10 @@ jobs:
           base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
           env-label: ${{ env.BENCH_ENV_LABEL }}
+          text-of: ${{ inputs.text-of && format('head/{0}', inputs.text-of) || '' }}
+          base-text-of: ${{ inputs.text-of && steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.text-of) || '' }}
       - name: Time the start-up
-        if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != ''
+        if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != '' && steps.gate.outputs.shared != 'true'
         uses: ./.ci-workflows/actions/benchmark-measure
         with:
           counter: time
@@ -313,10 +374,8 @@ jobs:
           base-commit: ${{ steps.sides.outputs.base }}
           process-name: start-up
           env-label: ${{ env.BENCH_ENV_LABEL }}
-          text-of: ${{ inputs.text-of && format('head/{0}', inputs.text-of) || '' }}
-          base-text-of: ${{ inputs.text-of && steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.text-of) || '' }}
       - name: Time the hot cases
-        if: steps.build.outputs.skipped != 'check-mode' && inputs.hot-args != ''
+        if: steps.build.outputs.skipped != 'check-mode' && inputs.hot-args != '' && inputs.mode != 'nightly'
         uses: ./.ci-workflows/actions/benchmark-measure
         with:
           counter: time
@@ -326,8 +385,19 @@ jobs:
           base-commit: ${{ steps.sides.outputs.base }}
           process-name: hot cases
           env-label: ${{ env.BENCH_ENV_LABEL }}
+      # A nightly times every case, which the hot cases are among.
+      - name: Time every case
+        if: inputs.mode == 'nightly' && steps.build.outputs.skipped != 'check-mode' && steps.gate.outputs.shared != 'true'
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: time
+          repetitions: '5'
+          command: head/${{ inputs.bench-command }}
+          base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          process-name: every case
+          env-label: ${{ env.BENCH_ENV_LABEL }}
 
-      # The head's first: its glob would take the base's merged record.
       # A side not measured has a record of no results, and the report
       # says why.
       - name: Merge the head's records
@@ -336,6 +406,8 @@ jobs:
         with:
           inputs: ${{ runner.temp }}/record-*.json
           env-label: ${{ env.BENCH_ENV_LABEL }}
+          provenance: ${{ steps.provenance.outputs.head }}
+          out: ${{ runner.temp }}/benchmark-records/head.json
       - name: Merge the base's records
         id: base
         uses: ./.ci-workflows/actions/benchmark-collect
@@ -343,8 +415,22 @@ jobs:
           inputs: ${{ runner.temp }}/base-record-*.json
           commit: ${{ steps.sides.outputs.base }}
           env-label: ${{ env.BENCH_ENV_LABEL }}
+          provenance: ${{ steps.provenance.outputs.base }}
+          out: ${{ runner.temp }}/benchmark-records/base.json
+      # A nightly's two records, the history's (docs/benchmarks.md, Nightly).
+      - name: Upload the records
+        if: inputs.mode == 'nightly'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: benchmark-records
+          path: ${{ runner.temp }}/benchmark-records/
+          if-no-files-found: error
+          retention-days: 7
+          # A re-run of the job replaces it.
+          overwrite: true
       - name: Compare
         id: compare
+        if: inputs.mode != 'nightly'
         uses: ./.ci-workflows/actions/benchmark-compare
         with:
           base: ${{ steps.base.outputs.record }}
@@ -359,7 +445,7 @@ jobs:
       # their own, as GitHub shows 10 warnings of a step (and, in practice,
       # 10 notices). Information only: it never fails the job.
       - name: Annotate the changed functions
-        if: ${{ !cancelled() && steps.ir.outputs.dumps != '' && steps.build.outputs.base != '' }}
+        if: ${{ !cancelled() && inputs.mode != 'nightly' && steps.ir.outputs.dumps != '' && steps.build.outputs.base != '' }}
         continue-on-error: true
         env:
           DUMPS: ${{ steps.ir.outputs.dumps }}

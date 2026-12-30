@@ -21,6 +21,12 @@ inputs:
       The commit of the records to merge: a pull request's base, for its
       side. Default: the pull request's head, or the run's commit.
     default: ''
+  out:
+    description: >-
+      The merged record's file; default record-<commit>.json in
+      RUNNER_TEMP. Two records of one commit (a nightly's two builds)
+      need two.
+    default: ''
 
 outputs:
   record:
@@ -40,13 +46,16 @@ runs:
         # of the head, which ci-status matches the run against.
         HEAD_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         COMMIT: ${{ inputs.commit }}
+        OUT: ${{ inputs.out }}
       run: |
         COMMIT="${COMMIT:-$HEAD_COMMIT}"
         if [[ ! "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
           echo "::error title=benchmark-collect::commit is not 40-hex"
           exit 1
         fi
+        OUT="${OUT:-$RUNNER_TEMP/record-$COMMIT.json}"
+        mkdir -p "$(dirname "$OUT")"
         args=(--env-label "$ENV_LABEL" --provenance "$PROVENANCE" --commit "$COMMIT"
-              --out "$RUNNER_TEMP/record-$COMMIT.json")
+              --out "$OUT")
         while IFS= read -r g; do [ -n "$g" ] && args+=(--inputs "$g"); done <<< "$INPUTS"
         python3 "$GITHUB_ACTION_PATH/collect.py" "${args[@]}"
