@@ -461,24 +461,40 @@ def costs(path: Path, calls=None) -> tuple:
 
 
 def origin(ob: str, fn: str, own: list) -> str:
+    """Whose code \\p fn of object \\p ob is: in the project's own library,
+    clang's and LLVM's by its namespace."""
     lib = os.path.basename(ob or "")
     if lib.startswith(("libc.so", "ld-linux")):
         return "libc"
     if lib.startswith("libstdc++"):
         return "libstdc++"
     if any(lib.startswith(o) for o in own):
-        # clang and LLVM linked into the project's own library.
-        return ("clang/LLVM" if re.match(r"(\w+ )?(clang|llvm)::", fn or "")
+        # clang and LLVM linked or instantiated into it.
+        return ("clang/LLVM" if re.match(r"(clang|llvm)::", short(fn))
                 else "own")
     return "other"
 
 
+# An operator whose name has angle brackets, which are no template's, or
+# parentheses, which are no parameters.
+OPERATOR = re.compile(r"\boperator\s*(<=>|<<=?|>>=?|<=?|>=?|->\*?|\(\))")
+KEEP = str.maketrans("<>()", "\x01\x02\x03\x04")
+
+
 def short(fn: str) -> str:
-    """A function's name without its parameters, template arguments and
-    ABI tags: what a comment can show (no angle brackets)."""
-    s = re.sub(r"\(.*$", "", fn or "?")
-    s = re.sub(r"<[^<>]*(<[^<>]*>[^<>]*)*>|\[abi:\w+\]|[<>]", "", s)
-    return s[:100]
+    """A function's qualified name without its return type, parameters,
+    template arguments (at any depth), ABI tags and clone suffixes: what a
+    comment can show (no angle brackets or parentheses but an
+    operator's). All instantiations of a template share it, and a lambda
+    has its function's."""
+    s = OPERATOR.sub(lambda m: "operator" + m[1].translate(KEEP), fn or "?")
+    s = re.sub(r"\[(abi:\w+|clone [^]]*)\]|\(anonymous namespace\)::", "",
+               s)
+    while (t := re.sub(r"<[^<>]*>", "", s)) != s:
+        s = t
+    s = re.sub(r"\(.*$|[<>]", "", s).strip()
+    s = re.search(r"\S*\boperator\s.*$|\S*$", s)[0]
+    return s.translate({1: "<", 2: ">", 3: "(", 4: ")"})[:100]
 
 
 def attribution(dumps: str, name: str, own: list) -> dict:

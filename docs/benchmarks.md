@@ -110,7 +110,7 @@ wrong label leaves the job queued.
 ```
 - **Perf:** 🔴 1 · 🟢 367 · ⚪ 1 — instructions per call, head-to-head vs `688cff6` on `gh-ubuntu-24.04-x86_64-r1`; worst ` GetFunctionAddress_str ` +3.6% · ` start-up `: RSS 182.1 ± 0.3 → 182.4 ± 0.2 MiB (+0.2%, ≤ 2%) · time 413.3 ± 15.3 → 418.0 ± 12.9 ms (+1.1%, ≤ 10%) · rebuild noise not measured yet · accept: ` /ci perf accept GetFunctionAddress_str ` or `/ci perf accept all` · [run](…) · [?](…)
   <details><summary>Where it moved</summary>
-  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): this patch's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
+  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): the project's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
   </details>
   <details><summary>Watched functions</summary>
   - 🔴 ` Cpp::GetFunctionAddress ` in ` GetFunctionAddress_str `: 3,410 → 3,528 inclusive (+3.5%), 412 → 530 self instructions per call
@@ -170,14 +170,20 @@ both built and run in the same job.
   the pull request. The two time steps share their metrics: one of them
   that crashed on the base only leaves its rows n/c.
 - **Where it moved**, folded under the line, for 🔴 rows: the
-  change in instructions per call by where they ran. **this patch's
-  code** is the project's own library (functions outside clang and LLVM
-  in it); **clang/LLVM** is clang and LLVM code linked into it;
-  **libstdc++**, **libc** (with the dynamic loader) and **other** are
-  the rest. Then the two functions that changed most. "Not this patch's
-  code" says the project's own code did not grow: the cost moved into
-  clang, LLVM or the C library, which a rebuild or a different inlining
-  can do.
+  change in instructions per call by where they ran. **the project's
+  code** is the project's own library, all of it, not only what the pull
+  request changed, but for **clang/LLVM**: the functions in it whose
+  qualified name (return type and template arguments aside) starts with
+  `clang::` or `llvm::`. The split is by namespace, not by what was
+  linked: a template of LLVM's instantiated in the project's code is
+  LLVM's, and code inlined into the project's functions is the
+  project's.
+  **libstdc++**, **libc** (with the dynamic loader) and **other** are the
+  rest. Then the two functions that changed most, by name: all
+  instantiations of a template add up, and a lambda counts under its
+  function. "Not the project's code" says the project's own code did not
+  grow: the cost moved into clang, LLVM or the C library, which a
+  rebuild or a different inlining can do.
 - **Watched functions**, folded under the line whenever the repository
   watches some ([hot rows](#hot-rows-and-watched-functions)): each
   watched function in each hot case, base → head, its inclusive
@@ -221,7 +227,7 @@ The nightly, and the reading of its records in `benchmark-compare`, come
 together in a later change. Until then every row is judged by the plain
 rule, more than 2%, and the Perf line says "rebuild noise not measured
 yet", without a warning: a red row can be such a row, which "Where it
-moved" may show ("not this patch's code").
+moved" may show ("not the project's code").
 
 ## Hot rows and watched functions
 

@@ -1207,8 +1207,9 @@ class TestPerfInTheComment(unittest.TestCase):
         status.status_comment.record(data, HEAD, notes=got["notes"])
         top = status.status_comment.render(data).split("History")[0]
         self.assertIn("  - 🔴 ` Construct ` +4.3% (+94 instructions per call): "
-                      "this patch's code -57, clang/LLVM +78; "
-                      "` @admin [x](http://e) ` +78 — not this patch's code",
+                      "the project's code -57, clang/LLVM +78; "
+                      "` @admin [x](http://e) ` +78 — not the project's "
+                      "code",
                       top)
 
     def test_another_workflows_run_is_not_read(self):
