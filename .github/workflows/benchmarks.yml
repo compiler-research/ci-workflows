@@ -107,8 +107,10 @@ on:
           (LLVM_DIR, Clang_DIR); empty: none.
       env-label:
         type: string
-        default: gh-ubuntu-24.04-x86_64-r1
-        description: The run records' environment label.
+        default: ''
+        description: >-
+          The run records' environment label; empty: the variable
+          BENCHMARKS_ENV_LABEL, else gh-ubuntu-24.04-x86_64-r1.
       timeout-minutes:
         type: number
         default: 120
@@ -120,8 +122,14 @@ jobs:
   benchmarks:
     name: benchmarks
     if: vars.BENCHMARKS_DISABLED != '1'
-    runs-on: ubuntu-24.04
+    # The variable BENCHMARKS_RUNS_ON, a JSON string or list of labels,
+    # picks a self-hosted runner, which must be Ubuntu 24.04 x86_64 like
+    # the hosted one; unset, it is GitHub's (docs/benchmarks.md, where it
+    # runs).
+    runs-on: ${{ fromJSON(vars.BENCHMARKS_RUNS_ON || '"ubuntu-24.04"') }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
+    env:
+      BENCH_ENV_LABEL: ${{ inputs.env-label || vars.BENCHMARKS_ENV_LABEL || 'gh-ubuntu-24.04-x86_64-r1' }}
     permissions:
       contents: read
       pull-requests: read    # the rows the CI users accepted (/ci perf)
@@ -276,7 +284,7 @@ jobs:
           command: head/${{ inputs.bench-command }}
           base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
           keep-dumps: 'true'
       - name: Count allocations
         if: steps.build.outputs.skipped != 'check-mode'
@@ -286,7 +294,7 @@ jobs:
           command: head/${{ inputs.bench-command }}
           base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
       - name: Time the start-up
         if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != ''
         uses: ./.ci-workflows/actions/benchmark-measure
@@ -297,7 +305,7 @@ jobs:
           base-command: ${{ steps.build.outputs.base && format('{0}/{1} {2}', steps.build.outputs.base, inputs.bench-command, inputs.startup-args) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
           process-name: start-up
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
           text-of: ${{ inputs.text-of && format('head/{0}', inputs.text-of) || '' }}
           base-text-of: ${{ inputs.text-of && steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.text-of) || '' }}
       - name: Time the hot cases
@@ -310,7 +318,7 @@ jobs:
           base-command: ${{ steps.build.outputs.base && format('{0}/{1} {2}', steps.build.outputs.base, inputs.bench-command, inputs.hot-args) || '' }}
           base-commit: ${{ steps.sides.outputs.base }}
           process-name: hot cases
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
 
       # The head's first: its glob would take the base's merged record.
       # A side not measured has a record of no results, and the report
@@ -320,14 +328,14 @@ jobs:
         uses: ./.ci-workflows/actions/benchmark-collect
         with:
           inputs: ${{ runner.temp }}/record-*.json
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
       - name: Merge the base's records
         id: base
         uses: ./.ci-workflows/actions/benchmark-collect
         with:
           inputs: ${{ runner.temp }}/base-record-*.json
           commit: ${{ steps.sides.outputs.base }}
-          env-label: ${{ inputs.env-label }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
       - name: Compare
         uses: ./.ci-workflows/actions/benchmark-compare
         with:
