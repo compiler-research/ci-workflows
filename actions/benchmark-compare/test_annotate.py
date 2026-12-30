@@ -5,11 +5,15 @@ that changed four functions (IsNamespace: a local renamed; IsEnumType:
 a loop deleted; GetName: the qualified name built; IsSubclass: one call
 instead of three)."""
 
+import contextlib
 import gzip
+import io
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import annotate  # noqa: E402
@@ -141,6 +145,75 @@ class TestAnnotate(unittest.TestCase):
             "title=N%3A%3Af%3A +200 Ir/call (+200%25)::row r%0A::error::x:"
             " N::f and what it calls, 100 -> 300 instructions per call of "
             "the row (called 1 -> 2 times).")
+
+    def test_to_head(self):
+        # The merge commit's lines 3-4 are one line in the head, which has
+        # two lines more after its line 10, and three for its line 20.
+        diff = ("+++ b/a.cpp\n@@ -3,2 +3 @@ x\n@@ -10,0 +10,2 @@ y\n"
+                "@@ -20 +22,3 @@ z\n-\f@@ -1,99 +1 @@\n")
+        got = [annotate.to_head(diff, n)
+               for n in (2, 3, 4, 5, 10, 11, 20, 21)]
+        self.assertEqual(got, [2, None, None, 4, 9, 12, None, 24])
+
+    def test_main(self):
+        def git(*args):
+            subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c",
+                            "user.email=t@example.com", "-c",
+                            "commit.gpgsign=false", *args],
+                           check=True, capture_output=True)
+
+        def commit(files, *args):
+            for name, text in files.items():
+                Path(repo, name).write_bytes(text.encode("latin-1"))
+            git("add", *files)
+            git("commit", "-qm", "x", *args)
+
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        repo = d.name
+        git("init", "-q")
+        git("config", "diff.noprefix", "true")
+        src = "".join(f"int {n}() {{\n  return 1;\n}}\n" for n in "fgh")
+        commit({"a.cpp": src, "a[1].cpp": src, "\xe4.cpp": src,
+                "doc.md": "Call f(x)\nto f.\n"})
+        # The pull request changes f, g and h in each file, f in Latin-1,
+        # and the docs; then the base gets a line on top of a.cpp and a
+        # file that the pattern a[1].cpp matches. The merge commit, which
+        # is measured, also edits f's line in \xe4.cpp.
+        git("checkout", "-qb", "pr")
+        pr = src.replace("1;", "1 + 1; // caf\xe9", 1).replace("1;", "2;")
+        commit({"a.cpp": pr, "a[1].cpp": pr, "\xe4.cpp": pr,
+                "doc.md": "Call f(x)\nto g.\n"})
+        git("checkout", "-q", "-")
+        commit({"a.cpp": "// top\n" + src, "a1.cpp": "int i;\n" * 3})
+        git("merge", "-q", "--no-ff", "--no-edit", "pr")
+        commit({"\xe4.cpp": pr.replace("1 + 2", "3")}, "--amend")
+        dumps_ = dumps(self, {"r": {"f": (100, 200, 1)},
+                              "s": {"g": (100, 50, 1)}, "t": {"g": (1, 1, 1)},
+                              "u": {"h": (100, 400, 1)}})
+        # A truncated dump is no row.
+        p = Path(dumps_, "base", bench_record.dump_file("t"))
+        p.write_bytes(p.read_bytes()[:-9])
+        summary = Path(repo, "summary.md")
+        # One warning and one notice of a step, here: those that moved most.
+        with contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(annotate, "MAX_EACH", 1):
+            self.assertEqual(annotate.main(["--dumps", dumps_, "--checkout",
+                                            repo, "--summary", str(summary)]),
+                             0)
+        self.assertEqual(out.getvalue().splitlines(), [
+            "::warning file=a.cpp,line=8,endLine=8,title=h%3A +300 Ir/call "
+            "(+300%25)::row u: h and what it calls, 100 -> 400 instructions "
+            "per call of the row.",
+            "::notice file=a.cpp,line=5,endLine=5,title=g%3A -50 Ir/call "
+            "(-50%25)::row s: g and what it calls, 100 -> 50 instructions "
+            "per call of the row."])
+        summary = summary.read_text()
+        self.assertIn("| ` f ` | ` a[1].cpp `:2 | ` r ` | 100 → 200 | beyond "
+                      "the 1 a step shows |", summary)
+        self.assertIn("| ` f ` | ` \xe4.cpp `:— | ` r ` | 100 → 200 | on "
+                      "lines the merge changed |", summary)
+        self.assertNotIn("doc.md", summary)
 
 
 if __name__ == "__main__":

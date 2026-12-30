@@ -7,11 +7,24 @@ keep-dumps: base/ and head/) have it on both sides gives its inclusive
 instructions per call of the row, base and head. Of the rows that moved
 by at least max(20, 10% of the larger side), the one that moved most is
 the function's annotation on its changed lines: a warning when it got
-dearer, a notice when cheaper.
+dearer, a notice when cheaper (docs/benchmarks.md, annotations).
+
+  annotate.py --dumps DIR --checkout DIR [--summary F]
+
+--checkout is the merge commit that was measured, with both parents: the
+diff is against its first parent, and the annotations go on the pull
+request's head (the second), whose lines they are moved to. Only C and
+C++ sources are read. The 10 dearer and 10 cheaper that moved most are
+annotated: GitHub shows 10 warnings of a step (and, in practice, 10
+notices). With --summary, a table of every function git names says what
+it did and why it is not annotated. The step never fails: whatever goes
+wrong is a warning.
 """
 
+import argparse
 import gzip
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,6 +33,8 @@ import compare  # noqa: E402
 from gh_rest import escape  # noqa: E402
 
 MIN_IR, MIN_PCT = 20, 10
+MAX_EACH = 10
+SOURCES = ("*.c", "*.cc", "*.cpp", "*.cxx", "*.h", "*.hpp", "*.hxx", "*.inc")
 # -U0's hunk header: the head's first line and count, and git's function.
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)")
 # The name a function's header line declares: the first word before a
@@ -122,3 +137,87 @@ def command(path: str, first: int, last: int, name: str, v) -> str:
     return (f"::{'warning' if d > 0 else 'notice'} file={escape(path, True)},"
             f"line={first},endLine={last},title={escape(title, True)}::"
             f"{escape(msg)}")
+
+
+def git_diff(checkout: str, a: str, b: str, *paths) -> str:
+    """The -U0 diff of \\p paths (pathspecs), whatever their encoding."""
+    return subprocess.run(
+        ["git", "-C", checkout, "-c", "core.quotePath=false", "diff", "-U0",
+         "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/",
+         a, b, "--", *paths],
+        check=True, capture_output=True, text=True, errors="replace").stdout
+
+
+def to_head(diff: str, line: int):
+    """\\p line of the merge commit in the pull request's head, through
+    \\p diff (-U0, merge commit to head) of its file: shifted by the hunks
+    above it; None in one, a line the merge changed."""
+    shift = 0
+    for m in filter(None, map(HUNK.match, diff.split("\n"))):
+        a, b, d = int(m[1]), int(m[2] or 1), int(m[4] or 1)
+        if a <= line < a + b:
+            return None
+        if line >= (a + b if b else a + 1):
+            shift += d - b
+    return line + shift
+
+
+def run(dumps: str, checkout: str, summary: str):
+    fns = changed(git_diff(checkout, "HEAD^1", "HEAD", *SOURCES))
+    if not fns:
+        return
+    found = moved(dumps, sorted({f[3] for f in fns}))
+    ahead = {p: git_diff(checkout, "HEAD", "HEAD^2", f":(literal){p}")
+             for p in {f[0] for f in fns}}
+    got = []
+    for path, first, last, name in fns:
+        v = verdict(found[name])
+        span = [to_head(ahead[path], x) for x in (first, last)]
+        why = ("" if v and None not in span
+               else "not in both sides' dumps" if not found[name]
+               else "below the threshold" if not v
+               else "on lines the merge changed")
+        top = v[0] if v else max(found[name], key=lambda r: abs(r[2] - r[1]),
+                                 default=None)
+        got.append([name, path, span[0], top, why,
+                    not why and command(path, *span, name, v)])
+    ranked = sorted((g for g in got if g[5]),
+                    key=lambda g: -abs(g[3][2] - g[3][1]))
+    for sign in (1, -1):
+        for g in [g for g in ranked
+                  if (g[3][2] - g[3][1]) * sign > 0][MAX_EACH:]:
+            g[4] = f"beyond the {MAX_EACH} a step shows"
+    for g in ranked:
+        if not g[4]:
+            print(g[5])
+    if summary:
+        c = compare.cell_name
+        with open(summary, "a") as fh:
+            fh.write("### Changed functions\n\n| function | changed at | "
+                     "row that moved most | instructions per call | "
+                     "annotated |\n| --- | --- | --- | --- | --- |\n")
+            for name, path, line, top, why, _ in got:
+                fh.write(f"| {c(name)} | {c(path)}:{line or '—'} | "
+                         + (f"{c(top[0])} | {top[1]:,.0f} → {top[2]:,.0f}"
+                            if top else " | ")
+                         + f" | {why or 'yes'} |\n")
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--dumps", required=True,
+                    help="benchmark-measure's kept dumps (base/, head/)")
+    ap.add_argument("--checkout", required=True,
+                    help="the merge commit, with both parents fetched")
+    ap.add_argument("--summary", default="", help="append the table here")
+    a = ap.parse_args(argv)
+    try:
+        run(a.dumps, a.checkout, a.summary)
+    except Exception as e:  # The job must not fail on a bad input.
+        print(f"::warning title=annotations::none: {type(e).__name__}: "
+              f"{escape(str(e))}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

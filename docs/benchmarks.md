@@ -253,6 +253,50 @@ digits, spaces and `._-`, shown in a code span as every name is; every
 other name is 1-200 printable ASCII characters, at most 200 of each. A
 file that does not check out fails the step.
 
+## Annotations on the changed functions
+
+In the pull request's *Files changed*, a function it changes gets one
+annotation on its changed lines when its cost moved: a warning when it
+got dearer, a notice when cheaper. The reusable workflow's step
+"Annotate the changed functions" reads the callgrind dumps the job kept
+(`actions/benchmark-compare/annotate.py`); there is no further run and no
+need for debug info.
+
+- **What is compared.** Git's hunk header names the function each change
+  to a C or C++ source (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`,
+  `.hxx`, `.inc`) is in. In each row whose dumps have a function of that
+  name on both sides, its inclusive instructions per call of the row
+  (with what it calls), base → head. A name matches every overload, and
+  the largest counts, as for
+  [watched functions](#hot-rows-and-watched-functions).
+- **The threshold.** Of the rows that moved by at least 20 instructions
+  per call and 10% of the larger side, the one that moved most is
+  annotated; the message says how many other rows moved that far, and
+  which way. On CppInterOp, rebuild noise moved 2 of 742 (row, function)
+  points of functions a pull request did not change that far.
+- **The limits.** GitHub shows 10 warnings of a step (and, in practice,
+  10 notices): the 10 of each that moved most are annotated. The step
+  summary's table lists every function git names, the row that moved
+  most and why it is not annotated. annotate.py finds no function name
+  for a change in a new file or in an operator, or in a file whose name
+  git quotes (one with `"` or `\`): these are in neither. For a change in
+  a class body, git gives the class's line, which names no function, or
+  a function above it, which is then compared in its place. The lines
+  are the pull request's head's; one the merge with the base changed is
+  not annotated.
+- **What it cannot tell.** It names the function, not the edit: of
+  several hunks in one function it cannot tell which moved the cost, and
+  the annotation spans them all. A function inlined into every caller has
+  no cost of its own ("not in both sides' dumps"); a new function has no
+  base. Code no row runs costs nothing on either side: an error path
+  without its `E` row, or a trace path that is off; no annotation there
+  means not measured, not unchanged. The name is git's guess, from the
+  line above the hunk, so a hunk that edits a function's first line is
+  given the function before; and a function of the same name elsewhere
+  (another class's) matches too.
+
+Annotations never fail the job: what goes wrong is a warning.
+
 ## Run records
 
 `actions/benchmark-lib/run-record-v1.schema.json`, checked by
