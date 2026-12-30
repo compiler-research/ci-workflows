@@ -411,12 +411,12 @@ def accepted_rows(repo: str, token: str, pr: int) -> dict:
 CG_NAME = re.compile(r"^\((\d+)\)(?: (.*))?$")
 
 
-def costs(path: Path) -> tuple:
+def costs(path: Path, calls=None) -> tuple:
     """((object, function) -> self Ir, -> inclusive Ir, ops) of a kept
     dump. A cost line's first event is its function's own, or, after a
     calls= line, the call's, which only the inclusive cost adds (a call of
     the function itself excepted). Each dump in the file has its own name
-    compression."""
+    compression. A dict \\p calls gets function -> times called."""
     cost, incl, ops = defaultdict(int), defaultdict(int), 1
     names, ob, fn, npos = {"ob": {}, "fn": {}}, None, None, 1
     after_calls, callee = False, None
@@ -454,6 +454,9 @@ def costs(path: Path) -> tuple:
                     callee = v
                 elif k == "calls":
                     after_calls = True
+                    if calls is not None:
+                        calls[callee] = calls.get(callee, 0) + int(
+                            v.split()[0])
     return cost, incl, ops
 
 
