@@ -5,10 +5,11 @@ name: Benchmarks (reusable)
 # (docs/benchmarks.md). A caller names a CMake preset that configures and
 # builds one side, and the command that runs its cases; this workflow
 # checks out both sides, builds them, measures them with
-# benchmark-measure, merges and compares the records. The base's settings
-# (thresholds, renames and the watch file of hot and categorized rows) are
-# used, so that a pull request's own edit of them applies from the next
-# pull request on. The job runs the pull request's code, which could
+# benchmark-measure, merges and compares the records, and annotates the
+# changed functions whose cost moved. The base's settings (thresholds,
+# renames and the watch file of hot and categorized rows) are used, so
+# that a pull request's own edit of them applies from the next pull
+# request on. The job runs the pull request's code, which could
 # change anything the compare step reads: the gate stops an honest
 # regression, and is no security boundary (docs/benchmarks.md, what the
 # gate is).
@@ -346,3 +347,15 @@ jobs:
           skipped: ${{ steps.build.outputs.skipped }}
           thresholds: base/${{ inputs.thresholds }}
           renames: base/${{ inputs.renames }}
+      # The changed functions whose cost moved, annotated on the pull
+      # request's diff (docs/benchmarks.md, annotations): in a step of
+      # their own, as GitHub shows 10 warnings of a step (and, in practice,
+      # 10 notices). Information only: it never fails the job.
+      - name: Annotate the changed functions
+        if: ${{ !cancelled() && steps.ir.outputs.dumps != '' && steps.build.outputs.base != '' }}
+        continue-on-error: true
+        env:
+          DUMPS: ${{ steps.ir.outputs.dumps }}
+        run: |
+          python3 .ci-workflows/actions/benchmark-compare/annotate.py \
+            --dumps "$DUMPS" --checkout head --summary "$GITHUB_STEP_SUMMARY"

@@ -101,9 +101,10 @@ def inert(text: str) -> str:
     return text + "…" * cut
 
 
-def escape(text: str) -> str:
-    """text as a workflow command's message."""
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+def escape(text: str, prop: bool = False) -> str:
+    """text as a workflow command's message, or with prop, a property."""
+    text = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    return text.replace(":", "%3A").replace(",", "%2C") if prop else text
 
 
 class GitHub:

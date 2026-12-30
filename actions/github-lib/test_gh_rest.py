@@ -58,6 +58,13 @@ PIECES = ["123456789012", "deadbeefcafe", "@evil", "`", "``", "'", "'x'",
           "-->", "e5346dbacfc5", "@", "#", "https://", "a", "b"]
 
 
+class TestEscape(unittest.TestCase):
+    def test_message_and_property(self):
+        s = "a%b\r\n::c,d"
+        self.assertEqual(gh_rest.escape(s), "a%25b%0D%0A::c,d")
+        self.assertEqual(gh_rest.escape(s, True), "a%25b%0D%0A%3A%3Ac%2Cd")
+
+
 class TestInert(unittest.TestCase):
     def assertInert(self, text):
         got = gh_rest.inert(text)
