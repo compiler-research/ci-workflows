@@ -536,6 +536,10 @@ jobs:
         shell: bash
         working-directory: recipes/llvm-release
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      - name: recipes/llvm-release-noasserts unit tests
+        shell: bash
+        working-directory: recipes/llvm-release-noasserts
+        run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
       - name: recipes/biodynamo unit tests
         shell: bash
         working-directory: recipes/biodynamo

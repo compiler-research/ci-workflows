@@ -133,6 +133,7 @@ FLAVOR_TO_RECIPE: Dict[str, Optional[str]] = {
     "msan":   "llvm-msan",
     "cling":  "llvm-root",
     "debug":  "llvm-debug",
+    "noasserts": "llvm-release-noasserts",
     "system": None,
 }
 
@@ -211,7 +212,8 @@ def scan_cwd() -> List[RowCells]:
 #: Recipes a row layers on top of its toolchain, never one on their own.
 ADDON_RECIPES = {"cuda-headers"}
 #: Toolchains that are a variant of a plain one.
-VARIANT_RECIPES = {"llvm-asan", "llvm-msan", "llvm-debug"}
+VARIANT_RECIPES = {"llvm-asan", "llvm-msan", "llvm-debug",
+                   "llvm-release-noasserts"}
 
 
 def plainest_first(coord: Coord, nrows: int) -> Tuple[int, int, int]:

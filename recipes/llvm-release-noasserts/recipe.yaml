@@ -1,0 +1,26 @@
+recipe: llvm-release-noasserts
+description: |
+  llvm-release built with LLVM_ENABLE_ASSERTIONS=OFF, which also turns
+  LLVM's ABI-breaking checks off: the build users of a released LLVM
+  get. For measuring rather than testing: an assertion costs
+  instructions that release builds do not run, so a benchmark on an
+  assertions LLVM reports costs nobody pays, and hides some that they
+  do. Tests keep the assertions of the llvm-release cells.
+
+  build.py runs recipes/llvm-release/build.py with that one flag
+  changed, and fails if the install still has assertions on. The
+  projects, OOP-JIT runtime and lit utilities are llvm-release's. The
+  commit is not: like the llvm-release cells, this one holds the
+  release/{version}.x HEAD of the day it was published (its manifest
+  names it).
+
+# The recipe whose build this one runs. compute_key.py folds that
+# recipe's key for the same version, os and arch into this one's, so an
+# edit of llvm-release's build republishes this cell too.
+extends:
+  recipe: llvm-release
+
+# As llvm-release's: build_manifest.py reads it from this file.
+source:
+  repo: https://github.com/llvm/llvm-project
+  branch_template: release/{version}.x
