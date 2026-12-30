@@ -106,12 +106,19 @@ on:
         description: >-
           With an LLVM major, setup-llvm provisions it before the builds
           (LLVM_DIR, Clang_DIR); empty: none.
+      runs-on:
+        type: string
+        default: ''
+        description: >-
+          The runner's labels as JSON, a list such as '["self-hosted","bench"]'
+          or one quoted label; empty: GitHub's ubuntu-24.04
+          (docs/benchmarks.md, where it runs).
       env-label:
         type: string
         default: ''
         description: >-
-          The run records' environment label; empty: the variable
-          BENCHMARKS_ENV_LABEL, else gh-ubuntu-24.04-x86_64-r1.
+          The run records' environment label, set with runs-on; empty:
+          gh-ubuntu-24.04-x86_64-r1.
       timeout-minutes:
         type: number
         default: 120
@@ -123,14 +130,13 @@ jobs:
   benchmarks:
     name: benchmarks
     if: vars.BENCHMARKS_DISABLED != '1'
-    # The variable BENCHMARKS_RUNS_ON, a JSON string or list of labels,
-    # picks a self-hosted runner, which must be Ubuntu 24.04 x86_64 like
-    # the hosted one; unset, it is GitHub's (docs/benchmarks.md, where it
-    # runs).
-    runs-on: ${{ fromJSON(vars.BENCHMARKS_RUNS_ON || '"ubuntu-24.04"') }}
+    # A self-hosted runner must be Ubuntu 24.04 x86_64 like the hosted
+    # one. Inputs, not variables: a pull request from a fork gets no
+    # configuration variables (the job's if: has the same limit).
+    runs-on: ${{ inputs.runs-on && fromJSON(inputs.runs-on) || 'ubuntu-24.04' }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     env:
-      BENCH_ENV_LABEL: ${{ inputs.env-label || vars.BENCHMARKS_ENV_LABEL || 'gh-ubuntu-24.04-x86_64-r1' }}
+      BENCH_ENV_LABEL: ${{ inputs.env-label || 'gh-ubuntu-24.04-x86_64-r1' }}
     permissions:
       contents: read
       pull-requests: read    # the rows the CI users accepted (/ci perf)
