@@ -3,16 +3,18 @@
 Three composite actions measure a pull request's base and head in one job
 and report the difference as the Perf line of the pull request's status
 comment ([ci-status](ci-status.md)), with no service and no credential
-beyond the caller's `GITHUB_TOKEN`. The design is the run-record schema v1
-RFC; this page is its user's guide.
+beyond the caller's `GITHUB_TOKEN`; a fourth stores a nightly's
+records. The design is the run-record schema v1 RFC; this page is its
+user's guide.
 
 | action | what it does | permissions |
 | --- | --- | --- |
 | `benchmark-measure` | runs a command K times under one counter, base and head interleaved, and writes run records | `contents: read` |
 | `benchmark-collect` | merges the run records of one commit into one | none |
 | `benchmark-compare` | compares the two records row by row; writes the `benchmark-report` artifact and the step summary | `contents: read`, `pull-requests: read` |
+| `benchmark-publish` | appends a [nightly](#nightly)'s records to the `benchmark-results` branch | `contents: write` |
 
-All three use Python's standard library only; `benchmark-measure` also
+All four use Python's standard library only; `benchmark-measure` also
 builds `bench_region.c` with the system's `cc`.
 
 ## The reusable workflow
@@ -249,7 +251,8 @@ name `llvm-recipe` (setup-llvm's cell key), `cxx` (`$CXX --version`, or
 segment of the history, which is how an LLVM upgrade shows. A nightly
 times every case, 5 runs a side interleaved, instead of the hot cases
 alone; it compares and annotates nothing, and uploads the two records
-as the `benchmark-records` artifact (7 days).
+as the `benchmark-records` artifact (7 days), which the caller's
+`publish` job stores.
 
 On the Dell, the job gate writes `GATE_EXCLUSIVE=1` to
 `/tmp/job-gate.state` when a benchmark job has the machine to itself,
@@ -269,12 +272,66 @@ jobs:
     with:
       mode: nightly
       # the pull request job's other inputs, unchanged
+  publish:
+    needs: benchmarks
+    runs-on: ubuntu-24.04
+    permissions: {contents: write}
+    concurrency: {group: benchmark-results, cancel-in-progress: false}
+    steps:
+      - uses: actions/download-artifact@v8
+        with: {name: benchmark-records, path: records}
+      - uses: compiler-research/ci-workflows/actions/benchmark-publish@main
+        with: {records: records, env-label: dell-bench-u24.04-r1}
 ```
 
 The two sides must be the pull request job's: the same `runs-on`,
 `env-label`, `llvm-version` and preset, or the nightly measures a
 different machine or toolchain than the pull requests it is read
 against.
+
+**Publishing.** The `publish` job is the caller's, not the reusable
+workflow's: a called workflow's jobs get no more than its caller grants,
+so a write job in `benchmarks.yml` would need every pull request's call
+to grant `contents: write`. It runs on a hosted runner, is the only job
+with `contents: write`, and runs no consumer code. `benchmark-publish`
+writes only on `schedule`, or on `workflow_dispatch` of the default
+branch. It takes the artifact's `head.json` and `base.json`, regular
+files and nothing else, checks both (schema 1, the run's commit and
+`env-label`, at most 4 MiB and 5000 results each) and writes neither if
+one is wrong. A record of no results, a side that did not build, is
+left out; a later run of that day can add it. Each record goes to
+`records/<env>/<YYYY-MM-DD>-<commit>[-<role>].json` on the
+`benchmark-results` branch (the day of the run's first record), the
+run's records in one commit by `github-actions[bot]`. The branch is
+append-only: a file that is there is never changed, so publishing a run
+again changes nothing, and a second run on the same day and commit
+keeps the first's records, with a warning. Two writers are serialised
+by the push: a push rejected for another writer's fetches the branch
+again and retries, at most 5 times, never forced; any other refusal
+fails the job, as does the fifth. Records are kept for good; a night of
+CppInterOp is two records of about 170 kB, some 13 kB each in git.
+
+**Before the first night**, a maintainer of the repository:
+
+1. creates the branch, empty, from a clone:
+
+   ```sh
+   git switch --orphan benchmark-results
+   git commit --allow-empty -m 'Start the benchmark results.'
+   git push origin benchmark-results
+   ```
+
+   Until it exists, `publish` writes nothing and says so: the branch is
+   the switch.
+2. protects it with a ruleset (Settings, Rules, Rulesets, New branch
+   ruleset): target `benchmark-results`, enforcement Active, with
+   "Restrict deletions" and "Block force pushes". Leave "Restrict
+   updates" off, or the workflow's token cannot append. Anyone with
+   write access can still push a record; every reader checks the
+   records it reads.
+3. adds the caller workflow (above) on the default branch and runs it
+   once by hand (Actions, the workflow, Run workflow) to see a night
+   through before the schedule does.
 
 ## Hot rows and watched functions
 
