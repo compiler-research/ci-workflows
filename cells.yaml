@@ -137,6 +137,10 @@ cells:
   - { recipe: llvm-release, version: '23',         os: ubuntu-24.04-arm, arch: arm64  }
   - { recipe: llvm-release, version: '23',         os: macos-26,         arch: arm64  }
   - { recipe: llvm-release, version: '23',         os: windows-2025,     arch: x86_64 }
+  # llvm-release-noasserts: llvm-release's recipe with assertions off, for
+  # the benchmarks job (docs/benchmarks.md), which runs on Ubuntu 24.04
+  # x86_64 only. setup-llvm's flavor 'noasserts'.
+  - { recipe: llvm-release-noasserts, version: '23', os: ubuntu-24.04, arch: x86_64 }
   # llvm-root: `version` doubles as a flavor selector and substitutes
   # into recipes/llvm-root/recipe.yaml's branch_template. Two flavors
   # track root-project/llvm-project's paired branches:

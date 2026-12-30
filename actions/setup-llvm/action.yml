@@ -30,6 +30,11 @@ description: |
               install. For downstream debug_build rows that want an
               unoptimised, debuggable assertions LLVM.
 
+    'noasserts'
+              Recipe `llvm-release-noasserts`: llvm-release with
+              assertions off, for measuring. LLVM 23 on ubuntu-24.04
+              x86_64 only.
+
   All paths land at $GITHUB_WORKSPACE/install. The `source`
   output reports which path won; `prefix`, `llvm-dir`, `clang-dir`
   outputs name the install layout. LLVM_DIR and Clang_DIR are also
@@ -71,7 +76,8 @@ inputs:
       Selects the LLVM source. One of: '' (llvm-release recipe),
       'system' (package manager), 'asan' (llvm-asan recipe), 'msan'
       (llvm-msan recipe, Linux x86_64 only), 'cling' (llvm-root
-      recipe + cling-on-top), 'debug' (llvm-debug recipe, Debug + asserts).
+      recipe + cling-on-top), 'debug' (llvm-debug recipe, Debug + asserts),
+      'noasserts' (llvm-release-noasserts recipe, assertions off).
   flavor-version:
     required: false
     default: ''
@@ -196,6 +202,7 @@ runs:
             ;;
           cling)   recipe=llvm-root    ;;
           debug)   recipe=llvm-debug   ;;
+          noasserts) recipe=llvm-release-noasserts ;;
           system)
             recipe=''
             # Windows: chocolatey doesn't carry pinned LLVM majors with
@@ -206,7 +213,7 @@ runs:
               exit 1
             fi
             ;;
-          *) echo "::error::unknown flavor '${FLAVOR}' (expected: '', 'system', 'asan', 'msan', 'cling', 'debug')" >&2
+          *) echo "::error::unknown flavor '${FLAVOR}' (expected: '', 'system', 'asan', 'msan', 'cling', 'debug', 'noasserts')" >&2
              exit 1 ;;
         esac
         # Derive arch from the os slug when the consumer didn't pass
