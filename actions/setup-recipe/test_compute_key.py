@@ -237,6 +237,59 @@ class BashParityTests(unittest.TestCase):
             self.assertEqual(py_key, sh_key)
 
 
+class ExtendsTests(unittest.TestCase):
+    """A variant that runs another recipe's build is keyed on that one too.
+
+    Its own build.py only sets an option, so without the fold an edit of
+    the build it runs would leave its key, and its stale artifact, alone.
+    """
+
+    def _tree(self, d: Path) -> Path:
+        recipes = d / "recipes"
+        _make_recipe(recipes, "base")
+        _make_recipe(recipes, "variant",
+                     yaml="recipe: variant\nextends:\n  recipe: base\n")
+        (d / "lib").mkdir()
+        return recipes
+
+    def _key(self, recipes: Path, d: Path, recipe: str) -> str:
+        return compute_key.compute_key(
+            recipe, "23", "ubuntu-24.04", "x86_64",
+            recipe_root=str(recipes), lib_root=str(d / "lib"))
+
+    def test_base_edit_moves_the_variant_key(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            recipes = self._tree(d)
+            before = self._key(recipes, d, "variant")
+            (recipes / "base" / "build.sh").write_text(
+                "#!/usr/bin/env bash\nexit 1\n")
+            self.assertNotEqual(before, self._key(recipes, d, "variant"))
+
+    def test_cycle_is_reported_not_recursed(self):
+        with tempfile.TemporaryDirectory() as raw:
+            d = Path(raw)
+            recipes = d / "recipes"
+            _make_recipe(recipes, "a", yaml="extends:\n  recipe: b\n")
+            _make_recipe(recipes, "b", yaml="extends:\n  recipe: a\n")
+            (d / "lib").mkdir()
+            with self.assertRaises(ValueError) as cm:
+                self._key(recipes, d, "a")
+            self.assertIn("extends cycle", str(cm.exception))
+
+    def test_misshapen_block_is_an_error(self):
+        """An inline value or an empty recipe would key the variant as if
+        it extended nothing."""
+        for yaml in ("extends: base\n", "extends:\n  recipe:\n"):
+            with self.subTest(yaml=yaml), \
+                    tempfile.TemporaryDirectory() as raw:
+                d = Path(raw)
+                recipes = self._tree(d)
+                (recipes / "variant" / "recipe.yaml").write_text(yaml)
+                with self.assertRaises(ValueError):
+                    self._key(recipes, d, "variant")
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -22,6 +22,9 @@ Hash inputs that *should* invalidate when changed:
   - the key of the cell named by `bootstrap:`, for a recipe built on top
     of another. An artifact linked against a different bootstrap clang is
     a different artifact, and nothing in this recipe's own files says so.
+  - the key of the same cell of the recipe named by `extends:`, for a
+    recipe whose build.py runs that recipe's build with an option. Its
+    artifact changes with that recipe's files, which are not its own.
   - the literal version/os/arch tuple
 
 What we deliberately do NOT include:
@@ -136,6 +139,21 @@ def compute_key(recipe: str, version: str, os_: str, arch: str,
                 + f" -> {cell[0]}/{cell[1]}")
         parts.append("BOOTSTRAP=" + compute_key(
             cell[0], cell[1], os_, arch, recipe_root, lib_root, chain) + "\n")
+
+    # A variant runs the build of the recipe it extends: key it on that
+    # recipe's cell of the same version, os and arch, as a bootstrap is.
+    # A recipe without the block hashes exactly what it did before.
+    base = bootstrap_block.extended_recipe(recipe_dir)
+    if base is not None:
+        here = (recipe, version, os_, arch)
+        chain = _chain + (here,)
+        if (base, version, os_, arch) in chain:
+            raise ValueError(
+                "compute_key: extends cycle: "
+                + " -> ".join(f"{r}/{v}" for r, v, _o, _a in chain)
+                + f" -> {base}/{version}")
+        parts.append("EXTENDS=" + compute_key(
+            base, version, os_, arch, recipe_root, lib_root, chain) + "\n")
 
     parts.append(f"V={version} OS={os_} ARCH={arch}\n")
 
