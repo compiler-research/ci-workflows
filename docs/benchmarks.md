@@ -1,0 +1,375 @@
+# Benchmarks: measure, collect, compare
+
+Three composite actions measure a pull request's base and head in one job
+and report the difference as the Perf line of the pull request's status
+comment ([ci-status](ci-status.md)), with no service and no credential
+beyond the caller's `GITHUB_TOKEN`. The design is the run-record schema v1
+RFC; this page is its user's guide.
+
+| action | what it does | permissions |
+| --- | --- | --- |
+| `benchmark-measure` | runs a command K times under one counter, base and head interleaved, and writes run records | `contents: read` |
+| `benchmark-collect` | merges the run records of one commit into one | none |
+| `benchmark-compare` | compares the two records row by row; writes the `benchmark-report` artifact and the step summary | `contents: read`, `pull-requests: read` |
+
+All three use Python's standard library only; `benchmark-measure` also
+builds `bench_region.c` with the system's `cc`.
+
+## The reusable workflow
+
+`.github/workflows/benchmarks.yml` is the whole job: a caller names a
+CMake preset that configures and builds one side, and the command that
+runs its cases.
+
+```yaml
+benchmarks:
+  if: github.event_name == 'pull_request'
+  uses: compiler-research/ci-workflows/.github/workflows/benchmarks.yml@main
+  permissions: {contents: read, pull-requests: read}
+  with:
+    llvm-version: '23'                        # setup-llvm, optional
+    cmake-preset: benchmarks                  # configure and build preset
+    bench-command: build/bin/CppInterOpTests --bench   # the measured regions
+    startup-args: --startup                   # optional: the start-up process
+    hot-args: --hot=50                        # optional: the hot cases' time
+    watch-file: build/bench-watch.json        # optional, the base's is used
+    text-of: build/lib/libCppInterOp.so       # optional: a .text row
+    check-mode-file: build/include/CppInterOp/Config.h   # optional
+    check-mode-macro: CPPINTEROP_ENABLE_ABI_BREAKING_CHECKS
+```
+
+It checks out the merge commit and the base it was made on (the merge
+commit's first parent), builds both (`cmake --preset` and `cmake
+--build --preset` in each checkout, with ccache as the compiler
+launcher; the preset reads setup-llvm's `LLVM_DIR` and `Clang_DIR` from
+the environment), measures them (callgrind, allocations, the start-up's
+and the hot cases' time), merges the records
+and compares them with the base's `thresholds`, `renames` and watch file
+(by default `.github/benchmarks/thresholds.json` and `renames.json`), so
+that a pull request's edit of them applies from the next one on ([what
+the gate is](#what-the-gate-is)). A head that does not build, or whose
+step records nothing, fails the job, with the last lines of the run's
+stderr in the log: a benchmark that crashes is not a clean comparison. A
+base without the preset (the pull request that adds it), or that does
+not build, is not the pull request's doing: the head runs alone, and
+the Perf line says "not measured" and why; so does a base that runs
+and records nothing in every step. A base step that records nothing (a
+crash under valgrind only, say) gives a warning; a metric the base
+recorded none of is "not measured (the base recorded none)", and the
+rows of a metric it recorded in another step are n/c. With
+`check-mode-file`, a side whose header defines `check-mode-macro` to 1
+has its checks on; when base and head differ, their costs are not
+comparable, nothing is measured, and the Perf line says "not measured:
+the check mode differs between base and head". The actions come from the
+commit of ci-workflows that the caller's `uses:` names
+(`job.workflow_sha`), as ci-status's do. The job needs a `pull_request`
+event and fails on any other; it takes two builds and a callgrind run of
+every case, so the caller's workflow should cancel a superseded push
+(`concurrency` with `cancel-in-progress`).
+
+A caller that requires [`actions/all-passed`](../actions/all-passed)
+lists the job under its `ignore:` (e.g. `ignore: benchmarks / *`):
+all-passed fails on a job it does not wait for that is still running or
+failed, and a report-only benchmarks job must not block a merge. A
+repository that gates (`gate` in thresholds.json) wants the opposite:
+it puts the job in all-passed's `needs` instead, or requires the
+`benchmarks / benchmarks` check in its branch protection, or the gate
+never blocks a merge.
+
+## Reading the Perf line
+
+```
+- **Perf:** 🔴 1 · 🟢 367 · ⚪ 1 — instructions per call, head-to-head vs `688cff6` on `gh-ubuntu-24.04-x86_64-r1`; worst ` GetFunctionAddress_str ` +3.6% · ` start-up `: RSS 182.1 ± 0.3 → 182.4 ± 0.2 MiB (+0.2%, ≤ 2%) · time 413.3 ± 15.3 → 418.0 ± 12.9 ms (+1.1%, ≤ 10%) · rebuild noise not measured yet · accept: ` /ci perf accept GetFunctionAddress_str ` or `/ci perf accept all` · [run](…) · [?](…)
+  <details><summary>Where it moved</summary>
+  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): this patch's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
+  </details>
+  <details><summary>Watched functions</summary>
+  - 🔴 ` Cpp::GetFunctionAddress ` in ` GetFunctionAddress_str `: 3,410 → 3,528 inclusive (+3.5%), 412 → 530 self instructions per call
+  </details>
+```
+
+Each row is one benchmark (a name) and one metric, base against head,
+both built and run in the same job.
+
+- **instructions per call** are counted by Valgrind's callgrind: exact and
+  repeatable, not a timing. They are the gating metric: a path that runs
+  more instructions is slower on every machine, and the count does not
+  depend on how busy the runner was.
+  **allocations per call** count `malloc` and friends inside the region;
+  **retained bytes per call** are what a call keeps allocated: the live
+  bytes at the region's end minus at its start, from the same counter;
+  **.text size** is the library's code size.
+- **Categories**, after "instructions per call" in parentheses
+  ("`reflection` ⚪ 219 · `lookup` ⚪ 26 · `AST mutation` 🔴 1 ⚪ 50 ·
+  `generation` ⚪ 72"), count the rows of each category the repository
+  gives its cases (`categories` in bench-watch.json), as the line counts
+  them: new and accepted 🔴 apart, and n/c; each category can have its
+  own thresholds. CppInterOp's are the classes of its API, by
+  the rule of its error model (a function that mixes them is classified
+  by its worst case):
+  - **reflection**: questions about what exists (predicates, getters,
+    list lookups); bare metal: 1% and any further allocation is 🔴.
+  - **lookup**: reflection lookups by name that can miss; as reflection.
+  - **AST mutation**: reflection that changes the AST (completes a class,
+    instantiates, declares implicit members, forces a definition); 2%.
+  - **generation**: compiles, instantiates, JITs, links, loads,
+    constructs, destroys, calls or evaluates, and the interpreter's
+    lifetime, paths and streams; long operations: 2%.
+- 🔴 the row got worse beyond its threshold: more than 2% more
+  instructions (and every head run above every base run), more than half
+  an allocation per call more, or more than 4096 B more `.text`. Look at
+  "Where it moved", fix it, or, if it is the price of the change, accept
+  it. A row of a gating metric that the base has and the head does not
+  ("not in the head") is 🔴 too: a case that stops being measured must
+  not pass the gate; accept it if the case went on purpose.
+- 🟢 better beyond the same threshold. ⚪ neither. **n/c** not
+  comparable: the row is missing on one side, or a side measured 0.
+- **accepted**: a 🔴 row the repository's CI users accepted with
+  `/ci perf accept` ([bot commands](bot-commands.md)); it is counted
+  apart ("🔴 0 new · 5 accepted") and does not fail the check while it
+  rises no further than it had when it was accepted plus one threshold
+  (2% more instructions, half an allocation per call, 4096 B); beyond
+  that it is new again. The line suggests the command for the worst new
+  row, ready to copy.
+- **not measured**: the line says why: the check mode differs between
+  base and head (nothing is measured), the base has no benchmarks (the
+  pull request adds them), or the base did not build or recorded
+  nothing. There are no rows then. **… not measured (the base recorded
+  none)** names the metrics that the head recorded and the base did not
+  (a callgrind or alloc step that crashed on the base only): they have
+  no rows, and a warning in the log says so; their gate does not judge
+  the pull request. The two time steps share their metrics: one of them
+  that crashed on the base only leaves its rows n/c.
+- **Where it moved**, folded under the line, for 🔴 rows: the
+  change in instructions per call by where they ran. **this patch's
+  code** is the project's own library (functions outside clang and LLVM
+  in it); **clang/LLVM** is clang and LLVM code linked into it;
+  **libstdc++**, **libc** (with the dynamic loader) and **other** are
+  the rest. Then the two functions that changed most. "Not this patch's
+  code" says the project's own code did not grow: the cost moved into
+  clang, LLVM or the C library, which a rebuild or a different inlining
+  can do.
+- **Watched functions**, folded under the line whenever the repository
+  watches some ([hot rows](#hot-rows-and-watched-functions)): each
+  watched function in each hot case, base → head, its inclusive
+  instructions per call (with what it calls) and its self ones (its own
+  code). 🔴 beyond the case's instructions threshold: the hot one, 1%, or
+  its category's where that is stricter; "watched functions 🔴 1" on the
+  line counts them. "Not in the head's dump" means the compiler inlined
+  it, or the case no longer calls it. 🔥 marks a hot row in the summary.
+- **time** and **RSS** are shown as mean ± standard deviation over the K
+  runs of each side, base → head. They are never 🔴 and never fail the
+  check: on a shared runner they move with the machine. A ⚠ marks a
+  move beyond the threshold, 10% for time and 2% for peak RSS
+  (`thresholds.json`), when also the two sides' runs do not overlap
+  (every head run above, or below, every base run); "runs overlap" says
+  that a large move of the mean was within the runs' own spread. "time ⚠
+  3 moved > 10%" counts the benchmarks' rows; the process lines (` start-up
+  `) give the whole process's peak RSS and wall time. ⚠ is worth a look
+  when it repeats on a re-run; it is never a verdict.
+- **rebuild noise not measured yet**: there is no nightly yet, so every
+  row is judged by the plain rule, more than 2% ([rebuild
+  noise](#rebuild-noise)).
+- **[run]** links the run, whose compare job's summary has every row.
+
+To look at one row in depth (cache misses included), run the harness on
+it under `valgrind --tool=callgrind --cache-sim=yes` locally; cache
+behaviour is not part of the Perf line.
+
+## Rebuild noise
+
+The same source of main, built twice, moves some rows: two builds in two
+build directories differ by up to 20% instructions on single rows (code
+layout, hash-table probes, the loader's path), which no repetition
+removes. On compiler-research/CppInterOp#1251, `GetDeallocationIndexes`
++2.7% was such a row: rebuilding main moves it ±6.3%.
+
+A row's rebuild noise will be the largest difference between two builds
+of one commit over the last nights, from a nightly that builds main a
+second time and merges its records with `benchmark-collect`'s
+`provenance: '{"role": "rebuild"}'` (the schema has the role already).
+The nightly, and the reading of its records in `benchmark-compare`, come
+together in a later change. Until then every row is judged by the plain
+rule, more than 2%, and the Perf line says "rebuild noise not measured
+yet", without a warning: a red row can be such a row, which "Where it
+moved" may show ("not this patch's code").
+
+## Hot rows and watched functions
+
+A repository names its hot paths in `bench-watch.json`, which
+`benchmark-compare` takes as its `watch` input (the base's, as for the
+thresholds). Its cases are **hot rows** (🔥 in the summary), judged
+stricter, and its functions are **watched**:
+
+| metric | other rows | hot rows |
+| --- | --- | --- |
+| instructions per call | 🔴 beyond 2% | 🔴 beyond 1% |
+| allocations per call | 🔴 above +0.5 | 🔴 at any increase |
+| retained bytes per call | shown | ⚠ at any increase |
+| time per call (when measured) | ⚠ beyond 10% | ⚠ beyond 5% |
+
+As everywhere, the two sides' samples must not overlap, and only
+instructions and allocations can gate. A repository that measures time
+per call only for its hot cases (a `time` step with a command that runs
+them alone) gets the time rows of those.
+
+For each watched function and each case of its entry, `benchmark-compare`
+reads from the kept callgrind dumps (`dumps`, no extra run) the
+function's **self** instructions per call (its own) and its
+**inclusive** ones (with what it calls). A name without parameters,
+`Cpp::GetFunctionAddress`, matches every overload: self adds them up,
+inclusive is the largest (the outermost, where one overload calls
+another). A function that the compiler inlined has no entry of its own:
+the line says "not in the head's dump" and the step warns; watch its
+caller, or a helper that is not inlined. A case whose dump was not kept
+is "not measured"; without the dumps (no callgrind run), there is no
+Watched functions block. Allocations are not attributed to watched
+functions: that would need the call stack of every allocation; a hot
+case's own rows count them.
+
+`bench-watch.json`, version 1, is the contract between a repository and
+these actions; CppInterOp writes it from its `.td`
+(`CppInterOpTests --bench --list-watch`; how its regions are added,
+renamed and marked hot:
+[benchmarks/README.md](https://github.com/compiler-research/CppInterOp/blob/main/benchmarks/README.md)),
+other repositories by hand:
+
+```json
+{"version": 1,
+ "watch": [{"id": "GetFunctionAddress_str",
+            "symbols": ["Cpp::GetFunctionAddress"],
+            "cases": ["GetFunctionAddress_str",
+                      "E GetFunctionAddress_str(miss)"]}]}
+```
+
+`id` names the entry; `symbols` are functions as callgrind demangles
+them, with or without parameters; `cases` are row names, each a hot row.
+An optional `categories` maps up to 8 category names to their rows, each
+row in at most one: `{"reflection": ["GetNamed", ...], ...}`; the Perf
+line counts them in that order, and thresholds.json's `category` gives
+each its thresholds; a category's `real_time` there is what its rows'
+time lines say they are held to. A category's name is 1-40 letters,
+digits, spaces and `._-`, shown in a code span as every name is; every
+other name is 1-200 printable ASCII characters, at most 200 of each. A
+file that does not check out fails the step.
+
+## Run records
+
+`actions/benchmark-lib/run-record-v1.schema.json`, checked by
+`actions/benchmark-lib/bench_record.py`:
+
+```json
+{"schema": 1, "commit": "<40-hex>", "date": "2026-12-28T10:06Z",
+ "env": "z840-x86_64-u2404-r1",
+ "provenance": {"cpu": "Intel Xeon E5-2690 v4", "cxx": "gcc 13.3.0",
+                "llvm-recipe": "llvm23rel"},
+ "load": [53.6, 53.5, 44.8],
+ "results": [{"name": "GetNamed", "metric": "ir", "samples": [1261.2]},
+             {"name": "libCppInterOp.so", "metric": "text_size", "value": 91486957}]}
+```
+
+- `metric` is one of `ir` (callgrind's instructions), `allocs`,
+  `text_size` (these can gate), `real_time`, `alloc_bytes`, `peak_rss`,
+  `retained_bytes` (never); and the RFC's `instructions` (a hardware
+  counter's), `cpu_time` and `cycles`, which no action here produces
+  yet: the schema has them so that their producer's records stay schema
+  1, and `benchmark-compare` keeps them in its report, without a
+  verdict.
+- `samples` holds at least 3 numbers, `ir` at least 1 (callgrind gives
+  the same count on every run of one binary). `text_size` has one
+  `value`; `peak_rss` one `value` or, for its spread, samples.
+- `provenance.role` is `reference` (a reference build's series) or
+  `rebuild` (a second build of a commit, for the rebuild noise).
+- `.github/benchmarks/renames.json`, `{"old": "new"}`, one hop, joins a
+  renamed benchmark's rows.
+
+## The region API
+
+A harness marks what it measures with two functions, declared weak so an
+unpreloaded run is a plain run:
+
+```c++
+extern "C" void bench_region_begin(const char*) __attribute__((weak));
+extern "C" void bench_region_end(long ops) __attribute__((weak));
+
+if (bench_region_begin) bench_region_begin("GetNamed");
+for (long i = 0; i < n; ++i) Cpp::GetNamed("B", NS);
+if (bench_region_end) bench_region_end(n);
+```
+
+Python: `lib = ctypes.CDLL(None); lib.bench_region_begin(b"name")`.
+Regions of one name add up, also when another region came between, so a
+harness may close the region around each call and keep its set-up
+outside. The number of ops comes from `BENCH_OPS` when the harness reads
+it (counter `alloc` needs that).
+
+| counter | per op | where |
+| --- | --- | --- |
+| `callgrind` | instructions of the region's callgrind dump | any Linux with valgrind |
+| `time` | `CLOCK_MONOTONIC` ns; and per process, its peak RSS (`VmHWM`) and wall time, under its name (`process-name`, or the command's file name), also for a process that opens no region | Linux |
+| `alloc` | (count(2N) − count(N)) / N from two processes, `BENCH_OPS` N and 2N; also `alloc_bytes`, and `retained_bytes` (live bytes at the region's end minus at its start; none when a call frees more than it keeps, as a destructor's case does) | Linux (`LD_PRELOAD`) |
+
+K (`repetitions`) is at least 3, or 1 for `callgrind`. With `keep-dumps:
+'true'` (callgrind), each region's dump of the last run is kept for
+`benchmark-compare`'s `dumps` input. Peak RSS is read by the preloaded
+library at the process's exit: `getrusage` would report the high-water
+mark of the Python process that started it. A run that fails, times out
+or records no region gives no sample, and the last 20 lines of its stderr
+go to the log; a head that records nothing at all fails the step, and a
+base that does is a warning (benchmark-compare reports the metrics the
+base did not record as not measured).
+
+The preload is set in the measured process's environment only; a child
+that inherits it writes lines of another pid, which are dropped. Python
+harnesses run with `PYTHONMALLOC=malloc` for `alloc`.
+
+## Thresholds and the gate
+
+`.github/benchmarks/thresholds.json`, all optional:
+
+```json
+{"threshold": {"ir": 2, "real_time": 10, "peak_rss": 2},
+ "hot": {"ir": 1, "allocs": 0, "retained_bytes": 0, "real_time": 5},
+ "category": {"reflection": {"ir": 1, "allocs": 0}},
+ "gate": ["ir", "text_size"]}
+```
+
+`threshold` is in percent, per metric: `ir` (2), `real_time` (10),
+`peak_rss` (2). `hot` is the hot rows' (above): percent for `ir` (1) and
+`real_time` (5); allocations and retained bytes per call (0) above which
+a row is 🔴, ⚠ (allocations are 🔴 above 0.5 per call by default). A
+`category` gives a category's rows the same kinds of thresholds instead
+of the defaults; a hot row of a category takes the stricter of each.
+Only `gate` metrics (`ir`, `allocs`, `text_size`) fail the job, and only
+once a repository lists them: with none, the check is report only. Time
+and RSS cannot gate. A run record that does not load fails the job too.
+A metric the base did not record at all is not measured, so its gate
+does not judge the pull request: the Perf line says "not measured", and
+a warning names the gated metric.
+
+### What the gate is
+
+The gate stops an honest regression: a change that costs more than it
+should, which its author did not mean. It is no security boundary. The
+benchmarks job runs the pull request's code (its build and its
+binaries, before the compare step), with the caller's workflow, which is
+the pull request's own; a pull request that means to can drop the job,
+or change what the compare step reads. Reading the settings from the
+base only means that a pull request's edit of thresholds.json, renames
+or the watch file applies from the next pull request on. A gate that a
+pull request cannot change would run the compare step in a job of its
+own, which gets only the records, as an artifact, and its settings from
+a trusted checkout; no caller needs that yet.
+
+`benchmark-compare` reads the accepted rows from the pull request's status
+comment with its `token` (the job's, `pull-requests: read`); it takes
+only the comment the bot wrote, whose hidden block only the
+[bot-commands](bot-commands.md) job writes them to. If the comment cannot
+be read, no row is accepted, with a warning.
+
+## Kill switch
+
+`vars.BENCHMARKS_DISABLED == '1'`: the reusable workflow's job does
+nothing; a repository that uses the actions in a job of its own gives it
+`if: vars.BENCHMARKS_DISABLED != '1'`, and the ci-status caller leaves
+`perf` out of `show`.

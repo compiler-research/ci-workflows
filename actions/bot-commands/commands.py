@@ -18,7 +18,8 @@ line the pull request's labels give, and in the push's history every
 command and what it changed. A user who is not listed gets a confused
 reaction and nothing else, unless the comment holds /ci help alone. Of
 the comment, only the names of known verbs and options go into the
-status comment or a reply. See docs/bot-commands.md.
+status comment or a reply, and of a listed user's /ci perf, the row it
+names, in a code span. See docs/bot-commands.md.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_SERVER_URL, CI_USERS,
 CI_USERS_FILE, GITHUB_TOKEN
@@ -54,6 +55,8 @@ VERBS = {
     "help": (None, ""),
     "rerun": ({"failed", "all"}, "failed"),
     "baseline": ({"full", "skip", "auto"}, None),
+    # The rest of the line is a row's name, or all.
+    "perf": ({"accept", "unaccept"}, None),
 }
 # What anyone may ask; the rest is for the CI users, and a
 # comment with any of the rest is answered only for them.
@@ -74,10 +77,18 @@ USAGE = {
                 f"baseline to measure against (`skip`, the `{SKIP}` label), "
                 "or as usual (`auto`). A setting: it re-runs nothing, so "
                 "follow it with `/ci rerun all`.",
+    "perf": "`/ci perf accept <row>|all`, `/ci perf unaccept <row>|all`: "
+            "accept a red row of the Perf note, as the note names it "
+            "(backticks optional), or every red row of the head's note, so "
+            "that it no longer counts as new or fails the benchmarks while "
+            "it rises no further than it had, plus its threshold; unaccept "
+            "takes it back. A setting: it applies from the next benchmark "
+            "run.",
 }
 FIRST = f"CI commands, one per line of a comment, each starting `{PREFIX} `:"
 HELP = "\n".join(
-    [FIRST, ""] + [f"- {USAGE[v]}" for v in ("rerun", "baseline", "help")]
+    [FIRST, ""] + [f"- {USAGE[v]}"
+                   for v in ("rerun", "baseline", "perf", "help")]
     + ["", "All but `/ci help` are for the repository's CI users. "
        f"What was done goes into the CI status comment. "
        f"See [bot commands]({DOCS})."])
@@ -110,6 +121,11 @@ def parse(body: str) -> list:
         verb, opts = (words[1], words[2:]) if len(words) > 1 else ("help", [])
         if verb not in VERBS:
             cmd = ("", "", False)
+        elif verb == "perf":
+            # The row's name keeps its inner spaces: the rest of the line.
+            rest = line.split(None, 3)[3:]
+            ok = bool(opts) and opts[0] in VERBS[verb][0] and bool(rest)
+            cmd = (verb, f"{opts[0]} {rest[0].strip()}" if ok else "", ok)
         elif VERBS[verb][0] is None:
             cmd = (verb, opts[0] if opts and opts[0] in VERBS else "", True)
         else:
@@ -215,6 +231,71 @@ def baseline(gh, pr: int, mode: str) -> dict:
     return {}
 
 
+def row_name(text: str) -> str:
+    """A row's name as typed: a code span's content if it is one, and the
+    note's escaped angle brackets as brackets, with spaces as code() makes
+    them, so that what the note shows is what it matches."""
+    m = re.fullmatch(r"(`+)(.+)\1", text)
+    if m:
+        text = m.group(2)
+    return " ".join(text.replace("&lt;", "<").replace("&gt;", ">").split())
+
+
+def perf(data: dict, sha: str, opt: str) -> dict:
+    """Applies /ci perf \\p opt to the status comment's data: accepts the
+    red rows of a name of build \\p sha's Perf note, or of all its names,
+    each at how far it rose there, or takes acceptance back. What it did,
+    or the error. An accepted row leaves the red ones, and an unaccepted
+    one goes back to them, so that it can be accepted again at once. A
+    name accepted already is counted apart and changes nothing, so that a
+    retry of the edit does nothing more."""
+    action, row = opt.split(" ", 1)
+    state = data.get("perf", {})
+    ours = state.get("sha") == sha
+    red = state.get("red", []) if ours else []
+    taken = state.get("accepted", [])
+    among = list(dict.fromkeys(r[0] for r in (
+        red + taken if action == "accept" else taken)))
+    if action == "accept" and not (ours and among):
+        return {"error": "failed: no Perf note of "
+                         f"{status_comment.short(sha)} with a red row"}
+    if row == "all":
+        names = among
+    else:
+        names = [n for n in among if row_name(n) == row_name(row)][:1]
+        if not names:
+            return {"error": "failed: " + (
+                f"no red row of that name on {status_comment.short(sha)}"
+                if action == "accept" else "not an accepted row")}
+    rest = state.get("red", [])
+    if action == "accept":
+        # A red row accepted again is held to its rise in red: the note's,
+        # or, unaccepted since, the one it was accepted at.
+        picked = [r for r in red if r[0] in names]
+        again = {(r[0], r[1]) for r in picked}
+        got = [r for r in taken if (r[0], r[1]) not in again] + picked
+        rest = [r for r in red if r[0] not in names]
+        done = list(dict.fromkeys(r[0] for r in picked))
+    else:
+        got = [r for r in taken if r[0] not in names]
+        there = {(r[0], r[1]) for r in rest}
+        rest = rest + [r for r in taken if r[0] in names
+                       and (r[0], r[1]) not in there]
+        done = names
+    # Beyond the bound, it fails: no row is dropped.
+    if max(len(got), len(rest)) > status_comment.MAX_PERF_NAMES or \
+            status_comment.perf_chars(got) + status_comment.perf_chars(
+                rest) > status_comment.MAX_PERF_CHARS:
+        return {"error": "failed: too many rows"}
+    data["perf"] = dict(state, accepted=got, red=rest)
+    if not got:
+        del data["perf"]["accepted"]
+    out = {"rows": len(done)}
+    if len(names) > len(done):
+        out["already"] = len(names) - len(done)
+    return out
+
+
 def why(e: Exception) -> str:
     return (f"GitHub answered {e.code}" if isinstance(e, urllib.error.HTTPError)
             else "GitHub did not answer")
@@ -227,6 +308,9 @@ def execute(gh, pr: dict, cmd, before: str) -> tuple:
         if verb == "rerun":
             got = rerun(gh, pr["head"]["sha"], opt == "failed", before)
             return not got["failed"], got
+        if verb == "perf":
+            # Done on the status comment's data, in record().
+            return True, {}
         return True, baseline(gh, pr["number"], opt)
     except urllib.error.URLError as e:
         return False, {"error": f"failed: {why(e)}"}
@@ -240,11 +324,20 @@ def who(login: str) -> str:
 def told(gh, cmd, got: dict, was: dict) -> str:
     """What one command did; \\p was is the settings before."""
     verb, opt, _ = cmd
-    say = f"`/ci {verb} {opt}`"
+    # A row's name is the user's text: in a code span of its own.
+    say = code(f"/ci {verb} {opt}") if verb == "perf" else \
+        f"`/ci {verb} {opt}`"
     if "error" in got:
         return f"{say} {got['error']}"
     if verb == "baseline":
         return f"{say} set (was {was.get('baseline', 'auto')})"
+    if verb == "perf":
+        n = got.get("rows")
+        if n is None:   # Not applied: the status comment was not written.
+            return f"{say} not recorded"
+        old = got.get("already")
+        return f"{say}: {n} row{'s' * (n != 1)}" + (
+            f", {old} accepted already" if old else "")
 
     def run(rid, attempt=None):
         return (f"[{rid}]({SERVER}/{gh.repo}/actions/runs/{rid})"
@@ -268,6 +361,8 @@ def entry(gh, login: str, num: int, cid: int, cmds, results,
     if any(v == "baseline" for v, _, _ in cmds) and \
             not any(v == "rerun" for v, _, _ in cmds):
         out += f"{SEP}applies from the next run: `/ci rerun all`"
+    elif any(v == "perf" for v, _, _ in cmds):
+        out += f"{SEP}applies from the next benchmark run"
     return out + f"{SEP}[comment]({SERVER}/{gh.repo}/pull/{num}" \
         f"#issuecomment-{cid})"
 
@@ -378,13 +473,21 @@ def record(gh, status_gh, pr: dict, cid: int, login: str, cmds,
         settings = status_comment.settings_of(
             [lab["name"] for lab in
              gh.call("GET", f"issues/{num}/labels?per_page=100")])
-        status_comment.update(
-            status_gh, num,
-            lambda data: change(data, sha, cid, entry(
+
+        def apply(data):
+            # Inside the edit, as it reads the Perf note it changes: again
+            # on a retry, and on the read-back, which finds the rows done
+            # ("0 rows"); the event keeps the first answer's text.
+            for i, (c, _) in enumerate(zip(cmds, results)):
+                if c[0] == "perf":
+                    got = perf(data, sha, c[1])
+                    results[i] = ("error" not in got, got)
+            return change(data, sha, cid, entry(
                 gh, login, num, cid, cmds, results,
-                data.get("settings", {})), settings),
-            create=True, commands=True)
-        return True
+                data.get("settings", {})), settings)
+        # Not written (a block gone or of another version): nothing stored.
+        return status_comment.update(status_gh, num, apply, create=True,
+                                     commands=True)
     except Exception as e:  # noqa: BLE001 -- the reaction says it.
         print("::warning title=bot-commands::no status note "
               f"({type(e).__name__})")

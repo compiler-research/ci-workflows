@@ -13,8 +13,10 @@ from unittest import mock
 import commands as bc
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmark-lib"))
+import bench_report  # noqa: E402
 import status_comment as sc  # noqa: E402
-from gh_rest import BOT  # noqa: E402
+from gh_rest import BOT, code  # noqa: E402
 
 SHA = "a" * 40
 OLD = "b" * 40
@@ -143,6 +145,203 @@ class TestParse(unittest.TestCase):
                                   "/ci rerun faild\n/ci rerun all now\n"
                                   "/ci baseline Full"),
                          [("baseline", "", False), ("rerun", "", False)])
+
+
+    def test_perf_takes_the_rest_of_the_line(self):
+        self.assertEqual(bc.parse(
+            "/ci perf accept E BestOverloadFunctionMatch(no viable)  \n"
+            "/ci perf  unaccept  all\n/ci perf accept\n/ci perf take x"), [
+            ("perf", "accept E BestOverloadFunctionMatch(no viable)", True),
+            ("perf", "unaccept all", True), ("perf", "", False)])
+
+
+# Row names as a harness may give them: spaces, parentheses, angle
+# brackets, a backtick.
+NAMES = ["E BestOverloadFunctionMatch(no viable)", "GetNamed",
+         "std::vector<int>::push_back (x2)", "a`b <c>"]
+
+
+# The red rows of a Perf note, as ci-status stores them: GetNamed has two.
+RED = [[n, "ir", 3.0] for n in NAMES] + [["GetNamed", "allocs", 1.0]]
+
+
+def perf_comment(red=RED, accepted=(), sha=SHA):
+    d = sc.empty()
+    sc.record(d, sha, push=True)
+    d["perf"] = {"sha": sha, "red": [list(r) for r in red]}
+    if accepted:
+        d["perf"]["accepted"] = list(accepted)
+    return {"id": 5, "user": {"login": BOT}, "body": sc.render(d)}
+
+
+def copied(span: str) -> str:
+    """What one copies of a rendered code span: its text, the fence and
+    one space a side stripped, entities as GitHub leaves them."""
+    fence = span[:len(span) - len(span.lstrip("`"))]
+    return span[len(fence) + 1:-len(fence) - 1]
+
+
+class TestPerf(unittest.TestCase):
+    def test_the_suggested_command_round_trips(self):
+        for name in NAMES:
+            report = {"version": 1, "head_sha": SHA, "mode": "head-to-head",
+                      "env": "e", "base_sha": OLD,
+                      "threshold": {m: 2.0 for m in bench_report.WATCH},
+                      "rows": [{"name": name, "metric": "ir", "base": 1.0,
+                                "head": 2.0, "class": "red"}]}
+            _, text = bench_report.note(report, "u", code, commands=True)
+            # As the status comment stores and shows it.
+            shown = sc.clean(text)
+            span = shown.split("accept: ", 1)[1].split(" or `/ci perf", 1)[0]
+            cmds = bc.parse(copied(span))
+            self.assertEqual(len(cmds), 1, span)
+            data = sc.load(perf_comment()["body"])
+            got = bc.perf(data, SHA, cmds[0][1])
+            self.assertEqual((got, [r[0] for r in data["perf"]["accepted"]]),
+                             ({"rows": 1}, [name] * (1 + (name == "GetNamed"))
+                              ), span)
+            # Typed by hand, in a code span or not.
+            for typed in (name, f"`{name}`", f"`` {name} ``"):
+                data = sc.load(perf_comment()["body"])
+                bc.perf(data, SHA, bc.parse(f"/ci perf accept {typed}")
+                        [0][1])
+                self.assertEqual({r[0] for r in data["perf"]["accepted"]},
+                                 {name}, typed)
+
+    def test_all_and_unaccept(self):
+        old = ["old row", "ir", 9.0]
+        data = sc.load(perf_comment(accepted=[old])["body"])
+        # The 4 red names; the one accepted before is counted apart.
+        self.assertEqual(bc.perf(data, SHA, "accept all"),
+                         {"rows": 4, "already": 1})
+        # Each row with how far it rose: what a later push is held to.
+        self.assertEqual(data["perf"]["accepted"], [old] + RED)
+        self.assertEqual(data["perf"]["red"], [])
+        # Not red on this note: nothing to accept, nothing changes.
+        self.assertEqual(bc.perf(data, SHA, "accept old row"),
+                         {"rows": 0, "already": 1})
+        self.assertEqual(data["perf"]["accepted"], [old] + RED)
+        self.assertEqual(bc.perf(data, SHA, "unaccept GetNamed"),
+                         {"rows": 1})
+        self.assertNotIn("GetNamed", {r[0] for r in
+                                      data["perf"]["accepted"]})
+        # Red again, at once: it can be accepted again.
+        self.assertEqual(data["perf"]["red"], RED[1:2] + RED[-1:])
+        self.assertEqual(bc.perf(data, SHA, "accept GetNamed"),
+                         {"rows": 1})
+        self.assertEqual(bc.perf(data, SHA, "unaccept all"), {"rows": 5})
+        self.assertNotIn("accepted", data["perf"])
+        self.assertEqual(len(data["perf"]["red"]), len(RED) + 1)
+        self.assertTrue(sc.checked(data))
+        self.assertEqual(bc.told(None, ("perf", "accept all", ""), {
+            "rows": 0, "already": 2}, {}),
+            "` /ci perf accept all `: 0 rows, 2 accepted already")
+
+    def test_accepted_again_at_how_far_it_rose_now(self):
+        data = sc.load(perf_comment(accepted=[["GetNamed", "ir", 1.0],
+                                              ["GetNamed", "text_size",
+                                               5.0]])["body"])
+        self.assertEqual(bc.perf(data, SHA, "accept GetNamed"), {"rows": 1})
+        self.assertEqual(data["perf"]["accepted"], [
+            ["GetNamed", "text_size", 5.0], ["GetNamed", "ir", 3.0],
+            ["GetNamed", "allocs", 1.0]])
+        # Unaccepted while red at 3%: the red row as the note has it, once.
+        data = sc.load(perf_comment(accepted=[["GetNamed", "ir", 1.0]])
+                       ["body"])
+        self.assertEqual(bc.perf(data, SHA, "unaccept GetNamed"),
+                         {"rows": 1})
+        self.assertEqual(data["perf"]["red"], RED)
+
+    def test_the_lists_stay_bounded(self):
+        # The accepted row leaves the red ones: 200 rows of 25-character
+        # names, more than half the room each, can all be accepted.
+        red = [["n%03d" % i + "x" * 21, "ir", 131.52] for i in range(200)]
+        self.assertGreater(sc.perf_chars(red), sc.MAX_PERF_CHARS // 2)
+        data = sc.load(perf_comment(red=red)["body"])
+        self.assertEqual(bc.perf(data, SHA, "accept all"), {"rows": 200})
+        self.assertEqual(data["perf"], {"sha": SHA, "red": [],
+                                        "accepted": red})
+        self.assertTrue(sc.checked(data))
+        # Again, as a retry of the edit does: no change.
+        self.assertEqual(bc.perf(data, SHA, "accept all"),
+                         {"rows": 0, "already": 200})
+        self.assertEqual(data["perf"]["accepted"], red)
+        # Unaccepted beside 199 red rows, it goes back; beside 200, it
+        # fails, and no row is dropped.
+        small = [["m%03d" % i, "ir", 1.0] for i in range(50)]
+        data = sc.load(perf_comment(red=red[:149] + small,
+                                    accepted=[["z", "ir", 1.0]])["body"])
+        self.assertEqual(bc.perf(data, SHA, "unaccept z"), {"rows": 1})
+        self.assertEqual(data["perf"]["red"][-1], ["z", "ir", 1.0])
+        self.assertEqual(len(data["perf"]["red"]), 200)
+        self.assertTrue(sc.checked(data))
+        data = sc.load(perf_comment(red=red[:150] + small,
+                                    accepted=[["z", "ir", 1.0]])["body"])
+        self.assertIn("too many rows",
+                      bc.perf(data, SHA, "unaccept z")["error"])
+        self.assertEqual(data["perf"]["accepted"], [["z", "ir", 1.0]])
+        # Beyond 200 rows, nothing is accepted.
+        data = sc.load(perf_comment(red=red[:100], accepted=[
+            ["m%03d" % i, "ir", 1.0] for i in range(150)])["body"])
+        self.assertIn("too many rows",
+                      bc.perf(data, SHA, "accept all")["error"])
+        self.assertEqual(data["perf"]["red"], red[:100])
+
+    def test_only_a_red_row_of_the_heads_note(self):
+        data = sc.load(perf_comment()["body"])
+        self.assertIn("no red row", bc.perf(data, SHA, "accept GetNamedd")
+                      ["error"])
+        self.assertIn("not an accepted row",
+                      bc.perf(data, SHA, "unaccept GetNamed")["error"])
+        # The note is of another build: nothing to accept yet.
+        data = sc.load(perf_comment(sha=OLD, accepted=[RED[0]])["body"])
+        self.assertIn("no Perf note of aaaaaaa",
+                      bc.perf(data, SHA, "accept all")["error"])
+        self.assertEqual(data["perf"]["accepted"], [RED[0]])
+        # Unaccepted there, a row joins that note's red rows.
+        data = sc.load(perf_comment(sha=OLD, accepted=[["z", "ir", 1.0]])
+                       ["body"])
+        self.assertEqual(bc.perf(data, SHA, "unaccept z"), {"rows": 1})
+        self.assertEqual(data["perf"]["red"], RED + [["z", "ir", 1.0]])
+
+    def test_a_listed_user_accepts(self):
+        gh = FakeGitHub(comments=[perf_comment()])
+        with mock.patch.object(sc.time, "sleep"):
+            bc.handle(gh, gh, event(
+                "/ci perf accept E BestOverloadFunctionMatch(no viable)"))
+        self.assertEqual([w[2]["content"] for w in gh.writes
+                          if "reactions" in w[1]], ["eyes", "+1"])
+        data = sc.load(gh.comments[0]["body"])
+        self.assertEqual(data["perf"]["accepted"], [RED[0]])
+        self.assertIn("`alice`: ` /ci perf accept E BestOverloadFunctionMatch"
+                      "(no viable) `: 1 row · applies from the next "
+                      "benchmark run", gh.comments[0]["body"])
+
+    def test_no_thumbs_up_when_nothing_was_stored(self):
+        # A status comment whose block this code leaves alone.
+        gone = perf_comment()
+        gone["body"] = gone["body"].split("\n<!-- ci-status-data:")[0]
+        gh = FakeGitHub(comments=[gone])
+        with mock.patch.object(sc.time, "sleep"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            bc.handle(gh, gh, event("/ci perf accept GetNamed"))
+        self.assertEqual([w[2]["content"] for w in gh.writes
+                          if "reactions" in w[1]], ["eyes", "confused"])
+
+    def test_others_and_typos_change_nothing(self):
+        for body, login, users in (
+                ("/ci perf accept all", "mallory", "alice\n"),
+                ("/ci perf accept nope", "alice", "alice\n"),
+                ("/ci perf acept all", "alice", "alice\n")):
+            gh = FakeGitHub(users=users, comments=[perf_comment()])
+            with mock.patch.object(sc.time, "sleep"):
+                bc.handle(gh, gh, event(body, login=login))
+            self.assertEqual([w[2]["content"] for w in gh.writes
+                              if "reactions" in w[1]][-1], "confused", body)
+            data = sc.load(gh.comments[0]["body"])
+            self.assertNotIn("accepted", data["perf"], body)
+        # The typo's reply names the options, not what was typed.
+        self.assertEqual(gh.replies[0].split("\n")[0], bc.USAGE["perf"])
 
 
 class TestRights(unittest.TestCase):
@@ -333,7 +532,7 @@ class TestReply(unittest.TestCase):
         self.assertEqual(
             bc.reply([("", "", False), ("baseline", "", False),
                       ("rerun", "all", True)]),
-            "`/ci` takes a verb: `help`, `rerun`, `baseline`\n\n"
+            "`/ci` takes a verb: `help`, `rerun`, `baseline`, `perf`\n\n"
             f"{bc.USAGE['baseline']}\n\nSee [bot commands]({bc.DOCS}).")
         self.assertEqual(bc.reply([("rerun", "all", True)]), "")
 

@@ -17,6 +17,8 @@ on:
       # bin/repro executes inside the container. Without this entry a PR that
       # touches only scripts/ runs no checks at all.
       - 'scripts/**'
+      # The benchmark actions' tests read the recorded fixtures.
+      - 'fixtures/**'
       - '.github/workflows/**'
       - '.github/actionlint.yaml'
 
@@ -511,6 +513,18 @@ jobs:
         shell: bash
         working-directory: actions/bot-commands
         run: python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v
+      # The benchmark actions are Linux-only (LD_PRELOAD, /proc, ELF).
+      - name: actions/benchmark-* unit tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The callgrind counter's tests need valgrind.
+          sudo apt-get update -q > /dev/null
+          sudo apt-get install -y --no-install-recommends valgrind > /dev/null
+          for d in actions/benchmark-*/; do
+            (cd "$d" &&
+             python3 -W error::ResourceWarning -m unittest discover -p 'test_*.py' -v)
+          done
       - name: bin/ CLI tests
         shell: bash
         working-directory: bin

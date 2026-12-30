@@ -1,10 +1,13 @@
 # actionlint does not know the job context's workflow_* properties yet
-# (rhysd/actionlint#707); ci-status.yml and bot-commands.yml pin their
-# actions with them.
+# (rhysd/actionlint#707); ci-status.yml, bot-commands.yml and
+# benchmarks.yml pin their actions with them.
 paths:
   .github/workflows/ci-status.yml:
     ignore:
       - 'property "workflow_(sha|repository)" is not defined in object type'
   .github/workflows/bot-commands.yml:
+    ignore:
+      - 'property "workflow_(sha|repository)" is not defined in object type'
+  .github/workflows/benchmarks.yml:
     ignore:
       - 'property "workflow_(sha|repository)" is not defined in object type'

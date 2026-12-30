@@ -13,6 +13,51 @@ from gh_rest import BOT, code
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 
 
+class TestPerfBlock(unittest.TestCase):
+    def test_checked(self):
+        d = sc.empty()
+        for perf in ({}, {"sha": "a" * 40, "red": [["E x(y) <z>", "ir",
+                                                     2.5]]},
+                     {"accepted": [["a`b", "allocs", -1]]}):
+            self.assertTrue(sc.checked(dict(d, perf=perf)), perf)
+        for perf in ({"sha": "abc"}, {"red": "x"}, {"red": [1]},
+                     {"red": ["x"]}, {"accepted": [["a\nb", "ir", 1]]},
+                     {"accepted": [[" x", "ir", 1]]},
+                     {"accepted": [["x", "IR", 1]]},
+                     {"accepted": [["x", "ir", True]]},
+                     {"accepted": [["x", "ir", float("nan")]]},
+                     {"accepted": [["x", "ir", 10 ** 400]]},
+                     {"accepted": [["x", "ir"]]},
+                     {"accepted": [["x", "ir", 1]] * 201},
+                     {"other": []}, []):
+            self.assertFalse(sc.checked(dict(d, perf=perf)), perf)
+        self.assertEqual(sc.accepted(dict(d, perf={"accepted": [
+            ["x", "ir", 1.5]]})), [("x", "ir", 1.5)])
+        self.assertEqual(sc.accepted(None), [])
+
+    def test_the_two_lists_are_bounded_together(self):
+        # 200 rows of 190-character names each, red and accepted: GitHub
+        # would refuse the comment.
+        rows = [["n%03d" % i + "x" * 186, "ir", 1.0] for i in range(200)]
+        d = sc.empty()
+        self.assertFalse(sc.checked(dict(d, perf={"red": rows,
+                                                  "accepted": rows})))
+        fit = sc.perf_fit(rows, sc.MAX_PERF_CHARS)
+        self.assertLess(len(fit), len(rows))
+        self.assertEqual(fit, rows[:len(fit)])
+        self.assertLessEqual(sc.perf_chars(fit), sc.MAX_PERF_CHARS)
+        self.assertGreater(sc.perf_chars(rows[:len(fit) + 1]),
+                           sc.MAX_PERF_CHARS)
+        self.assertTrue(sc.checked(dict(d, perf={"red": fit})))
+        d["perf"] = {"sha": A, "red": fit,
+                     "accepted": sc.perf_fit(rows, 0)}
+        self.assertLess(len(sc.render(d)), sc.MAX_BODY)
+        # A row the reader would refuse is not written: from 0.001 to
+        # 1e10 instructions, +1e15%.
+        self.assertEqual(sc.perf_fit([["x", "ir", 1e15], ["y", "ir", 1.0]],
+                                     sc.MAX_PERF_CHARS), [["y", "ir", 1.0]])
+
+
 class FakeGitHub:
     """Issue comments of pull request 7; clobber() runs after each write.
     With lag, the list of comments does not show the ones made here."""
@@ -215,6 +260,85 @@ class TestRender(unittest.TestCase):
         self.assertEqual(d["builds"][0]["sha"], f"{49:040x}")
 
 
+class TestMore(unittest.TestCase):
+    """The lines a note folds under it: the Perf note's red rows."""
+
+    def data(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p1", "🔴 1", ["old <a>"])},
+                  push=True)
+        sc.record(d, B, notes={"Perf": ("p2", "🔴 2", [
+            f"🔴 {code('x')} +3 Ir: own +3", "<b>x</b> -->"])}, push=True)
+        return d
+
+    def test_folded_under_the_latest_note_only(self):
+        d = self.data()
+        top, history = sc.render(d).split("History", 1)
+        self.assertIn("- **Perf:** 🔴 2\n  <details><summary>Where it moved"
+                      "</summary>\n\n  - 🔴 ` x ` +3 Ir: own +3\n"
+                      "  - &lt;b&gt;x&lt;/b&gt; --&gt;\n\n  </details>\n",
+                      top)
+        self.assertNotIn("own +3", history.split("ci-status-data")[0])
+        # The older note's lines are dropped from the block too.
+        self.assertNotIn("more", d["builds"][1]["notes"]["Perf"])
+        self.assertEqual(sc.load(sc.render(d)), d)
+
+    def test_bounded_and_checked(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["l"] * 20)})
+        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["more"]),
+                         sc.MAX_MORE)
+        for bad in ("l", [1], ["l"] * (sc.MAX_MORE + 1)):
+            d["builds"][0]["notes"]["Perf"]["more"] = bad
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(sc.load(sc.render(d)), sc.empty())
+
+    def test_fit_drops_them_last(self):
+        # A fork's report of long names: 8 lines of 5000 characters,
+        # twice in the body (shown, and in the block).
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["x" * sc.MAX_NOTE] * 8)})
+        body = sc.fit(d)
+        self.assertLessEqual(len(body), sc.MAX_BODY)
+        self.assertEqual(d["builds"][0]["notes"]["Perf"], dict(
+            key="p", text="t", at=d["builds"][0]["notes"]["Perf"]["at"]))
+        # The watched lines go first.
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p", "t", ["m"],
+                                        ["x" * 1500] * sc.MAX_WATCHED)})
+        self.assertGreater(len(sc.render(d)), sc.MAX_BODY)
+        self.assertLessEqual(len(sc.fit(d)), sc.MAX_BODY)
+        self.assertEqual((d["builds"][0]["notes"]["Perf"]["more"],
+                          "watched" in d["builds"][0]["notes"]["Perf"]),
+                         (["m"], False))
+
+    def test_watched_functions_likewise(self):
+        d = sc.empty()
+        sc.record(d, A, notes={"Perf": ("p1", "t", [], ["old"])}, push=True)
+        sc.record(d, B, notes={"Perf": ("p2", "t", ["m"], ["w <x>"] + [
+            "l"] * 50)}, push=True)
+        top = sc.render(d).split("History", 1)[0]
+        self.assertIn("  </details>\n  <details><summary>Watched functions"
+                      "</summary>\n\n  - w &lt;x&gt;\n  - l\n", top)
+        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["watched"]),
+                         sc.MAX_WATCHED)
+        self.assertNotIn("watched", d["builds"][1]["notes"]["Perf"])
+        self.assertEqual(sc.load(sc.render(d)), d)
+        d["builds"][0]["notes"]["Perf"]["watched"].append("l")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sc.load(sc.render(d)), sc.empty())
+
+    def test_read_back_cleaned(self):
+        d = self.data()
+        for f in sc.FOLDED:
+            d["builds"][0]["notes"]["Perf"][f] = ["x -->\n<b>"]
+        blob = base64.b64encode(json.dumps(d).encode()).decode()
+        got = sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
+        for f in sc.FOLDED:
+            self.assertEqual(got["builds"][0]["notes"]["Perf"][f],
+                             ["x --&gt; &lt;b&gt;"])
+
+
 class TestNow(unittest.TestCase):
     CHECKS = f"{sc.SERVER}/o/r/pull/7/checks"
 
@@ -286,15 +410,26 @@ class TestUpdate(unittest.TestCase):
 
     def test_nothing_new_posts_nothing(self):
         gh = FakeGitHub()
-        sc.update(gh, 7, lambda d: sc.record(d, A))
+        self.assertIs(sc.update(gh, 7, lambda d: sc.record(d, A)), False)
         self.assertEqual(gh.comments, [])
 
     def test_create_makes_the_comment_without_news(self):
         gh = FakeGitHub()
-        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertTrue(sc.update(gh, 7, lambda d: sc.record(d, A),
+                                  create=True))
         self.assertIn("No notes yet.", gh.comments[0]["body"])
-        sc.update(gh, 7, lambda d: sc.record(d, A), create=True)
+        self.assertTrue(sc.update(gh, 7, lambda d: sc.record(d, A),
+                                  create=True))
         self.assertEqual(gh.writes, 1)
+
+    def test_a_block_left_alone_is_not_written(self):
+        # Of a version this code does not know: nothing holds the change.
+        gh = FakeGitHub([{"id": 1, "user": {"login": BOT}, "body": (
+            sc.MARKER + "\n<!-- ci-status-data:"
+            + sc.base64.b64encode(b'{"version": 99}').decode() + " -->")}])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertIs(sc.update(gh, 7, self.mac(), create=True), False)
+        self.assertEqual(gh.writes, 0)
 
     def test_a_comment_made_here_is_read_back_by_id(self):
         gh = FakeGitHub(lag=True)

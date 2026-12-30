@@ -1,0 +1,94 @@
+name: 'Benchmark measure'
+description: >-
+  Run a benchmark command K times under one counter (callgrind, alloc or
+  time; time also gives the process's peak RSS) and write schema-1 run
+  records; with base-command, base and head interleaved in this job. The
+  command marks its regions with bench_region_begin/end (bench_region.c),
+  preloaded into its own environment only. Fails when the head records
+  nothing; a base that records nothing is a warning. Standard library and
+  the system's cc only. See docs/benchmarks.md.
+
+inputs:
+  command:
+    description: argv of the head (or only) side, split as a shell would; run without a shell.
+    required: true
+  base-command:
+    description: argv of the base side; K runs of each, interleaved.
+    default: ''
+  counter:
+    description: callgrind | alloc | time
+    required: true
+  repetitions:
+    description: K, at least 3; at least 1 for callgrind, whose instruction count does not move between runs.
+    default: '3'
+  text-of:
+    description: Newline-separated shared objects of the head whose .text to record.
+    default: ''
+  base-text-of:
+    description: The same, of the base side.
+    default: ''
+  env-label:
+    description: The environment label, <class>-<arch>-<os>-r<N>.
+    required: true
+  base-commit:
+    description: The base's commit, with base-command.
+    default: ''
+  process-name:
+    description: >-
+      time: the name of the rows of the whole process, its peak RSS and
+      wall time per run; by default the command's file name.
+    default: ''
+  keep-dumps:
+    description: >-
+      callgrind: 'true' keeps each region's dump of the last run, for
+      benchmark-compare's dumps input (the attribution of a red row).
+    default: 'false'
+
+outputs:
+  record:
+    description: The head's run record.
+    value: ${{ steps.measure.outputs.record }}
+  base-record:
+    description: The base's run record, with base-command.
+    value: ${{ steps.measure.outputs.base-record }}
+  dumps:
+    description: With keep-dumps, the directory of the kept dumps.
+    value: ${{ steps.measure.outputs.dumps }}
+
+runs:
+  using: composite
+  steps:
+    - id: measure
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        BASE_COMMAND: ${{ inputs.base-command }}
+        COUNTER: ${{ inputs.counter }}
+        REPETITIONS: ${{ inputs.repetitions }}
+        TEXT_OF: ${{ inputs.text-of }}
+        BASE_TEXT_OF: ${{ inputs.base-text-of }}
+        ENV_LABEL: ${{ inputs.env-label }}
+        BASE_COMMIT: ${{ inputs.base-commit }}
+        KEEP_DUMPS: ${{ inputs.keep-dumps }}
+        PROCESS_NAME: ${{ inputs.process-name }}
+        # On a pull request github.sha is the merge commit; the record is
+        # of the head, which ci-status matches the run against.
+        COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        # A file of its own per step: two steps may use one counter.
+        out="$(mktemp -p "$RUNNER_TEMP" "record-$COUNTER-XXXXXX.json")"
+        args=(--counter "$COUNTER" --command "$COMMAND" --repetitions "$REPETITIONS"
+              --env-label "$ENV_LABEL" --commit "$COMMIT"
+              --out "$out" --lib-dir "$RUNNER_TEMP"
+              --process-name "$PROCESS_NAME")
+        while IFS= read -r so; do [ -n "$so" ] && args+=(--text-of "$so"); done <<< "$TEXT_OF"
+        if [ "$KEEP_DUMPS" = true ]; then
+          args+=(--keep-dumps "$RUNNER_TEMP/dumps-$COUNTER")
+          echo "dumps=$RUNNER_TEMP/dumps-$COUNTER" >> "$GITHUB_OUTPUT"
+        fi
+        if [ -n "$BASE_COMMAND" ]; then
+          args+=(--base-command "$BASE_COMMAND" --base-commit "$BASE_COMMIT"
+                 --base-out "$(mktemp -p "$RUNNER_TEMP" "base-record-$COUNTER-XXXXXX.json")")
+          while IFS= read -r so; do [ -n "$so" ] && args+=(--base-text-of "$so"); done <<< "$BASE_TEXT_OF"
+        fi
+        python3 "$GITHUB_ACTION_PATH/measure.py" "${args[@]}"

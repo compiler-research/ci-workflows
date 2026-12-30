@@ -1,7 +1,8 @@
 name: CI status (reusable)
 
-# The job a repository's ci-status workflow calls on workflow_run of its CI
-# and on Codecov's check_run: it keeps the pull request's status comment.
+# The job a repository's ci-status workflow calls on workflow_run of its CI,
+# requested or completed, and on Codecov's check_run: it keeps the pull
+# request's status comment.
 # It runs this repository's code only, never the pull request's. See
 # docs/ci-status.md.
 
@@ -11,7 +12,7 @@ on:
       show:
         description: >-
           What to report, comma-separated: changes, linked, macos, codecov,
-          infra, waiting.
+          infra, waiting, observes, runs, perf.
         type: string
         default: 'changes,linked,macos,codecov'
       linked-repo:
@@ -30,6 +31,12 @@ on:
           jobs share the self-hosted runners.
         type: string
         default: ''
+      run-workflow:
+        description: >-
+          The followed workflow's path, as .github/workflows/ci.yml: the
+          only runs whose artifacts observes and perf read.
+        type: string
+        default: ''
       bot-commands:
         description: >-
           Whether the repository takes bot commands, whose documentation
@@ -41,8 +48,8 @@ jobs:
   status:
     runs-on: ubuntu-latest
     # Its steps bound themselves, to 16 minutes at most, most of it waiting
-    # for the build's runs to pick their macOS runner: a timed-out job would
-    # fail a check.
+    # for the build's runs to pick their macOS runner, 2 once the run has
+    # completed: a timed-out job would fail a check.
     timeout-minutes: 20
     permissions:
       actions: read          # the build's runs and jobs
@@ -79,4 +86,5 @@ jobs:
           linked-repo: ${{ inputs.linked-repo }}
           history: ${{ inputs.history }}
           runner-repos: ${{ inputs.runner-repos }}
+          run-workflow: ${{ inputs.run-workflow }}
           bot-commands: ${{ inputs.bot-commands }}

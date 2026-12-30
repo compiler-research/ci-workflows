@@ -46,6 +46,15 @@ HISTORY = ("details", "none")
 # its angle brackets are escaped.
 MAX_NOTE = 5000
 TOO_LONG = "(note too long)"
+# A note's optional "more", added within VERSION 1: at most MAX_MORE lines
+# folded under it at the top (the Perf note's red rows: where they moved).
+# The latest note of a kind keeps them; the history shows none. Its
+# optional "watched", likewise: the Perf note's Watched functions block,
+# at most MAX_WATCHED lines.
+MAX_MORE = 8
+MAX_WATCHED = 40
+FOLDED = {"more": ("Where it moved", MAX_MORE),
+          "watched": ("Watched functions", MAX_WATCHED)}
 MAX_BODY = 60000      # GitHub takes 65536 characters
 SHA = re.compile(r"[0-9a-f]{40}")
 WHEN = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\dZ")
@@ -65,6 +74,22 @@ SETTING = re.compile(r"[a-z-]{1,20}")
 # "events", each a time, a key and a text, added within VERSION 1. Writers
 # from before keep them, as they write back the whole block.
 MAX_EVENTS = 30
+# The benchmarks' state: the block's optional "perf", added within
+# VERSION 1. "sha" and "red": the red rows of the latest Perf note,
+# ci-status's, and the rows unaccepted since, the bot's; "accepted": the
+# rows the CI users accepted with /ci perf, the bot's, which
+# benchmark-compare reads. A row is [name, metric, how far it rose]
+# (bench_report.amount()), its name as the report has it
+# (bench_record.NAME); the block is base64, never rendered. An accepted
+# row leaves "red", so that a row is in one list only, unless it rose
+# past its acceptance. The two lists take at most MAX_PERF_CHARS of JSON
+# together, and a writer writes only rows that checked() takes: no report
+# and no acceptance can lose the block.
+PERF_KEYS = {"sha", "red", "accepted"}
+MAX_PERF_NAMES = 200
+MAX_PERF_CHARS = 16000
+PERF_NAME = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,199}")
+PERF_METRIC = re.compile(r"[a-z_]{1,20}")
 
 
 def now() -> str:
@@ -99,7 +124,11 @@ def checked(data) -> bool:
             if not (KIND.fullmatch(k) and isinstance(n, dict)
                     and text(n.get("key"))
                     and text(n.get("text")) and text(n.get("at"))
-                    and WHEN.fullmatch(n["at"])):
+                    and WHEN.fullmatch(n["at"])
+                    and all(isinstance(n.get(f, []), list)
+                            and len(n.get(f, [])) <= most
+                            and all(map(text, n.get(f, [])))
+                            for f, (_, most) in FOLDED.items())):
                 return False
         events = b.get("events", [])
         if not (isinstance(events, list) and all(
@@ -114,9 +143,50 @@ def checked(data) -> bool:
             text(v) and SETTING.fullmatch(k) and SETTING.fullmatch(v)
             for k, v in settings.items())):
         return False
+    perf = data.get("perf", {})
+    if not (isinstance(perf, dict) and set(perf) <= PERF_KEYS
+            and SHA.fullmatch(str(perf.get("sha", "0" * 40)))
+            and all(isinstance(perf.get(k, []), list)
+                    and len(perf.get(k, [])) <= MAX_PERF_NAMES
+                    and all(perf_row(r) for r in perf.get(k, []))
+                    for k in ("red", "accepted"))
+            and perf_chars(perf.get("red", []))
+            + perf_chars(perf.get("accepted", [])) <= MAX_PERF_CHARS):
+        return False
     now = data.get("now", {})
     return isinstance(now, dict) and all(
         k in NOW and text(t) for k, t in now.items())
+
+
+def perf_row(r) -> bool:
+    """Whether \\p r is a row of the perf state: [name, metric, amount]."""
+    return (isinstance(r, list) and len(r) == 3 and isinstance(r[0], str)
+            and PERF_NAME.fullmatch(r[0]) and isinstance(r[1], str)
+            and PERF_METRIC.fullmatch(r[1])
+            and isinstance(r[2], (int, float)) and not isinstance(r[2], bool)
+            and -1e12 < r[2] < 1e12)    # neither NaN nor an int too big
+
+
+def perf_chars(rows: list) -> int:
+    return len(json.dumps(rows))
+
+
+def perf_fit(rows: list, room: int) -> list:
+    """The first of \\p rows that fit in \\p room characters of JSON, of
+    those that checked() takes: a writer writes only what it reads."""
+    out = []
+    for r in [r for r in rows if perf_row(r)][:MAX_PERF_NAMES]:
+        if perf_chars(out + [r]) > room:
+            break
+        out.append(r)
+    return out
+
+
+def accepted(data) -> list:
+    """The rows the CI users accepted, [name, metric, amount] each, from a
+    loaded block."""
+    return [tuple(r) for r in (data or {}).get("perf", {}).get("accepted",
+                                                              [])]
 
 
 def load(body: str):
@@ -147,6 +217,9 @@ def load(body: str):
         b["changes"] = clean(b["changes"])
         for n in b["notes"].values():
             n["text"] = clean(n["text"])
+            for f in FOLDED:
+                if f in n:
+                    n[f] = [clean(t) for t in n[f]]
         for e in b.get("events", []):
             e["text"] = clean(e["text"])
     if "now" in data:
@@ -166,11 +239,12 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
            default=None, push: bool = False) -> bool:
     """Adds to data what build \\p sha brings; whether anything is new.
 
-    \\p notes maps a kind to (key, text). A note whose key is the last one of
-    its kind is dropped, and so is one whose key is \\p default's for its
-    kind when the kind has no note yet: the defaults are not news. With
-    \\p push, the build is added even with nothing new: it is a push, and
-    pushes are listed in the order they come.
+    \\p notes maps a kind to (key, text), or (key, text, lines to fold
+    under it[, its Watched functions lines]). A note whose key is the last
+    one of its kind is dropped, and so is one whose key is \\p default's
+    for its kind when the kind has no note yet: the defaults are not news.
+    With \\p push, the build is added even with nothing new: it is a push,
+    and pushes are listed in the order they come.
     """
     notes, default = notes or {}, default or {}
     # A build that is new here goes on top: the push records each first,
@@ -182,11 +256,17 @@ def record(data: dict, sha: str, changes: str = "", notes=None,
     new = fresh and push
     if changes and not build["changes"]:
         build["changes"], new = clean(changes), True
-    for kind, (key, text) in notes.items():
+    for kind, (key, text, *more) in notes.items():
         _, prev = last(data, kind)
         if (prev["key"] if prev else default.get(kind)) == key:
             continue
+        for b in data["builds"]:
+            for f in FOLDED:
+                b["notes"].get(kind, {}).pop(f, None)
         build["notes"][kind] = {"key": key, "text": clean(text), "at": now()}
+        for (f, (_, most)), lines in zip(FOLDED.items(), more):
+            if lines:
+                build["notes"][kind][f] = [clean(t) for t in lines[:most]]
         new = True
     if fresh and new:
         data["builds"].insert(0, build)
@@ -294,6 +374,10 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
     for kind in kinds:
         b, n = last(data, kind)
         top.append(f"- **{kind}:** {n['text']}{since(b)}")
+        for f, (summary, _) in FOLDED.items():
+            if n.get(f):
+                top += [f"  <details><summary>{summary}</summary>", "",
+                        *(f"  - {t}" for t in n[f]), "", "  </details>"]
     now_ = data.get("now", {})
     top += [f"- **{k}:** {now_[k]}" for k in NOW if k in now_]
     updated = max([b["at"] for b in builds]
@@ -337,15 +421,26 @@ def render(data: dict, checks: str = "", dropped: bool = False) -> str:
 
 
 def fit(data: dict, checks: str = "") -> str:
-    """render(), dropping the oldest builds until it fits; a kind whose
-    latest note was in one of them leaves the top too."""
+    """render(), dropping the oldest builds until it fits, a kind whose
+    latest note was in one of them leaving the top too; then the lines
+    folded under the notes, which a hostile report can fill: the watched
+    functions' first, then where it moved."""
     dropped = False
     while True:
         body = render(data, checks, dropped)
-        if len(body) <= MAX_BODY or len(data["builds"]) <= 1:
+        if len(body) <= MAX_BODY:
             return body
-        data["builds"].pop()
-        dropped = True
+        notes = [n for b in data["builds"] for n in b["notes"].values()]
+        f = next((f for f in reversed(FOLDED) if any(f in n for n in notes)),
+                 None)
+        if len(data["builds"]) > 1:
+            data["builds"].pop()
+            dropped = True
+        elif f:
+            for n in notes:
+                n.pop(f, None)
+        else:
+            return body
 
 
 def find(gh, pr: int):
@@ -366,9 +461,10 @@ def previous(gh, pr: int, sha: str):
 
 
 def update(gh, pr: int, change, history: str = "",
-           create: bool = False, commands=None) -> None:
-    """Applies change(data) -> bool to the comment. Only with \\p create
-    is the comment made, news or not: any other writer only adds to it.
+           create: bool = False, commands=None) -> bool:
+    """Applies change(data) -> bool to the comment; whether the comment
+    holds it. Only with \\p create is the comment made, news or not: any
+    other writer only adds to it.
     With \\p history, the comment's history is shown that way from now on;
     without, as it was. A bool \\p commands says from now on whether the
     repository takes bot commands, which links their documentation; None
@@ -389,7 +485,7 @@ def update(gh, pr: int, change, history: str = "",
             else find(gh, pr)
         data = load(c["body"] or "") if c else empty()
         if data is None:
-            return
+            return False
         news = change(data)
         if history and data["history"] != history:
             data["history"], news = history, True
@@ -400,7 +496,7 @@ def update(gh, pr: int, change, history: str = "",
             news = True
         body = fit(data, f"{SERVER}/{gh.repo}/pull/{pr}/checks")
         if (not (c or create)) or (c and not news and c["body"] == body):
-            return
+            return bool(c)
         if attempt == ATTEMPTS:
             break
         if c:
@@ -412,3 +508,4 @@ def update(gh, pr: int, change, history: str = "",
         time.sleep(2 * (attempt + 1))
     print("::warning title=ci-status::the status comment kept changing "
           "under this edit; it may be missing this build's note")
+    return False

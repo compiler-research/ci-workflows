@@ -2,6 +2,7 @@
 """Unit tests for status.py."""
 
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -337,8 +338,126 @@ class TestCodecov(unittest.TestCase):
         self.assertEqual(status.pulls_of(gh, BASE1), [])
 
 
+BLIND = {"verdict": "blind", "blind": ["S.A", "S.B"],
+         "comments_only": ["S.A"]}
+RUN_URL = "https://github.com/o/r/actions/runs/5"
+
+
+class TestObserves(unittest.TestCase):
+    def note(self, record):
+        return status.observed(record, RUN_URL)["notes"][status.OBSERVES_KIND]
+
+    def test_observed(self):
+        self.assertEqual(self.note({"verdict": "observed", "blind": []}),
+                         ("observed", "✅"))
+
+    def test_blind_with_the_comment_hint(self):
+        key, text = self.note(BLIND)
+        self.assertEqual(key, "❌ 2 blind: ` S.A ` (only comments or layout "
+                              "changed), ` S.B `; move a comment-only edit "
+                              "out of the change, or label "
+                              "`no-baseline-check`")
+        # The run's link changes with each run, the note does not.
+        self.assertEqual(text, f"{key} · [run]({RUN_URL})")
+        # No hint without a comment-only edit, nor for one not blind.
+        for other in ([], ["S.C"]):
+            self.assertEqual(self.note(dict(BLIND, comments_only=other))[0],
+                             "❌ 2 blind: ` S.A `, ` S.B `")
+
+    def test_names_are_bounded_code_spans(self):
+        blind = ["@x [y](z) `<!--`", "n" * 400] + [f"t{i}" for i in range(5)]
+        key, _ = self.note({"verdict": "blind", "blind": blind})
+        self.assertEqual(key, "❌ 7 blind: `` @x [y](z) `<!--` ``, ` "
+                         + "n" * 150 + "… `, ` t0 `, ` t1 `, ` t2 ` and 2 "
+                         "more")
+
+    def test_not_a_summary_record(self):
+        for bad in ([], {}, {"verdict": "skipped"},
+                    {"verdict": "blind", "blind": []},
+                    {"verdict": "blind", "blind": [1]},
+                    {"verdict": "observed", "blind": ["S.A"]},
+                    dict(BLIND, comments_only="S.A")):
+            with self.assertRaises(ValueError, msg=bad):
+                self.note(bad)
+
+    def observes(self, record=BLIND):
+        raw = None if record is None else json.dumps(record).encode()
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=raw) as fetch:
+            got = status.observes("gh", ENV, {"id": 5})
+        fetch.assert_called_once_with("gh", {"id": 5}, status.OBSERVES,
+                                      status.SUMMARY)
+        return got
+
+    def test_the_runs_summary(self):
+        self.assertEqual(self.observes()["notes"][status.OBSERVES_KIND][1],
+                         self.note(BLIND)[1])
+
+    def test_no_summary_no_note(self):
+        self.assertEqual(self.observes(record=None), {})
+
+
+def finished(conclusion="cancelled", attempt=2):
+    return {"id": 5, "run_attempt": attempt, "head_sha": NEW,
+            "conclusion": conclusion}
+
+
+class TestEnded(unittest.TestCase):
+    def ended(self, run, head=NEW, job_list=()):
+        gh = FakeGitHub({"actions/runs/5/jobs": {"jobs": list(job_list)}})
+        self.paths = gh.paths
+        return status.ended(gh, run, dict(pr(), head={"sha": head}))
+
+    def test_cancelled(self):
+        self.assertEqual(self.ended(finished()),
+                         [("run 5/2 cancelled", "CI cancelled")])
+        # No jobs asked: a cancelled run's would all look unstarted.
+        self.assertEqual(self.paths, [])
+        self.assertEqual(self.ended(finished(attempt=1))[0][0],
+                         "run 5/1 cancelled")
+
+    def test_cancelled_with_a_newer_push(self):
+        self.assertEqual(self.ended(finished(), head=OLD)[0][1],
+                         "CI cancelled; 1111111 was pushed since")
+
+    def test_jobs_no_runner_took(self):
+        def job(name, conclusion="cancelled", steps=()):
+            return {"name": name, "conclusion": conclusion,
+                    "steps": list(steps)}
+        jobs = [job("e"), job("d"), job("c"), job("b"), job("a `x`"),
+                job("ran", steps=[{"name": "Set up job"}]),
+                job("failed", "failure")]
+        self.assertEqual(self.ended(finished("failure"), job_list=jobs), [(
+            "run 5/2 no runner", "5 jobs ended with no runner: `` a `x` ``"
+            ", ` b `, ` c ` and 2 more")])
+        self.assertEqual(self.ended(finished("success"), job_list=jobs[:1]),
+                         [("run 5/2 no runner",
+                           "1 job ended with no runner: ` e `")])
+        self.assertEqual(self.ended(finished("success"), job_list=jobs[5:]),
+                         [])
+
+    def test_the_pull_requests_of_a_runs_branch(self):
+        def p(repo, ref, sha=OLD):
+            return {"head": {"repo": repo and {"full_name": repo},
+                             "ref": ref, "sha": sha}}
+        mine = p("dev/r", "feature")
+        gh = FakeGitHub({"pulls": [p("o/r", "feature"), p("dev/r", "x"),
+                                   p(None, "feature"), mine]})
+        run = {"head_repository": {"full_name": "dev/r"},
+               "head_branch": "feature"}
+        self.assertEqual(status.pulls_of(gh, NEW, run), [mine])
+        self.assertEqual(status.pulls_of(gh, NEW), [])
+        # A run whose head repository is gone matches nothing.
+        self.assertEqual(status.pulls_of(
+            gh, NEW, dict(run, head_repository=None)), [])
+        # One list of pull requests.
+        self.assertEqual(len(gh.paths), 3)
+
+
 # A pull request's CI run, as workflow_run gives it.
-RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW}}
+RUN = {"workflow_run": {"event": "pull_request", "head_sha": NEW,
+                        "path": ".github/workflows/ci.yml",
+                        "repository": {"full_name": "o/r"}}}
 
 
 def runs(*rs):
@@ -721,6 +840,87 @@ class TestMain(unittest.TestCase):
                                        SHOW="changes")[0], 0)
         macos.assert_not_called()
 
+    def completed(self, data, show, prs=None, events=(("k", "ended"),),
+                  workflow=".github/workflows/ci.yml", **run):
+        """main() on run 5's completion, of build NEW, into \\p data."""
+        done = {"workflow_run": dict(RUN["workflow_run"], id=5, **run)}
+        note = {"notes": {status.OBSERVES_KIND: ("observed", "✅")}}
+        with mock.patch.object(status, "observes",
+                               return_value=note) as ob, \
+                mock.patch.object(status, "ended",
+                                  return_value=list(events)) as en, \
+                mock.patch.object(status, "pulls_of",
+                                  return_value=prs or [pr()]) as po, \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a:
+                                  self.updates.append(change(data))):
+            self.main(done, step="completed", SHOW=show,
+                      BOT_COMMANDS="true",
+                      RUN_WORKFLOW=workflow)
+        return ob, en, po
+
+    def comment(self, *shas):
+        self.updates = []
+        data = status.status_comment.empty()
+        for sha in shas:
+            status.status_comment.record(data, sha, push=True)
+        return data
+
+    def test_the_completed_step_notes_the_finished_run(self):
+        data = self.comment(NEW)
+        ob, en, po = self.completed(data, "observes,runs")
+        ob.assert_called_once_with(mock.ANY, mock.ANY, mock.ANY)
+        b = data["builds"][0]
+        self.assertEqual(b["notes"][status.OBSERVES_KIND]["text"], "✅")
+        self.assertEqual([e["text"] for e in b["events"]], ["ended"])
+        # Only a cancelled run's pull request is looked for by branch.
+        self.assertIsNone(po.call_args.args[2])
+
+    def test_the_completed_step_does_what_show_asks(self):
+        data = self.comment(NEW)
+        ob, en, _ = self.completed(data, "runs")
+        ob.assert_not_called()
+        self.assertEqual(data["builds"][0]["notes"], {})
+        ob, en, _ = self.completed(self.comment(NEW), "observes")
+        en.assert_not_called()
+        # Without the expected workflow, no artifact is read.
+        ob, en, _ = self.completed(self.comment(NEW), "observes,runs",
+                                   workflow="")
+        ob.assert_not_called()
+        ob, en, po = self.completed(self.comment(NEW), "macos")
+        ob.assert_not_called()
+        en.assert_not_called()
+        po.assert_not_called()
+        # Nothing to note: the comment is not read.
+        self.completed(self.comment(NEW), "runs", events=())
+        self.assertEqual(self.updates, [])
+
+    def test_a_cancelled_head_not_yet_in_the_comment(self):
+        data = self.comment(OLD)
+        *_, po = self.completed(data, "runs", conclusion="cancelled")
+        self.assertEqual(po.call_args.args[2]["conclusion"], "cancelled")
+        self.assertEqual([b["sha"] for b in data["builds"]], [NEW, OLD])
+        self.assertEqual(data["builds"][0]["events"][0]["text"], "ended")
+
+    def test_a_run_a_newer_push_followed(self):
+        data = self.comment(NEW, OLD)    # OLD is the head now
+        moved = dict(pr(), head={"sha": OLD, "ref": "feature"},
+                     labels=[{"name": "full-baseline"}])
+        self.completed(data, "observes,runs", prs=[moved],
+                       conclusion="cancelled")
+        head, old = data["builds"]
+        self.assertEqual((head["sha"], old["sha"]), (OLD, NEW))
+        # Not the head's note, nor its labels' history; only its own.
+        self.assertEqual(head.get("events", []), [])
+        self.assertEqual(old["notes"], {})
+        self.assertEqual([e["text"] for e in old["events"]], ["ended"])
+        self.assertNotIn("settings", data)
+        # A build the comment does not have is not made.
+        data = self.comment(OLD)
+        self.completed(data, "runs", prs=[moved], conclusion="cancelled")
+        self.assertEqual([b["sha"] for b in data["builds"]], [OLD])
+        self.assertNotIn("events", data["builds"][0])
+
     def test_a_bad_linked_repo(self):
         with self.assertRaisesRegex(SystemExit, "owner/name"):
             self.main(RUN, SHOW="linked",
@@ -846,6 +1046,190 @@ class TestMain(unittest.TestCase):
         # The comment is made at once, to come first.
         self.assertEqual(self.created, [True])
         self.previous.assert_called_with(mock.ANY, 7, NEW)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "actions" / "benchmark-compare"))
+import compare  # noqa: E402
+
+
+def fixture(name):
+    """The records benchmarks.yml wrote for compiler-research/CppInterOp#1306
+    (fixtures/benchmarks)."""
+    with gzip.open(ROOT / "fixtures" / "benchmarks" / "cppinterop" / name) \
+            as fh:
+        return compare.bench_record.check(compare.bench_record.loads(
+            fh.read()))
+
+
+REPORT = compare.head_to_head(fixture("head.json.gz"),
+                              fixture("base.json.gz"),
+                              compare.settings(""), {})
+RED = compare.bench_report.red_rows(REPORT)
+HEAD = REPORT["head_sha"]
+PERF_RUN = {"id": 5, "head_sha": HEAD, "head_branch": "feature",
+            "head_repository": {"full_name": "dev/r"},
+            "path": ".github/workflows/ci.yml",
+            "repository": {"full_name": "o/r"}}
+
+
+def perf_pr(sha=HEAD, repo="dev/r", ref="feature"):
+    return {"number": 7, "head": {"sha": sha, "ref": ref,
+                                  "repo": {"full_name": repo}},
+            "base": {"ref": "main"}}
+
+
+class TestPerf(unittest.TestCase):
+    def perf(self, pr, state="ahead", report=REPORT):
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": state}})
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=json.dumps(report).encode()) \
+                as fetch:
+            got = status.perf(gh, ENV, PERF_RUN, pr)
+        return got, fetch
+
+    def test_the_note(self):
+        got, _ = self.perf(perf_pr())
+        key, text, more, watched = got["notes"][status.PERF_KIND]
+        # No row with a why (no dumps), no watch list: nothing folded.
+        self.assertEqual((more, watched), ([], []))
+        self.assertTrue(text.startswith(
+            "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, head-to-head vs "
+            "`17f689d` on `z840-x86_64-u2404-r1`; worst ` IsSubclass ` "
+            "+131.5%, "), text)
+        self.assertTrue(text.endswith(
+            f" · {status.bench_report.NOISE} not measured yet · "
+            "[run](https://github.com/o/r/actions/runs/5) · "
+            f"{status.bench_report.HELP}"), text)
+        self.assertIn("IsSubclass", key)
+        self.assertEqual(got["red"], RED)
+        self.assertEqual(len(RED), 15)
+
+    def test_only_the_runs_own_pull_request(self):
+        for pr in (perf_pr(repo="other/r"), perf_pr(ref="main"),
+                   perf_pr(sha=OLD)):
+            got, fetch = self.perf(pr)
+            self.assertEqual(got, {})
+            fetch.assert_not_called()
+
+    def test_a_base_outside_the_base_branch(self):
+        with self.assertRaisesRegex(ValueError, "is not in main"):
+            self.perf(perf_pr(), state="diverged")
+
+    def test_a_report_of_another_commit(self):
+        with self.assertRaises(ValueError):
+            self.perf(perf_pr(), report=dict(REPORT, head_sha=OLD))
+
+
+class TestPerfInTheComment(unittest.TestCase):
+    def completed(self, data, workflow=".github/workflows/ci.yml",
+                  head_now=HEAD, show="observes,perf"):
+        event = {"workflow_run": dict(PERF_RUN, event="pull_request")}
+        raw = json.dumps(REPORT).encode()
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": "ahead"},
+                         "pulls/7": {"head": {"sha": head_now}}})
+        with tempfile.NamedTemporaryFile("w", suffix=".json",
+                                         delete=False) as fh:
+            json.dump(event, fh)
+        self.addCleanup(os.unlink, fh.name)
+        env = dict(ENV, GITHUB_EVENT_PATH=fh.name, GITHUB_TOKEN="t",
+                   SHOW=show, RUN_WORKFLOW=workflow)
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(status, "GitHub", return_value=gh), \
+                mock.patch.object(status.artifact, "fetch",
+                                  return_value=raw) as fetch, \
+                mock.patch.object(status, "pulls_of",
+                                  return_value=[perf_pr()]), \
+                mock.patch.object(status.status_comment, "update",
+                                  lambda gh, n, change, *a:
+                                  change(data)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            status.main(["completed"])
+        return fetch, out.getvalue()
+
+    def comment(self, *shas):
+        data = status.status_comment.empty()
+        for sha in shas:
+            status.status_comment.record(data, sha, push=True)
+        return data
+
+    def test_rendered_with_the_other_notes(self):
+        data = self.comment(HEAD)
+        self.completed(data)
+        body = status.status_comment.render(data)
+        self.assertIn("- **Perf:** 🔴 12 · 🟢 3", body)
+        # The red rows, for /ci perf accept; the accepted ones stay.
+        self.assertEqual(data["perf"], {"sha": HEAD, "red": RED})
+        # A new note's red rows replace the old ones; the accepted stay.
+        x = ["x", "ir", 1.0]
+        data["perf"].update(red=[["old", "ir", 1.0]], accepted=[x])
+        self.completed(data)
+        self.assertEqual(data["perf"], {"sha": HEAD, "accepted": [x],
+                                        "red": RED})
+        self.assertTrue(status.status_comment.checked(data))
+
+    def test_the_red_rows_fit_beside_the_accepted(self):
+        sc = status.status_comment
+        data = self.comment(HEAD)
+        # As many long accepted rows as leave room for half the red ones.
+        taken = sc.perf_fit(
+            [["n%03d" % i + "x" * 190, "ir", 1.0] for i in range(200)],
+            sc.MAX_PERF_CHARS - sc.perf_chars(RED) // 2)
+        data["perf"] = {"accepted": taken}
+        room = sc.MAX_PERF_CHARS - sc.perf_chars(taken)
+        self.assertLess(room, sc.perf_chars(RED))
+        self.completed(data)
+        self.assertEqual(data["perf"]["red"], sc.perf_fit(RED, room))
+        self.assertLess(len(data["perf"]["red"]), len(RED))
+        self.assertTrue(sc.checked(data))
+
+    def test_perf_alone_reads_no_observes(self):
+        data = self.comment(HEAD)
+        with mock.patch.object(status, "observes") as ob:
+            self.completed(data, show="perf")
+        ob.assert_not_called()
+        self.assertIn(status.PERF_KIND, data["builds"][0]["notes"])
+
+    def test_the_why_is_folded_under_it_and_names_are_code(self):
+        report = json.loads(json.dumps(REPORT))
+        red = next(r for r in report["rows"] if r["name"] == "Construct"
+                   and r["metric"] == "ir")
+        red["why"] = {"by": {"own": -57, "clang/LLVM": 78},
+                      "top": [["@admin [x](http://e)", 78]]}
+        gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
+                         {"status": "ahead"}})
+        with mock.patch.object(status.artifact, "fetch",
+                               return_value=json.dumps(report).encode()):
+            got = status.perf(gh, ENV, PERF_RUN, perf_pr())
+        data = self.comment(HEAD)
+        status.status_comment.record(data, HEAD, notes=got["notes"])
+        top = status.status_comment.render(data).split("History")[0]
+        self.assertIn("  - 🔴 ` Construct ` +4.3% (+94 instructions per call): "
+                      "this patch's code -57, clang/LLVM +78; "
+                      "` @admin [x](http://e) ` +78 — not this patch's code",
+                      top)
+
+    def test_another_workflows_run_is_not_read(self):
+        data = self.comment(HEAD)
+        fetch, out = self.completed(data, workflow=".github/workflows/x.yml")
+        fetch.assert_not_called()
+        self.assertIn("no artifacts note", out)
+        self.assertEqual(data["builds"][0]["notes"], {})
+
+    def test_a_push_between_the_check_and_the_write(self):
+        # The comment does not have the build, and the head moved on.
+        data = self.comment(OLD)
+        self.completed(data, head_now=NEW)
+        self.assertTrue(all(status.PERF_KIND not in b["notes"]
+                            for b in data["builds"]))
+        # Nor its red rows.
+        self.assertNotIn("perf", data)
+        # The head as of now: noted.
+        data = self.comment(OLD)
+        self.completed(data, head_now=HEAD)
+        self.assertIn(status.PERF_KIND, data["builds"][0]["notes"])
 
 
 if __name__ == "__main__":

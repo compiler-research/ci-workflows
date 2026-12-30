@@ -1,0 +1,340 @@
+name: Benchmarks (reusable)
+
+# Measures a pull request against its base in one job and writes the
+# benchmark-report artifact that ci-status's Perf line reads
+# (docs/benchmarks.md). A caller names a CMake preset that configures and
+# builds one side, and the command that runs its cases; this workflow
+# checks out both sides, builds them, measures them with
+# benchmark-measure, merges and compares the records. The base's settings
+# (thresholds, renames and the watch file of hot and categorized rows) are
+# used, so that a pull request's own edit of them applies from the next
+# pull request on. The job runs the pull request's code, which could
+# change anything the compare step reads: the gate stops an honest
+# regression, and is no security boundary (docs/benchmarks.md, what the
+# gate is).
+#
+# It needs a pull_request event, and does nothing while the repository
+# variable BENCHMARKS_DISABLED is 1. It builds twice and runs the cases
+# under callgrind: give the caller's workflow a concurrency group that
+# cancels a superseded push. A caller that requires actions/all-passed
+# lists the job under its ignore (e.g. `ignore: benchmarks / *`): the
+# job is report only, unless thresholds.json gates, and all-passed fails
+# on a job it does not wait for that is still running or failed. A
+# caller that gates puts the job in all-passed's needs instead, or
+# requires its check, or the gate never blocks a merge.
+#
+#   benchmarks:
+#     if: github.event_name == 'pull_request'
+#     uses: compiler-research/ci-workflows/.github/workflows/benchmarks.yml@main
+#     permissions: {contents: read, pull-requests: read}
+#     with:
+#       cmake-preset: benchmarks
+#       bench-command: build/bin/CppInterOpTests --bench
+
+on:
+  workflow_call:
+    inputs:
+      cmake-preset:
+        type: string
+        required: true
+        description: >-
+          The configure and build preset of the repository's
+          CMakePresets.json that builds one side, run in that side's
+          checkout with ccache as the compiler launcher. The head must
+          build. A base without it (a pull request that adds it), or that
+          does not build, is not measured: the head runs alone, and the
+          Perf line says so.
+      bench-command:
+        type: string
+        required: true
+        description: >-
+          The command that runs the cases, each in a region of its name
+          (docs/benchmarks.md, the region API), relative to a checkout.
+      startup-args:
+        type: string
+        default: ''
+        description: >-
+          Arguments to bench-command that start up and exit, timed as the
+          start-up process (time and peak RSS, 5 runs); empty: none.
+      hot-args:
+        type: string
+        default: ''
+        description: >-
+          Arguments to bench-command that run the hot cases alone, timed per
+          case (hot-repetitions runs); empty: none.
+      hot-repetitions:
+        type: string
+        default: '15'
+        description: Runs a side of the hot cases' time.
+      watch-file:
+        type: string
+        default: ''
+        description: >-
+          bench-watch.json, as the build preset leaves it in a checkout
+          (hot rows, watched functions, categories); the base's is used,
+          and a base without it means none, with a notice.
+      thresholds:
+        type: string
+        default: .github/benchmarks/thresholds.json
+        description: >-
+          The thresholds and gate (docs/benchmarks.md), read from the base.
+      renames:
+        type: string
+        default: .github/benchmarks/renames.json
+        description: The renamed rows, read from the base, as thresholds.
+      text-of:
+        type: string
+        default: ''
+        description: One library of a checkout whose .text size is a row.
+      check-mode-file:
+        type: string
+        default: ''
+        description: >-
+          A header the build generates in a checkout that says the check
+          mode (e.g. build/include/CppInterOp/Config.h), with
+          check-mode-macro: when base and head differ, their costs are not
+          comparable and nothing is measured, which the Perf line says. A
+          side without the file or the macro is off.
+      check-mode-macro:
+        type: string
+        default: ''
+        description: The macro of check-mode-file, 1 when checks are on.
+      llvm-version:
+        type: string
+        default: ''
+        description: >-
+          With an LLVM major, setup-llvm provisions it before the builds
+          (LLVM_DIR, Clang_DIR); empty: none.
+      env-label:
+        type: string
+        default: gh-ubuntu-24.04-x86_64-r1
+        description: The run records' environment label.
+      timeout-minutes:
+        type: number
+        default: 120
+
+permissions:
+  contents: read
+
+jobs:
+  benchmarks:
+    name: benchmarks
+    if: vars.BENCHMARKS_DISABLED != '1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+      pull-requests: read    # the rows the CI users accepted (/ci perf)
+    steps:
+      # The actions run from the commit that defines this workflow, the one
+      # the caller's uses: resolved to, as ci-status.yml's do: job.workflow_*
+      # (docs.github.com/en/actions/reference/workflows-and-actions/
+      # contexts). Without them (GitHub Enterprise Server), or on an event
+      # that is no pull request, the job stops before it builds anything.
+      - name: Find this workflow's commit
+        env:
+          REPO: ${{ job.workflow_repository }}
+          SHA: ${{ job.workflow_sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "::error title=benchmarks::a pull_request event is needed, not $EVENT"
+            exit 1
+          fi
+          if [[ ! "${REPO}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ||
+                ! "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error title=benchmarks::no commit to run the actions at"
+            exit 1
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .ci-workflows
+          persist-credentials: false
+      # The head side is the merge commit, what the pull request adds to
+      # its base; the records name the pull request's head. The base is the
+      # merge commit's first parent, the base the merge was made on, which
+      # the event's base.sha can lag.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: head
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Find the base
+        id: sides
+        run: |
+          base="$(git -C head rev-parse HEAD^1)"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ steps.sides.outputs.base }}
+          path: base
+          persist-credentials: false
+
+      - name: Install valgrind, ninja and ccache
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -q
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends valgrind ninja-build ccache
+
+      # setup-llvm reads the recipes of ci-workflows' main, as its own
+      # setup-recipe@main does.
+      - name: Setup LLVM ${{ inputs.llvm-version }}
+        if: inputs.llvm-version != ''
+        uses: ./.ci-workflows/actions/setup-llvm
+        with:
+          version: ${{ inputs.llvm-version }}
+          os: ubuntu-24.04
+
+      # ccache shares the objects of the two sides of this job only; CMake
+      # reads the launchers from the environment, so a preset need not
+      # name it.
+      - name: Build both sides
+        id: build
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          PRESET: ${{ inputs.cmake-preset }}
+          WATCH_FILE: ${{ inputs.watch-file }}
+          MODE_FILE: ${{ inputs.check-mode-file }}
+          MODE_MACRO: ${{ inputs.check-mode-macro }}
+        run: |
+          set -eo pipefail
+          [ -n "$PRESET" ] || { echo "::error title=benchmarks::cmake-preset is empty"; exit 1; }
+          build() {
+            (cd "$1" && cmake --preset "$PRESET" && cmake --build --preset "$PRESET")
+          }
+          # 0: the side lists the configure preset; 1: it has none (no
+          # CMakePresets.json, or not among its presets); 2: its presets
+          # do not load.
+          has_preset() {
+            local list
+            [ -f "$1/CMakePresets.json" ] || return 1
+            list="$(cd "$1" && cmake --list-presets=configure)" || return 2
+            list="$(sed -n 's/^  "\([^"]*\)".*/\1/p' <<< "$list")"
+            grep -Fqx -- "$PRESET" <<< "$list" || return 1
+          }
+          build head
+          # The base's failures are not the pull request's: the head runs
+          # alone, and the report says the base was not measured (compare
+          # tells a base that recorded nothing, "base-failed", itself).
+          # The head is still measured in full: it must record.
+          base='base'
+          skipped=''
+          rc=0
+          has_preset base || rc=$?
+          if [ "$rc" -eq 1 ]; then
+            base='' skipped=no-base
+            echo "::notice title=benchmarks::the base has no CMake preset $PRESET: the head runs alone"
+          elif [ "$rc" -ne 0 ] || ! build base; then
+            base=''
+            echo "::warning title=benchmarks::the base does not build: the head runs alone"
+          fi
+          # Off unless the header defines the macro to 1.
+          mode() {
+            if [ -n "$MODE_MACRO" ] && [ -f "$1/$MODE_FILE" ] &&
+               grep -Eq "^#define $MODE_MACRO 1([[:space:]]|\$)" "$1/$MODE_FILE"; then
+              echo on
+            else
+              echo off
+            fi
+          }
+          if [ -n "$base" ] && [ -n "$MODE_FILE" ] &&
+             [ "$(mode "$base")" != "$(mode head)" ]; then
+            echo "::notice title=benchmarks::check mode differs: base $(mode "$base"), head $(mode head); not measured"
+            skipped=check-mode
+          fi
+          watch=''
+          if [ -n "$base" ] && [ -n "$WATCH_FILE" ]; then
+            if [ -f "$base/$WATCH_FILE" ]; then
+              watch="$RUNNER_TEMP/bench-watch.json"
+              cp "$base/$WATCH_FILE" "$watch"
+            else
+              echo "::notice title=benchmarks::the base has no $WATCH_FILE: no hot rows, watched functions or categories"
+            fi
+          fi
+          {
+            echo "base=$base"
+            echo "skipped=$skipped"
+            echo "watch=$watch"
+          } >> "$GITHUB_OUTPUT"
+
+      # One process per side runs every case, each in a region; callgrind
+      # once (it counts the same every time), the others interleaved. A
+      # head that records nothing fails its step; a base's step gives a
+      # warning, and a metric the base recorded none of is not measured.
+      # Without a base, the head runs alone.
+      - name: Count instructions
+        id: ir
+        if: steps.build.outputs.skipped != 'check-mode'
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: callgrind
+          repetitions: '1'
+          command: head/${{ inputs.bench-command }}
+          base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          env-label: ${{ inputs.env-label }}
+          keep-dumps: 'true'
+      - name: Count allocations
+        if: steps.build.outputs.skipped != 'check-mode'
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: alloc
+          command: head/${{ inputs.bench-command }}
+          base-command: ${{ steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) || '' }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          env-label: ${{ inputs.env-label }}
+      - name: Time the start-up
+        if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != ''
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: time
+          repetitions: '5'
+          command: head/${{ inputs.bench-command }} ${{ inputs.startup-args }}
+          base-command: ${{ steps.build.outputs.base && format('{0}/{1} {2}', steps.build.outputs.base, inputs.bench-command, inputs.startup-args) || '' }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          process-name: start-up
+          env-label: ${{ inputs.env-label }}
+          text-of: ${{ inputs.text-of && format('head/{0}', inputs.text-of) || '' }}
+          base-text-of: ${{ inputs.text-of && steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.text-of) || '' }}
+      - name: Time the hot cases
+        if: steps.build.outputs.skipped != 'check-mode' && inputs.hot-args != ''
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: time
+          repetitions: ${{ inputs.hot-repetitions }}
+          command: head/${{ inputs.bench-command }} ${{ inputs.hot-args }}
+          base-command: ${{ steps.build.outputs.base && format('{0}/{1} {2}', steps.build.outputs.base, inputs.bench-command, inputs.hot-args) || '' }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          process-name: hot cases
+          env-label: ${{ inputs.env-label }}
+
+      # The head's first: its glob would take the base's merged record.
+      # A side not measured has a record of no results, and the report
+      # says why.
+      - name: Merge the head's records
+        id: head
+        uses: ./.ci-workflows/actions/benchmark-collect
+        with:
+          inputs: ${{ runner.temp }}/record-*.json
+          env-label: ${{ inputs.env-label }}
+      - name: Merge the base's records
+        id: base
+        uses: ./.ci-workflows/actions/benchmark-collect
+        with:
+          inputs: ${{ runner.temp }}/base-record-*.json
+          commit: ${{ steps.sides.outputs.base }}
+          env-label: ${{ inputs.env-label }}
+      - name: Compare
+        uses: ./.ci-workflows/actions/benchmark-compare
+        with:
+          base: ${{ steps.base.outputs.record }}
+          head: ${{ steps.head.outputs.record }}
+          dumps: ${{ steps.ir.outputs.dumps }}
+          watch: ${{ steps.build.outputs.watch }}
+          skipped: ${{ steps.build.outputs.skipped }}
+          thresholds: base/${{ inputs.thresholds }}
+          renames: base/${{ inputs.renames }}
