@@ -3,7 +3,7 @@
 
   publish.py --mode nightly --records DIR --remote URL --branch B
              --env-label L --commit SHA --event E --ref REF
-             --default-ref REF
+             --default-ref REF [--watch FILE]
 
 For a publish job only (docs/benchmarks.md, Nightly): it runs no
 consumer code. A mode makes the files to add from its input, and
@@ -11,7 +11,8 @@ refuses an event it is not for; the append is the modes' own.
 
 nightly: the records of the measurement job's artifact, on schedule, or
 on workflow_dispatch of the default branch: head.json and base.json,
-regular files, nothing else. Both are checked before anything is
+regular files, and watch/, whose bench-watch.json action.yml passes as
+--watch, nothing else. Both are checked before anything is
 written: schema 1, the run's commit and environment label, at most
 MAX_BYTES and MAX_RESULTS results. A record of no results (a side that
 did not build) is left out. Each goes to
@@ -81,7 +82,8 @@ def nightly(a) -> dict:
             and a.ref == a.default_ref):
         warn(f"not on {a.event} of {a.ref}: nothing published")
         return {}
-    paths = sorted(Path(a.records).iterdir())
+    # watch/ holds the watch file, which action.yml passes as --watch.
+    paths = sorted(p for p in Path(a.records).iterdir() if p.name != "watch")
     # Why: the artifact is the measuring job's, which runs the
     # repository's code; its names reach the log.
     if any(p.name not in NAMES or p.is_symlink() or not p.is_file()
