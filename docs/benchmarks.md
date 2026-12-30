@@ -110,7 +110,7 @@ wrong label leaves the job queued.
 ```
 - **Perf:** 🔴 1 · 🟢 367 · ⚪ 1 — instructions per call, head-to-head vs `688cff6` on `gh-ubuntu-24.04-x86_64-r1`; worst ` GetFunctionAddress_str ` +3.6% · ` start-up `: RSS 182.1 ± 0.3 → 182.4 ± 0.2 MiB (+0.2%, ≤ 2%) · time 413.3 ± 15.3 → 418.0 ± 12.9 ms (+1.1%, ≤ 10%) · rebuild noise not measured yet · accept: ` /ci perf accept GetFunctionAddress_str ` or `/ci perf accept all` · [run](…) · [?](…)
   <details><summary>Where it moved</summary>
-  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): this patch's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
+  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): the project's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
   </details>
   <details><summary>Watched functions</summary>
   - 🔴 ` Cpp::GetFunctionAddress ` in ` GetFunctionAddress_str `: 3,410 → 3,528 inclusive (+3.5%), 412 → 530 self instructions per call
@@ -170,14 +170,20 @@ both built and run in the same job.
   the pull request. The two time steps share their metrics: one of them
   that crashed on the base only leaves its rows n/c.
 - **Where it moved**, folded under the line, for 🔴 rows: the
-  change in instructions per call by where they ran. **this patch's
-  code** is the project's own library (functions outside clang and LLVM
-  in it); **clang/LLVM** is clang and LLVM code linked into it;
-  **libstdc++**, **libc** (with the dynamic loader) and **other** are
-  the rest. Then the two functions that changed most. "Not this patch's
-  code" says the project's own code did not grow: the cost moved into
-  clang, LLVM or the C library, which a rebuild or a different inlining
-  can do.
+  change in instructions per call by where they ran. **the project's
+  code** is the project's own library, all of it, not only what the pull
+  request changed, but for **clang/LLVM**: the functions in it whose
+  qualified name (return type and template arguments aside) starts with
+  `clang::` or `llvm::`. The split is by namespace, not by what was
+  linked: a template of LLVM's instantiated in the project's code is
+  LLVM's, and code inlined into the project's functions is the
+  project's.
+  **libstdc++**, **libc** (with the dynamic loader) and **other** are the
+  rest. Then the two functions that changed most, by name: all
+  instantiations of a template add up, and a lambda counts under its
+  function. "Not the project's code" says the project's own code did not
+  grow: the cost moved into clang, LLVM or the C library, which a
+  rebuild or a different inlining can do.
 - **Watched functions**, folded under the line whenever the repository
   watches some ([hot rows](#hot-rows-and-watched-functions)): each
   watched function in each hot case, base → head, its inclusive
@@ -221,7 +227,7 @@ The nightly, and the reading of its records in `benchmark-compare`, come
 together in a later change. Until then every row is judged by the plain
 rule, more than 2%, and the Perf line says "rebuild noise not measured
 yet", without a warning: a red row can be such a row, which "Where it
-moved" may show ("not this patch's code").
+moved" may show ("not the project's code").
 
 ## Hot rows and watched functions
 
@@ -293,21 +299,33 @@ need for debug info.
 
 - **What is compared.** Git's hunk header names the function each change
   to a C or C++ source (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`,
-  `.hxx`, `.inc`) is in. In each row whose dumps have a function of that
-  name on both sides, its inclusive instructions per call of the row
-  (with what it calls), base → head. A name matches every overload, and
-  the largest counts, as for
+  `.hxx`, `.inc`) is in, until an added line that starts a line (no
+  indentation, or an attribute such as `[[nodiscard]]`) defines another
+  function, as all of a new file's do; a declaration (a `;` before a
+  `{`) or a closing brace there ends the function. In each row whose
+  head's dump has a function of that name, its inclusive instructions per
+  call of the row (with what it calls), base → head. A function the
+  row's base dump has not is new in that row (new is decided row by row):
+  its whole cost is the change, shown as "new". A name matches every
+  overload, and the largest counts, as for
   [watched functions](#hot-rows-and-watched-functions).
-- **The threshold.** Of the rows that moved by at least 20 instructions
-  per call and 10% of the larger side, the one that moved most is
-  annotated; the message says how many other rows moved that far, and
-  which way. On CppInterOp, rebuild noise moved 2 of 742 (row, function)
-  points of functions a pull request did not change that far.
+- **The threshold.** A row counts when the function moved in it by at
+  least 20 instructions per call the way the Perf line judged the row's
+  instructions, by its own threshold: dearer in a 🔴 row, cheaper in a 🟢
+  one. Of those, the row where the function got dearer most is
+  annotated, a warning, else the one where it got cheaper most, a
+  notice; the message says how many other rows counted, and which way.
+  A function that moved in a ⚪ row (an interpreter's start-up, which
+  moved 0.0%), or against its row (dearer in a 🟢 row), is not
+  annotated.
 - **The limits.** GitHub shows 10 warnings of a step (and, in practice,
-  10 notices): the 10 of each that moved most are annotated. The step
-  summary's table lists every function git names, the row that moved
-  most and why it is not annotated. annotate.py finds no function name
-  for a change in a new file or in an operator, or in a file whose name
+  10 notices): the 10 of each that moved most are annotated, once per
+  name. New functions are ranked by their own (self) instructions, as
+  their inclusive ones count again the new functions they call, and
+  take at most 3 of the warnings, so that they do not crowd out the
+  changed ones. The step summary's table lists every function named, the
+  row that moved most and why it is not annotated. annotate.py finds no
+  function name for a change in an operator, or in a file whose name
   git quotes (one with `"` or `\`): these are in neither. For a change in
   a class body, git gives the class's line, which names no function, or
   a function above it, which is then compared in its place. The lines
@@ -316,13 +334,14 @@ need for debug info.
 - **What it cannot tell.** It names the function, not the edit: of
   several hunks in one function it cannot tell which moved the cost, and
   the annotation spans them all. A function inlined into every caller has
-  no cost of its own ("not in both sides' dumps"); a new function has no
-  base. Code no row runs costs nothing on either side: an error path
-  without its `E` row, or a trace path that is off; no annotation there
-  means not measured, not unchanged. The name is git's guess, from the
-  line above the hunk, so a hunk that edits a function's first line is
-  given the function before; and a function of the same name elsewhere
-  (another class's) matches too.
+  no cost of its own ("not in the head's dumps"); one the base inlined
+  and the head calls is "new". Code no row runs costs nothing on either
+  side: an error path without its `E` row, or a trace path that is off;
+  no annotation there means not measured, not unchanged. The name is
+  git's guess, from the line above the hunk, so a hunk that edits an
+  indented first line of a function is given the function before; and
+  a function of the same name elsewhere (another class's) matches too. A
+  method defined in its class's body, indented, is not named.
 
 Annotations never fail the job: what goes wrong is a warning.
 

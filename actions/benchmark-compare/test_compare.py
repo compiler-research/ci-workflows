@@ -143,18 +143,18 @@ class TestOnTheFixtures(unittest.TestCase):
     def test_where_it_moved_from_the_dumps(self):
         why = bench_report.why(full_report(), code)
         self.assertEqual(why[0], (
-            "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call): this "
-            "patch's code +1842, libstdc++ +64, libc +295, other +10; "
+            "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call): the "
+            "project's code +1842, libstdc++ +64, libc +295, other +10; "
             "` Cpp::IsSubclass ` +1842, ` _int_malloc ` +206; time 204.9 ± "
             "33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 5%)"))
         # Construct's +94 is clang's and libc's: a rebuild's doing. Its
         # -16 at 0x000000000c221e80, a function with no symbol, is not
         # named.
         self.assertIn("🔴 ` Construct ` +4.3% (+94 instructions per call): "
-                      "this patch's code -14, clang/LLVM +74, libc +26, "
+                      "the project's code -14, clang/LLVM +74, libc +26, "
                       "other +8; ` llvm::FoldingSetNodeID::AddNodeID ` +31, "
-                      "` llvm::FoldingSet::NodeEquals ` +15 — not this "
-                      "patch's code", why)
+                      "` llvm::FoldingSet::NodeEquals ` +15 — not the "
+                      "project's code", why)
 
     def test_the_watched_functions(self):
         got = {(w["symbol"], w["case"]): (w["base"], w["head"], w["class"])
@@ -420,15 +420,31 @@ totals: 0
 """
 
 
+# CppInterOp#1251's IsSmartPtrType: clang's DenseMap probe instantiated
+# into the own library, a name with a return type.
+LLVM_IN_OWN = """desc: Ops: 1
+events: Ir
+ob=(1) /b/lib/libCppInterOp.so.23
+fl=(1) ???
+fn=(1) std::pair<llvm::detail::DenseMapPair<clang::Decl const*, unsigned \
+int>*, bool> llvm::DenseMapBase<llvm::DenseMap<clang::Decl const*, unsigned \
+int>, clang::Decl const*, unsigned int>::try_emplace<unsigned int>(clang::\
+Decl const* const&, unsigned int&&)
+1 {probe}
+fn=(2) Cpp::IsSmartPtrType(void*)
+1 {own}
+"""
+
+
 class TestAttribution(unittest.TestCase):
-    def dumps(self, base, head):
+    def dumps(self, base, head, text=DUMP):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         for side, cost in (("base", base), ("head", head)):
             Path(d.name, side).mkdir()
             with gzip.open(Path(d.name, side, bench_record.dump_file("x")),
                            "wt") as fh:
-                fh.write(DUMP.format(**cost))
+                fh.write(text.format(**cost))
         return d.name
 
     def test_by_origin_per_op(self):
@@ -447,6 +463,14 @@ class TestAttribution(unittest.TestCase):
             self.assertEqual(compare.attribution(d, "y", []), {})
         self.assertIn("no attribution", out.getvalue())
 
+    def test_clang_and_llvm_code_in_the_own_library(self):
+        d = self.dumps({"probe": 100, "own": 10}, {"probe": 334, "own": 4},
+                       LLVM_IN_OWN)
+        got = compare.attribution(d, "x", ["libCppInterOp.so"])
+        self.assertEqual(got["by"], {"clang/LLVM": 234, "own": -6})
+        self.assertEqual(got["top"], [["llvm::DenseMapBase::try_emplace", 234],
+                                      ["Cpp::IsSmartPtrType", -6]])
+
     def test_names_a_comment_can_show(self):
         self.assertEqual(compare.short(
             "llvm::SmallVectorImpl<std::pair<int, char> >::operator=("
@@ -454,6 +478,9 @@ class TestAttribution(unittest.TestCase):
             "llvm::SmallVectorImpl::operator=")
         self.assertEqual(compare.short("Cpp::GetCompleteName[abi:cxx11]("
                                        "void*)"), "Cpp::GetCompleteName")
+        self.assertEqual(compare.short(
+            "R<S<int> > R<S<int> >::P::operator()<S<int>&>(S<int>&) "
+            "[clone .isra.0]"), "R::P::operator()")
 
 
 MIB = 1 << 20

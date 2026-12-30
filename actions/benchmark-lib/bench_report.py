@@ -64,7 +64,7 @@ WATCH = ("real_time", "peak_rss")
 # the head]).
 OPTIONAL = {"accepted", "why", "spread", "hot", "category"}
 ORIGINS = ("own", "clang/LLVM", "libstdc++", "libc", "other")
-ORIGIN = {"own": "this patch's code"}
+ORIGIN = {"own": "the project's code"}
 MAX_TOP, MAX_WHY = 2, 8
 MAX_RED = 200       # status_comment.MAX_PERF_NAMES
 MAX_PROCESSES = 3   # the processes whose RSS and time the note shows
@@ -378,7 +378,7 @@ def why(report: dict, code) -> list:
             line += "; " + ", ".join(f"{code(f)} {d:+.0f}"
                                      for f, d in w["top"])
         if "by" in w and w["by"].get("own", 0) <= 0 < rise(r):
-            line += " — not this patch's code"
+            line += " — not the project's code"
         if r["name"] in times:
             x = times[r["name"]]
             line += "; time " + spread(x, limit(report, x))

@@ -344,6 +344,7 @@ jobs:
           commit: ${{ steps.sides.outputs.base }}
           env-label: ${{ env.BENCH_ENV_LABEL }}
       - name: Compare
+        id: compare
         uses: ./.ci-workflows/actions/benchmark-compare
         with:
           base: ${{ steps.base.outputs.record }}
@@ -362,6 +363,8 @@ jobs:
         continue-on-error: true
         env:
           DUMPS: ${{ steps.ir.outputs.dumps }}
+          REPORT: ${{ steps.compare.outputs.report-path }}
         run: |
           python3 .ci-workflows/actions/benchmark-compare/annotate.py \
-            --dumps "$DUMPS" --checkout head --summary "$GITHUB_STEP_SUMMARY"
+            --dumps "$DUMPS" --checkout head --report "$REPORT" \
+            --summary "$GITHUB_STEP_SUMMARY"
