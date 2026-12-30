@@ -293,21 +293,33 @@ need for debug info.
 
 - **What is compared.** Git's hunk header names the function each change
   to a C or C++ source (`.c`, `.cc`, `.cpp`, `.cxx`, `.h`, `.hpp`,
-  `.hxx`, `.inc`) is in. In each row whose dumps have a function of that
-  name on both sides, its inclusive instructions per call of the row
-  (with what it calls), base → head. A name matches every overload, and
-  the largest counts, as for
+  `.hxx`, `.inc`) is in, until an added line that starts a line (no
+  indentation, or an attribute such as `[[nodiscard]]`) defines another
+  function, as all of a new file's do; a declaration (a `;` before a
+  `{`) or a closing brace there ends the function. In each row whose
+  head's dump has a function of that name, its inclusive instructions per
+  call of the row (with what it calls), base → head. A function the
+  row's base dump has not is new in that row (new is decided row by row):
+  its whole cost is the change, shown as "new". A name matches every
+  overload, and the largest counts, as for
   [watched functions](#hot-rows-and-watched-functions).
-- **The threshold.** Of the rows that moved by at least 20 instructions
-  per call and 10% of the larger side, the one that moved most is
-  annotated; the message says how many other rows moved that far, and
-  which way. On CppInterOp, rebuild noise moved 2 of 742 (row, function)
-  points of functions a pull request did not change that far.
+- **The threshold.** A row counts when the function moved in it by at
+  least 20 instructions per call the way the Perf line judged the row's
+  instructions, by its own threshold: dearer in a 🔴 row, cheaper in a 🟢
+  one. Of those, the row where the function got dearer most is
+  annotated, a warning, else the one where it got cheaper most, a
+  notice; the message says how many other rows counted, and which way.
+  A function that moved in a ⚪ row (an interpreter's start-up, which
+  moved 0.0%), or against its row (dearer in a 🟢 row), is not
+  annotated.
 - **The limits.** GitHub shows 10 warnings of a step (and, in practice,
-  10 notices): the 10 of each that moved most are annotated. The step
-  summary's table lists every function git names, the row that moved
-  most and why it is not annotated. annotate.py finds no function name
-  for a change in a new file or in an operator, or in a file whose name
+  10 notices): the 10 of each that moved most are annotated, once per
+  name. New functions are ranked by their own (self) instructions, as
+  their inclusive ones count again the new functions they call, and
+  take at most 3 of the warnings, so that they do not crowd out the
+  changed ones. The step summary's table lists every function named, the
+  row that moved most and why it is not annotated. annotate.py finds no
+  function name for a change in an operator, or in a file whose name
   git quotes (one with `"` or `\`): these are in neither. For a change in
   a class body, git gives the class's line, which names no function, or
   a function above it, which is then compared in its place. The lines
@@ -316,13 +328,14 @@ need for debug info.
 - **What it cannot tell.** It names the function, not the edit: of
   several hunks in one function it cannot tell which moved the cost, and
   the annotation spans them all. A function inlined into every caller has
-  no cost of its own ("not in both sides' dumps"); a new function has no
-  base. Code no row runs costs nothing on either side: an error path
-  without its `E` row, or a trace path that is off; no annotation there
-  means not measured, not unchanged. The name is git's guess, from the
-  line above the hunk, so a hunk that edits a function's first line is
-  given the function before; and a function of the same name elsewhere
-  (another class's) matches too.
+  no cost of its own ("not in the head's dumps"); one the base inlined
+  and the head calls is "new". Code no row runs costs nothing on either
+  side: an error path without its `E` row, or a trace path that is off;
+  no annotation there means not measured, not unchanged. The name is
+  git's guess, from the line above the hunk, so a hunk that edits an
+  indented first line of a function is given the function before; and
+  a function of the same name elsewhere (another class's) matches too. A
+  method defined in its class's body, indented, is not named.
 
 Annotations never fail the job: what goes wrong is a warning.
 

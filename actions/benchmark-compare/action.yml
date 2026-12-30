@@ -51,6 +51,11 @@ outputs:
   regressions:
     description: The number of red rows.
     value: ${{ steps.compare.outputs.regressions }}
+  report-path:
+    description: >-
+      The report (report.json) when the step wrote one, else empty: for
+      annotate.py's --report.
+    value: ${{ steps.compare.outputs.report-path }}
 
 runs:
   using: composite
@@ -80,6 +85,8 @@ runs:
         # Why: hashFiles() sees the workspace only, not RUNNER_TEMP.
         if [ -f "$RUNNER_TEMP/benchmark-report/report.json" ]; then
           echo "report=true" >> "$GITHUB_OUTPUT"
+          echo "report-path=$RUNNER_TEMP/benchmark-report/report.json" \
+            >> "$GITHUB_OUTPUT"
         fi
         exit "$rc"
     - name: Upload the report
