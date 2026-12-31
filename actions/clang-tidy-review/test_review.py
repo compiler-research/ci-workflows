@@ -73,13 +73,15 @@ class FileCase(unittest.TestCase):
     TEXT = "int a;\nint  b ;\nint c;\nint d;\n"
 
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp()).resolve()
+        # Its cleanup also deletes git's read-only objects on Windows.
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.dir = Path(d.name).resolve()
         self.file = self.dir / "lib" / "a.cpp"
         self.file.parent.mkdir()
         self.file.write_bytes(self.TEXT.encode())  # offsets are bytes
-
-    def tearDown(self):
-        shutil.rmtree(self.dir)
+        for args in (["init", "-q"], ["add", "."]):
+            subprocess.run(["git", *args], cwd=self.dir, check=True)
 
     def offset(self, line, col):
         rows = self.TEXT.split("\n")[:line - 1]
@@ -143,6 +145,14 @@ class TestFindings(FileCase):
         self.assertEqual(f["notes"], [{"path": "", "line": 0, "column": 0,
                                        "source": "",
                                        "message": "declared here"}])
+
+    def test_a_file_git_does_not_track_is_outside_too(self):
+        # CI installs LLVM in the checkout: install/include/llvm/IR/User.h.
+        other = self.dir / "install" / "x.h"
+        other.parent.mkdir()
+        other.write_bytes(self.TEXT.encode())
+        self.assertEqual(review.findings([self.diag(1, 1, path=other)],
+                                         self.dir, {}), [])
 
 
 class TestOutcome(unittest.TestCase):
@@ -427,6 +437,7 @@ class TestShownFixes(FileCase):
     def test_a_fix_in_another_file_of_the_tree_is_shown(self):
         other = self.dir / "lib" / "b.h"
         other.write_bytes(b"int b;\n")
+        subprocess.run(["git", "add", "."], cwd=self.dir, check=True)
         d = self.diag(2, 1, [(4, 1, "c")])
         d["DiagnosticMessage"]["Replacements"][0]["FilePath"] = str(other)
         _, fixes = self.run_one(d, [[1, 4]])

@@ -240,11 +240,16 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
     A finding is in the diff when it sits on a line the pull request added;
     only those can carry an inline comment. Others -- a finding in a header
     the change does not touch, say -- are kept for the summary. Findings
-    outside the repository are dropped, and so are note locations there:
-    nothing the pull request can act on, and no path to show. Each keeps
-    the text of its line, for post.py to show under it.
+    outside the repository's files are dropped, and so are note locations
+    there: nothing the pull request can act on, and no path to show. Its
+    files are those git tracks in \\p root itself, not LLVM installed in
+    the checkout, say, nor a submodule's. Each keeps the text of its line,
+    for post.py to show under it.
     """
     sources: dict[str, Source | None] = {}
+    tracked = set(subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True,
+        errors="replace", check=True).stdout.split("\0"))
 
     def source(path: str):
         if path not in sources:
@@ -256,9 +261,10 @@ def findings(diagnostics, root: Path, changed: dict) -> list[dict]:
 
     def relative(path: str) -> str:
         try:
-            return Path(path).resolve().relative_to(root).as_posix()
+            rel = Path(path).resolve().relative_to(root).as_posix()
         except ValueError:
             return ""
+        return rel if rel in tracked else ""
 
     out, seen = [], set()
     for diag in diagnostics:
