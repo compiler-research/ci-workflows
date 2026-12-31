@@ -93,7 +93,7 @@ HOT_T = {"ir": 1.0, "allocs": 0.0, "retained_bytes": 0.0, "real_time": 5.0}
 UNIT = {"ir": "%", "allocs": " per call", "retained_bytes": " B per call",
         "real_time": "%"}
 ALLOC_STEP = 0.5          # per op
-TEXT_STEP = 4096          # bytes
+TEXT_STEP = bench_report.TEXT_STEP
 # The metrics compare can make red, of those the schema lets gate.
 GATES = ("ir", "allocs", "text_size")
 SETTINGS = {"threshold", "gate", "hot", "category"}
@@ -498,28 +498,39 @@ def short(fn: str) -> str:
 
 
 def attribution(dumps: str, name: str, own: list) -> dict:
-    """{"by": origin -> delta Ir/op, "top": [[function, delta]]} of \\p
-    name's kept dumps, or {} without them."""
+    """{"by": origin -> delta Ir/op, "top": [[function, delta]], "calls":
+    [[base, head] calls per op of each, or None for the project's own]}
+    of \\p name's kept dumps, or {} without them."""
     f = bench_record.dump_file(name)
+    calls = ({}, {})
     try:
-        (bc, _, bo), (hc, _, ho) = (costs(Path(dumps, s, f))
-                                    for s in ("base", "head"))
+        (bc, _, bo), (hc, _, ho) = (costs(Path(dumps, s, f), n) for s, n
+                                    in zip(("base", "head"), calls))
     except (OSError, ValueError, IndexError) as e:
         print(f"::warning title=benchmark-compare::{name}: no attribution:"
               f" {e}")
         return {}
-    by, fns = defaultdict(float), defaultdict(float)
+    by, fns, mine = defaultdict(float), defaultdict(float), set()
     for cost, ops, sign in ((bc, bo, -1), (hc, ho, 1)):
         for (ob, fn), v in cost.items():
-            by[origin(ob, fn, own)] += sign * v / ops
+            o = origin(ob, fn, own)
+            by[o] += sign * v / ops
             fns[short(fn)] += sign * v / ops
+            if o == "own":
+                mine.add(short(fn))
+    per = (defaultdict(float), defaultdict(float))
+    for p, c, ops in zip(per, calls, (bo, ho)):
+        for fn, n in c.items():
+            p[short(fn)] += n / ops
     # A function with no symbol is an address, which names nothing.
     top = sorted(((f, round(d)) for f, d in fns.items()
                   if round(d) and bench_record.NAME.fullmatch(f)
                   and not re.fullmatch(r"0x[0-9a-f]+", f)),
                  key=lambda t: -abs(t[1]))[:bench_report.MAX_TOP]
     return {"by": {k: round(v) for k, v in by.items()},
-            "top": [list(t) for t in top]}
+            "top": [list(t) for t in top],
+            "calls": [None if f in mine else [round(p[f], 2) for p in per]
+                      for f, _ in top]}
 
 
 # ---- Markdown --------------------------------------------------------------
@@ -676,12 +687,16 @@ def main(argv=None) -> int:
                                       else ""), flush=True)
     bench_report.check(report, report["head_sha"])
     Path(a.report).write_text(json.dumps(report, indent=1) + "\n")
-    _, text = bench_report.note(report, a.run_url or "…", code)
+    _, text, folds = bench_report.note(
+        report, a.run_url or "…", code,
+        repo=os.environ.get("GITHUB_REPOSITORY", ""))
     line = f"- **Perf:** {text}"
     if a.note:
         Path(a.note).write_text(line + "\n")
-    md = summary_md(report, cfg, "\n".join(
-        [line] + [f"  - {w}" for w in bench_report.why(report, code)]))
+    md = summary_md(report, cfg, "\n".join([line] + [
+        f"  <details><summary>{s}</summary>\n\n"
+        + "".join(f"  - {t}\n" for t in ls) + "\n  </details>"
+        for s, ls in folds]))
     for path in filter(None, (a.summary,
                               os.environ.get("GITHUB_STEP_SUMMARY"))):
         with open(path, "a", encoding="utf-8") as fh:

@@ -2,14 +2,16 @@
 
 benchmark-compare writes the report; ci-status's privileged job reads it
 from the artifact of a pull request's run, checks it with check(), and
-turns it into one line with note(). Nothing in the report is trusted: the
-classes are taken as given (the note is advisory; the gate is the compare
-job's own conclusion), but every field is checked and every name goes into
-the comment as a code span. See docs/benchmarks.md.
+turns it into one line, and the folds under it, with note(). Nothing in
+the report is trusted: the classes are taken as given (the note is
+advisory; the gate is the compare job's own conclusion), but every field
+is checked and every name goes into the comment as a code span. See
+docs/benchmarks.md.
 """
 
 import math
 import re
+import urllib.parse
 
 from bench_record import ENV, METRICS, NAME, SHA, Invalid, finite, loads
 
@@ -59,7 +61,9 @@ WATCH = ("real_time", "peak_rss")
 # A row may also say that the CI users accepted it ("accepted": true,
 # /ci perf accept), why it moved ("why": its change in instructions per
 # call by origin, from benchmark-measure's kept callgrind dumps, with at
-# most MAX_TOP functions that changed most);
+# most MAX_TOP functions that changed most and, added within VERSION 1,
+# "calls": each of those functions' calls per call of the row, [base,
+# head], or null for the project's own);
 # and a WATCH row its runs' spread ("spread": [[mean, sd] of the base, of
 # the head]).
 OPTIONAL = {"accepted", "why", "spread", "hot", "category"}
@@ -68,10 +72,17 @@ ORIGIN = {"own": "the project's code"}
 MAX_TOP, MAX_WHY = 2, 8
 MAX_RED = 200       # status_comment.MAX_PERF_NAMES
 MAX_PROCESSES = 3   # the processes whose RSS and time the note shows
+MAX_SHOWN = 40      # watched functions that moved, in the note's fold
+TEXT_STEP = 4096    # bytes: a .text size row's red and green rule
 DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
         "docs/benchmarks.md")
 NOISE = f"[rebuild noise]({DOCS}#rebuild-noise)"
 HELP = f"[?]({DOCS}#reading-the-perf-line)"
+# The dashboard, which reads the repositories of its app.js's REPO alone:
+# the note links it, and its rows, for them.
+DASHBOARD = "https://compiler-research.org/ci-workflows/benchmarks/"
+BOARD = re.compile(r"compiler-research/[A-Za-z0-9][A-Za-z0-9_.-]*"
+                   r"|vgvassilev/clad")
 
 
 def signed(x) -> bool:
@@ -83,10 +94,14 @@ def signed(x) -> bool:
 
 
 def checked_why(w) -> bool:
-    if not (isinstance(w, dict) and set(w) <= {"by", "top"}):
+    if not (isinstance(w, dict) and set(w) <= {"by", "top", "calls"}):
         return False
     by, top = w.get("by", {}), w.get("top", [])
+    calls = w.get("calls", [None] * len(top))
     return (isinstance(by, dict) and set(by) <= set(ORIGINS)
+            and isinstance(calls, list) and len(calls) == len(top)
+            and all(c is None or isinstance(c, list) and len(c) == 2
+                    and all(map(finite, c)) for c in calls)
             and all(map(signed, by.values()))
             and isinstance(top, list) and len(top) <= MAX_TOP
             and all(isinstance(t, list) and len(t) == 2
@@ -169,6 +184,10 @@ def check(data, head_sha: str) -> dict:
         for k in ("base", "head"):
             if r[k] is not None and not finite(r[k]):
                 raise Invalid(f"{k} is not a finite number >= 0")
+        # Only a gated row the head lost is judged with a side missing.
+        if not ((r["base"] is not None or r["class"] == "nc")
+                and (r["head"] is not None or r["class"] in ("red", "nc"))):
+            raise Invalid("a row of one side is not n/c")
     lost = data.get("unmeasured", [])
     if not (isinstance(lost, list)
             and all(isinstance(m, str) and m in METRICS for m in lost)
@@ -255,15 +274,17 @@ def limit(report: dict, r: dict) -> float:
     return min(own) if own else t[m]
 
 
-def watched_lines(report: dict, code) -> list:
+def watched_lines(report: dict, code, moved: bool = False) -> list:
     """The Watched functions block: one line per function and case, red
-    first, then by how far the inclusive cost rose."""
+    first, then by how far the inclusive cost rose; with \\p moved, of
+    the red and green ones only."""
     def up(x):
         b, h = x["base"], x["head"]
         return h[0] - b[0] if b and h else 0.0
     order = {"red": 0, "green": 1, "info": 3, "nc": 4}     # the rest: 2
     out = []
-    for x in sorted(report.get("watched", []),
+    for x in sorted((x for x in report.get("watched", []) if not moved
+                     or x["class"] in ("red", "green")),
                     key=lambda x: (order.get(x["class"], 2), -up(x))):
         b, h = x["base"], x["head"]
         what = f"{code(x['symbol'])} in {code(x['case'])}"
@@ -356,42 +377,116 @@ def by_category(report: dict, rows: list, code) -> str:
     return " · ".join(out)
 
 
-def why(report: dict, code) -> list:
-    """One line per row with a why, worst first: what the comment folds
-    under the Perf note; \\p code makes a code span."""
-    times = {r["name"]: r for r in report["rows"]
-             if r["metric"] == "real_time" and "spread" in r}
-    rows = sorted((r for r in report["rows"] if "why" in r), key=rise,
-                  reverse=True)[:MAX_WHY]
-    out = []
-    for r in rows:
-        w = r["why"]
-        mark = MARK.get(r["class"], "") + ("" if new(r) else " accepted")
-        line = f"{mark} {code(r['name'])} {delta(r)}"
-        if per_call(r):
-            line += f" ({per_call(r)})"
-        by = {k: v for k, v in w.get("by", {}).items() if abs(v) >= 1}
-        if by:
-            line += ": " + ", ".join(f"{ORIGIN.get(k, k)} {by[k]:+.0f}"
-                                     for k in ORIGINS if k in by)
-        if w.get("top"):
-            line += "; " + ", ".join(f"{code(f)} {d:+.0f}"
-                                     for f, d in w["top"])
-        if "by" in w and w["by"].get("own", 0) <= 0 < rise(r):
-            line += " — not the project's code"
-        if r["name"] in times:
-            x = times[r["name"]]
-            line += "; time " + spread(x, limit(report, x))
-        out.append(line)
-    return out
+def plural(n: float, what: str) -> str:
+    return f"{n:g} {what}{'s' * (n != 1)}"
 
 
-def note(report: dict, url: str, code, commands: bool = False) -> tuple:
-    """(key, text) of the Perf note; \\p code makes a code span. With
-    \\p commands, a new red row brings the /ci perf accept commands that
-    would accept it, ready to copy."""
+def allocate(n: int) -> str:
+    return plural(n, "row") + " allocate" + "s" * (n == 1) + " more"
+
+
+def why(report: dict, r: dict, code, link, allocs: dict) -> str:
+    """Red row \\p r's line, folded under the Perf note: its change by
+    origin, the functions that changed most with their calls, its time,
+    and its allocations if they rose too; \\p link shows a row's name."""
+    mark = MARK.get(r["class"], "") + ("" if new(r) else " accepted")
+    line = f"{mark} {link(r['name'])} {delta(r)}"
+    if per_call(r):
+        line += f" ({per_call(r)})"
+    w = r.get("why", {})
+    by = {k: v for k, v in w.get("by", {}).items() if abs(v) >= 1}
+    if by:
+        line += ": " + ", ".join(f"{ORIGIN.get(k, k)} {by[k]:+.0f}"
+                                 for k in ORIGINS if k in by)
+    if w.get("top"):
+        fns = []
+        for (f, d), c in zip(w["top"], w.get("calls", [None] * MAX_TOP)):
+            fns.append(f"{code(f)} {d:+.0f}")
+            if c and c[0] == c[1] > 0:
+                fns[-1] += f" ({plural(c[1], 'call')}, as before)"
+            elif c and c[0] != c[1]:
+                fns[-1] += f" ({c[0]:g} → {plural(c[1], 'call')})"
+        line += "; " + ", ".join(fns)
+    x = next((x for x in report["rows"] if x["name"] == r["name"]
+              and x["metric"] == "real_time" and "spread" in x), None)
+    if x:
+        line += "; time " + spread(x, limit(report, x))
+    a = allocs.get(r["name"])
+    if a and a["class"] == "red":
+        line += "; allocations " + (
+            delta(a) if a["head"] is None
+            else f"{a['base']:g} → {a['head']:g} per call")
+    return line
+
+
+def dashboard(repo: str) -> str:
+    """The dashboard's page of \\p repo (owner/name) if it reads it."""
+    return f"{DASHBOARD}?repo={repo}" if BOARD.fullmatch(repo) \
+        and ".." not in repo else ""
+
+
+def kib(d: float, sign: str = "+") -> str:
+    return f"{d:{sign}.0f} B" if abs(d) < 1024 else \
+        f"{d / 1024:{sign}.0f} KiB"
+
+
+def text_size(r: dict, code) -> str:
+    """A .text size row, in a clause: "🔴 `libX.so` +77 KiB (+0.1%, > 4
+    KiB)"."""
+    if r["class"] == "nc" or r["base"] is None:
+        return f"{code(r['name'])} .text n/c"
+    if r["head"] is None:
+        return f"🔴 {code(r['name'])} .text {delta(r)}"
+    rule = ("≤ " if r["class"] == "neutral" else "> ") + kib(TEXT_STEP, "")
+    return (f"{MARK[r['class']]} {code(r['name'])} "
+            f"{kib(r['head'] - r['base'])} ({pct_of(r):+.1f}%, {rule}"
+            + ("" if new(r) else ", accepted") + ")")
+
+
+def counted(rows: list, text: str) -> str:
+    """\\p text, a count of \\p rows, with the accepted ones apart: "3
+    slower rows (2 new, 1 accepted)"."""
+    n = sum(map(new, rows))
+    return text + (f" ({n} new, {len(rows) - n} accepted)"
+                   if n < len(rows) else "")
+
+
+def memory(report: dict, procs: list, code) -> tuple:
+    """The processes' peak RSS, in a clause: "peak memory +0.5% `hot
+    cases`, +0.8% `start-up` (≤ 2%)", ⚠ when one moved beyond its
+    threshold; and what it says of each."""
+    lims = [limit(report, p) for p in procs]
+    out, said = [], []
+    for p, t in zip(procs, lims):
+        (bm, _), (hm, _) = p["spread"]
+        d = 100 * (hm - bm) / bm if bm else 0.0
+        out.append(f"{d:+.1f}% {code(p['name'])}")
+        why = (f"> {t:g}%" if p["class"] == "look" else "runs overlap"
+               if abs(d) > t else f"≤ {t:g}%" if len(set(lims)) > 1 else "")
+        if why:
+            out[-1] += f" ({why})"
+        said.append(why)
+    text = ("⚠ " if any(p["class"] == "look" for p in procs) else "") \
+        + "peak memory " + ", ".join(out)
+    return text if any(said) else text + f" (≤ {lims[0]:g}%)", said
+
+
+def note(report: dict, url: str, code, commands: bool = False,
+         repo: str = "") -> tuple:
+    """(key, text, folds) of the Perf note: its line, and the [summary,
+    lines] to fold under it; \\p code makes a code span. With \\p
+    commands, a new red row brings the /ci perf accept commands that would
+    accept it, ready to copy. \\p repo, the repository's owner/name, links
+    the dashboard when the dashboard reads it."""
     rows = report["rows"]
     by = {m: [r for r in rows if r["metric"] == m] for m in SHOWN}
+    allocs = {r["name"]: r for r in by["allocs"]}
+    board = dashboard(repo)
+
+    def link(name):
+        return (f"[{code(name)}]({board}#row-"
+                f"{urllib.parse.quote(name, safe='')})" if board
+                else code(name))
     parts, key = [], [report["mode"], report["base_sha"][:7]]
     if "skipped" in report:
         parts.append(f"not measured: {SKIPPED[report['skipped']]}")
@@ -400,53 +495,48 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
         parts.append(", ".join(NAMED.get(m, m) for m in report["unmeasured"])
                      + " not measured (the base recorded none)")
         key.append("unmeasured " + ",".join(report["unmeasured"]))
-    where = f"head-to-head vs `{report['base_sha'][:7]}`"
-    first = True
-    for metric, shown in SHOWN.items():
-        rs = by[metric]
-        if not rs:
-            continue
-        reds = sorted((r for r in rs if r["class"] == "red" and new(r)),
-                      key=rise, reverse=True)[:MAX_WORST]
-        if metric == "text_size":
-            text = " · ".join(f"{shown} n/c" if r["class"] == "nc" else
-                              f"{shown} {MARK[r['class']]} {delta(r)}"
-                              + ("" if new(r) else " (accepted)")
-                              for r in rs)
-            key.append(text)
-            parts.append(text)
-            continue
-        text = counts(rs)
-        key.append(f"{metric} {text} " + ",".join(r["name"] for r in reds))
-        if first:
-            text += f" — {shown}"
-            per = by_category(report, rs, code)
-            if per:
-                text += f" ({per})"
-                key.append(per)
-            text += f", {where} on `{report['env']}`"
-            first = False
-        else:
-            text = f"{shown} {text}"
-        if reds:
-            text += "; worst " + ", ".join(
-                f"{code(r['name'])} {delta(r)}" for r in reds)
+    slow = sorted((r for r in by["ir"] if r["class"] == "red"), key=rise,
+                  reverse=True)
+    more = sorted((r for r in by["allocs"] if r["class"] == "red"),
+                  key=rise, reverse=True)
+    # The allocation rises of rows the fold does not list above.
+    only = [r for r in more
+            if r["name"] not in {x["name"] for x in slow[:MAX_WHY]}]
+    if by["ir"]:
+        n = tally(by["ir"])
+        text = f"{SHOWN['ir']}: {n['red']} of " \
+            f"{plural(len(by['ir']), 'row')} slower" + (
+                f" ({n['accepted']} more accepted)" if n["accepted"] else "")
+        text += "".join(f", {n[c]} {w}" for c, w in (
+            ("green", "faster"), ("neutral", "unchanged"),
+            ("nc", "not comparable")) if n[c])
         parts.append(text)
+        key.append(f"ir {counts(by['ir'])}")
+    n = tally(by["allocs"])
+    if n["red"] or n["accepted"]:
+        parts.append(allocate(n["red"]) + (
+            f" ({n['accepted']} more accepted)" if n["accepted"] else ""))
+        key.append(f"allocs {counts(by['allocs'])}")
+    # The rows the first fold names, as it shows them.
+    key.append(",".join(f"{r['name']}{'' if new(r) else '+'}"
+                        for r in slow[:MAX_WHY] + only[:MAX_WORST]))
+    for r in by["text_size"][:MAX_WORST]:
+        parts.append(text_size(r, code))
+        key.append(f"{parts[-1]} {r['class']}")
+    if len(by["text_size"]) > MAX_WORST:
+        parts.append(plural(len(by["text_size"]) - MAX_WORST,
+                            "more .text size"))
     t = report["threshold"]
     procs = [r for r in rows if r["metric"] == "peak_rss"
              and "spread" in r][:MAX_PROCESSES]
-    named = {r["name"] for r in procs}
+    if procs:
+        text, said = memory(report, procs, code)
+        parts.append(text)
+        key.append("rss " + ",".join(said))
+    named = {p["name"] for p in procs}
     looks = [r for r in rows if r["class"] == "look"
              and r["metric"] == "real_time" and r["name"] not in named]
     if looks:
-        hot = t.get("hot", {}).get("real_time")
-        own = [f"🔥 > {hot:g}%"] if hot is not None else []
-        own += [f"{code(c)} > {p['real_time']:g}%"
-                for c, p in t.get("category", {}).items()
-                if "real_time" in p and any(r.get("category") == c
-                                            for r in looks)]
-        parts.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%"
-                     + (f" ({', '.join(own)})" if own else ""))
         key.append(f"look {len(looks)}")
     kept = [r for r in rows if r["class"] == "look"
             and r["metric"] == "retained_bytes"]
@@ -456,29 +546,67 @@ def note(report: dict, url: str, code, commands: bool = False) -> tuple:
             f"{code(r['name'])} {r['head'] - r['base']:+,.0f} B"
             for r in worst))
         key.append(f"kept {','.join(r['name'] for r in kept)}")
-    watch = report.get("watched", [])
-    if watch:
-        red = sum(x["class"] == "red" for x in watch)
-        parts.append(f"watched functions {'🔴 ' + str(red) if red else '⚪'}")
-        key.append("watched " + ",".join(x["class"] for x in watch))
+    if not parts:
+        parts.append("no comparable results")
+    folds = []
+    if slow or more:
+        lines = [why(report, r, code, link, allocs) for r in slow[:MAX_WHY]]
+        if len(slow) > MAX_WHY:
+            lines.append("…and " + plural(len(slow) - MAX_WHY,
+                                          "more slower row"))
+        if only:
+            lines.append("allocations of the rows not listed above: "
+                         + ", ".join(
+                f"{link(r['name'])} {delta(r)}"
+                + ("" if new(r) else " (accepted)")
+                for r in only[:MAX_WORST]) + (
+                    f", …and {len(only) - MAX_WORST} more"
+                    if len(only) > MAX_WORST else ""))
+        folds.append((", ".join(
+            [counted(slow, plural(len(slow), "slower row"))] * bool(slow)
+            + [counted(more, allocate(len(more)))] * bool(more)), lines))
+    rest = []
+    per = by_category(report, by["ir"], code)
+    if per:
+        rest.append(f"{SHOWN['ir']} by class: {per}")
+        key.append(per)
     for p in procs:
         text = f"{code(p['name'])}: RSS {spread(p, limit(report, p))}"
         time = next((r for r in rows if r["name"] == p["name"]
                      and r["metric"] == "real_time" and "spread" in r), None)
         if time:
             text += f" · time {spread(time, limit(report, time))}"
-        parts.append(text)
+        rest.append(text)
         key.append(f"{p['name']} {p['class']} {time and time['class']}")
-    if not parts:
-        parts.append("no comparable results")
+    if looks:
+        hot = t.get("hot", {}).get("real_time")
+        own = [f"🔥 > {hot:g}%"] if hot is not None else []
+        own += [f"{code(c)} > {p['real_time']:g}%"
+                for c, p in t.get("category", {}).items()
+                if "real_time" in p and any(r.get("category") == c
+                                            for r in looks)]
+        rest.append(f"time ⚠ {len(looks)} moved > {t['real_time']:g}%"
+                    + (f" ({', '.join(own)})" if own else ""))
+    watch = report.get("watched", [])
+    if watch:
+        lines = watched_lines(report, code, moved=True)
+        rest.append(f"watched functions: {len(lines)} of {len(watch)} moved")
+        rest += lines[:MAX_SHOWN]
+        key.append("watched " + ",".join([
+            f"{x['symbol']} {x['case']} {x['class']}" for x in watch
+            if x["class"] in ("red", "green")][:MAX_SHOWN]))
     # Why: a row's rebuild noise needs the nightly's rebuild records.
-    parts.append(f"{NOISE} not measured yet")
+    rest.append(f"{NOISE} not measured yet")
     # The worst new red row of the first metric that has one.
     worst = next((max(rs, key=rise) for rs in (
         [r for r in by[m] if r["class"] == "red" and new(r)] for m in SHOWN)
         if rs), None)
-    if commands and worst:
-        parts.append("accept: " + code(f"/ci perf accept {worst['name']}")
-                     + " or `/ci perf accept all`")
+    accept = (" · accept: " + code(f"/ci perf accept {worst['name']}")
+              + " or `/ci perf accept all`") if commands and worst else ""
+    if rows:
+        folds.append(("Classes, processes, watched functions", rest))
     return (" / ".join(key),
-            " · ".join(parts) + f" · [run]({url}) · {HELP}")
+            " · ".join(parts)
+            + f" — vs `{report['base_sha'][:7]}` on `{report['env']}`"
+            + (f" · [history]({board})" if board else "")
+            + f"{accept} · [run]({url}) · {HELP}", folds)

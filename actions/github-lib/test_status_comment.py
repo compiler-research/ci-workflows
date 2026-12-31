@@ -265,78 +265,74 @@ class TestMore(unittest.TestCase):
 
     def data(self):
         d = sc.empty()
-        sc.record(d, A, notes={"Perf": ("p1", "🔴 1", ["old <a>"])},
+        sc.record(d, A, notes={"Perf": ("p1", "🔴 1", [("s", ["old <a>"])])},
                   push=True)
         sc.record(d, B, notes={"Perf": ("p2", "🔴 2", [
-            f"🔴 {code('x')} +3 Ir: own +3", "<b>x</b> -->"])}, push=True)
+            ("2 <i>slower</i>", [f"🔴 {code('x')} +3 Ir: own +3",
+                                 "<b>x</b> -->"]), ("empty", []),
+            ("rest", ["r"])])}, push=True)
         return d
 
     def test_folded_under_the_latest_note_only(self):
         d = self.data()
         top, history = sc.render(d).split("History", 1)
-        self.assertIn("- **Perf:** 🔴 2\n  <details><summary>Where it moved"
-                      "</summary>\n\n  - 🔴 ` x ` +3 Ir: own +3\n"
-                      "  - &lt;b&gt;x&lt;/b&gt; --&gt;\n\n  </details>\n",
-                      top)
+        self.assertIn("- **Perf:** 🔴 2\n  <details><summary>2 &lt;i&gt;"
+                      "slower&lt;/i&gt;</summary>\n\n  - 🔴 ` x ` +3 Ir: "
+                      "own +3\n  - &lt;b&gt;x&lt;/b&gt; --&gt;\n\n  "
+                      "</details>\n  <details><summary>rest</summary>\n\n"
+                      "  - r\n\n  </details>\n", top)
         self.assertNotIn("own +3", history.split("ci-status-data")[0])
         # The older note's lines are dropped from the block too.
-        self.assertNotIn("more", d["builds"][1]["notes"]["Perf"])
+        self.assertNotIn("folds", d["builds"][1]["notes"]["Perf"])
         self.assertEqual(sc.load(sc.render(d)), d)
 
     def test_bounded_and_checked(self):
         d = sc.empty()
-        sc.record(d, A, notes={"Perf": ("p", "t", ["l"] * 20)})
-        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["more"]),
-                         sc.MAX_MORE)
-        for bad in ("l", [1], ["l"] * (sc.MAX_MORE + 1)):
-            d["builds"][0]["notes"]["Perf"]["more"] = bad
+        sc.record(d, A, notes={"Perf": ("p", "t", [("s", ["l"] * 60)] * 5)})
+        folds = d["builds"][0]["notes"]["Perf"]["folds"]
+        self.assertEqual((len(folds), len(folds[0][1])),
+                         (sc.MAX_FOLDS, sc.MAX_FOLD_LINES))
+        for bad in ("l", [["s"]], [["s", [1]]],
+                    [["s", ["l"] * (sc.MAX_FOLD_LINES + 1)]],
+                    [["s", ["l"]]] * (sc.MAX_FOLDS + 1)):
+            d["builds"][0]["notes"]["Perf"]["folds"] = bad
+            blob = base64.b64encode(json.dumps(d).encode()).decode()
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(sc.load(sc.render(d)), sc.empty())
+                self.assertEqual(sc.load(f"\n<!-- ci-status-data:{blob} -->"),
+                                 sc.empty(), bad)
 
-    def test_fit_drops_them_last(self):
-        # A fork's report of long names: 8 lines of 5000 characters,
-        # twice in the body (shown, and in the block).
+    def test_fit_drops_them_last_the_last_fold_first(self):
+        # A fork's report of long names, twice in the body (shown, and in
+        # the block).
         d = sc.empty()
-        sc.record(d, A, notes={"Perf": ("p", "t", ["x" * sc.MAX_NOTE] * 8)})
-        body = sc.fit(d)
-        self.assertLessEqual(len(body), sc.MAX_BODY)
-        self.assertEqual(d["builds"][0]["notes"]["Perf"], dict(
-            key="p", text="t", at=d["builds"][0]["notes"]["Perf"]["at"]))
-        # The watched lines go first.
-        d = sc.empty()
-        sc.record(d, A, notes={"Perf": ("p", "t", ["m"],
-                                        ["x" * 1500] * sc.MAX_WATCHED)})
+        sc.record(d, A, notes={"Perf": ("p", "t", [
+            ("m", ["m"]), ("x", ["x" * 1500] * sc.MAX_FOLD_LINES)])})
         self.assertGreater(len(sc.render(d)), sc.MAX_BODY)
         self.assertLessEqual(len(sc.fit(d)), sc.MAX_BODY)
-        self.assertEqual((d["builds"][0]["notes"]["Perf"]["more"],
-                          "watched" in d["builds"][0]["notes"]["Perf"]),
-                         (["m"], False))
-
-    def test_watched_functions_likewise(self):
+        self.assertEqual(d["builds"][0]["notes"]["Perf"]["folds"],
+                         [["m", ["m"]]])
         d = sc.empty()
-        sc.record(d, A, notes={"Perf": ("p1", "t", [], ["old"])}, push=True)
-        sc.record(d, B, notes={"Perf": ("p2", "t", ["m"], ["w <x>"] + [
-            "l"] * 50)}, push=True)
-        top = sc.render(d).split("History", 1)[0]
-        self.assertIn("  </details>\n  <details><summary>Watched functions"
-                      "</summary>\n\n  - w &lt;x&gt;\n  - l\n", top)
-        self.assertEqual(len(d["builds"][0]["notes"]["Perf"]["watched"]),
-                         sc.MAX_WATCHED)
-        self.assertNotIn("watched", d["builds"][1]["notes"]["Perf"])
-        self.assertEqual(sc.load(sc.render(d)), d)
-        d["builds"][0]["notes"]["Perf"]["watched"].append("l")
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(sc.load(sc.render(d)), sc.empty())
+        sc.record(d, A, notes={"Perf": ("p", "t", [
+            ("x", ["x" * sc.MAX_NOTE] * 8)])})
+        self.assertLessEqual(len(sc.fit(d)), sc.MAX_BODY)
+        self.assertEqual(d["builds"][0]["notes"]["Perf"]["folds"], [])
 
     def test_read_back_cleaned(self):
+        def read(d):
+            blob = base64.b64encode(json.dumps(d).encode()).decode()
+            return sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
         d = self.data()
-        for f in sc.FOLDED:
-            d["builds"][0]["notes"]["Perf"][f] = ["x -->\n<b>"]
-        blob = base64.b64encode(json.dumps(d).encode()).decode()
-        got = sc.load(f"\n<!-- ci-status-data:{blob} -->\n")
-        for f in sc.FOLDED:
-            self.assertEqual(got["builds"][0]["notes"]["Perf"][f],
-                             ["x --&gt; &lt;b&gt;"])
+        perf = d["builds"][0]["notes"]["Perf"]
+        perf["folds"] = [["<s>", ["x -->\n<b>"]]]
+        self.assertEqual(read(d)["builds"][0]["notes"]["Perf"]["folds"],
+                         [["&lt;s&gt;", ["x --&gt; &lt;b&gt;"]]])
+        # The folds of before, under their titles.
+        del perf["folds"]
+        perf["more"], perf["watched"] = ["<m>"], ["w"]
+        got = read(d)["builds"][0]["notes"]["Perf"]
+        self.assertEqual(got["folds"], [["Where it moved", ["&lt;m&gt;"]],
+                                        ["Watched functions", ["w"]]])
+        self.assertFalse({"more", "watched"} & set(got))
 
 
 class TestNow(unittest.TestCase):

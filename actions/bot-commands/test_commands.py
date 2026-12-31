@@ -189,7 +189,7 @@ class TestPerf(unittest.TestCase):
                       "threshold": {m: 2.0 for m in bench_report.WATCH},
                       "rows": [{"name": name, "metric": "ir", "base": 1.0,
                                 "head": 2.0, "class": "red"}]}
-            _, text = bench_report.note(report, "u", code, commands=True)
+            _, text = bench_report.note(report, "u", code, commands=True)[:2]
             # As the status comment stores and shows it.
             shown = sc.clean(text)
             span = shown.split("accept: ", 1)[1].split(" or `/ci perf", 1)[0]
