@@ -16,7 +16,9 @@ with inline comments.
    whichever unit includes it. A nested `.clang-tidy` that lists only
    negations needs `InheritParentConfig: true`, or it enables nothing.
 3. Writes `review.json` and the `--export-fixes` files to the artifact
-   `clang-tidy-review`, and every finding to the job's summary. The job
+   `clang-tidy-review`, and every finding to the job's summary: of the
+   files git tracks in the repository itself, not a submodule's or one
+   installed in the checkout (an LLVM's headers, say). The job
    fails instead when clang-tidy crashed, a changed file could not be
    parsed, or the `.clang-tidy` that applies to it could not be read.
 4. In a separate `workflow_run` job, `post` checks that the triggering run
