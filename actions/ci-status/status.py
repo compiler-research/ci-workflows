@@ -512,11 +512,9 @@ def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
     if got.get("status") not in ("ahead", "identical"):
         raise ValueError(f"base {short(report['base_sha'])} is not in "
                          f"{pr['base']['ref']}")
-    key, text = bench_report.note(report, run_url(env, run), code,
-                                  commands)
-    return {"notes": {PERF_KIND: (key, text,
-                                  bench_report.why(report, code),
-                                  bench_report.watched_lines(report, code))},
+    return {"notes": {PERF_KIND: bench_report.note(
+                report, run_url(env, run), code, commands,
+                env["GITHUB_REPOSITORY"])},
             "red": bench_report.red_rows(report)}
 
 

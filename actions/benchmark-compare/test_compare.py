@@ -72,6 +72,13 @@ def full_report():
                            categories=CATEGORIES)
 
 
+def note(r, **kw):
+    """The Perf note as the comment shows it: its line, then each fold's
+    summary and lines."""
+    _, text, folds = bench_report.note(r, "…", code, **kw)
+    return "\n".join([text] + [f"{s}\n" + "\n".join(ls) for s, ls in folds])
+
+
 def settings_file(test, settings):
     d = tempfile.TemporaryDirectory()
     test.addCleanup(d.cleanup)
@@ -106,55 +113,67 @@ class TestOnTheFixtures(unittest.TestCase):
         self.assertLessEqual(set(classes(r, "real_time")), {"info", "look"})
 
     def test_the_note(self):
-        _, text = bench_report.note(fixtures_report(), "…", code)
+        _, text, folds = bench_report.note(fixtures_report(), "…", code)
         self.assertEqual(
-            text, "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, "
-            "head-to-head vs `17f689d` on `z840-x86_64-u2404-r1`; worst "
-            "` IsSubclass ` +131.5%, ` IsSubclass(same) ` +2194.4%, "
-            "` E IsSubclass(null) ` +2099.2% · allocations per call 🔴 3 · "
-            "⚪ 365; worst ` IsSubclass ` +1.0 per call, ` E IsSubclass(null) "
-            "` +1.0 per call, ` IsSubclass(same) ` +1.0 per call · .text size "
-            "⚪ +512 B · time ⚠ 3 moved > 10% · ` hot cases `: RSS 131.3 ± "
-            "0.8 → 131.4 ± 0.7 MiB (+0.1%, ≤ 2%) · time 4.14 ± 0.09 → 4.15 ± "
-            "0.09 s (+0.2%, ≤ 10%) · ` start-up `: RSS 78.5 ± 0.3 → 78.5 ± "
-            "0.4 MiB (+0.0%, ≤ 2%) · time 63.72 ± 0.04 → 63.74 ± 0.02 ms "
-            f"(+0.0%, ≤ 10%) · {bench_report.NOISE} not measured yet · "
+            text, "instructions per call: 12 of 368 rows slower, 3 faster, "
+            "353 unchanged · 3 rows allocate more · ⚪ "
+            "` libCppInterOp.so ` +512 B (+0.0%, ≤ 4 KiB) · peak memory +0.1% "
+            "` hot cases `, +0.0% ` start-up ` (≤ 2%) — vs `17f689d` on "
+            "`z840-x86_64-u2404-r1` · "
             f"[run](…) · {bench_report.HELP}")
+        self.assertEqual([s for s, _ in folds], [
+            "12 slower rows, 3 rows allocate more",
+            "Classes, processes, watched functions"])
+        self.assertEqual(folds[0][1][0], (
+            "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call); time "
+            "204.9 ± 33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 10%); allocations "
+            "0 → 1.01 per call"))
+        self.assertEqual(folds[1][1], [
+            "` hot cases `: RSS 131.3 ± 0.8 → 131.4 ± 0.7 MiB (+0.1%, ≤ 2%) "
+            "· time 4.14 ± 0.09 → 4.15 ± 0.09 s (+0.2%, ≤ 10%)",
+            "` start-up `: RSS 78.5 ± 0.3 → 78.5 ± 0.4 MiB (+0.0%, ≤ 2%) · "
+            "time 63.72 ± 0.04 → 63.74 ± 0.02 ms (+0.0%, ≤ 10%)",
+            "time ⚠ 3 moved > 10%",
+            f"{bench_report.NOISE} not measured yet"])
 
     def test_the_note_with_the_watch_file_and_the_dumps(self):
         r = full_report()
         bench_report.check(r, PR)
-        _, text = bench_report.note(r, "…", code, commands=True)
+        text = note(r, commands=True)
         # MakeFunctionCallable(first) +1.1%: a hot row, red beyond 1%.
         self.assertTrue(text.startswith(
-            "🔴 13 · 🟢 3 · ⚪ 352 — instructions per call (` reflection ` "
-            "🔴 4 🟢 2 ⚪ 213 · ` lookup ` 🔴 2 ⚪ 24 · ` AST mutation ` 🔴 2 "
-            "⚪ 49 · ` generation ` 🔴 5 🟢 1 ⚪ 66), head-to-head vs "
-            "`17f689d` on "
-            "`z840-x86_64-u2404-r1`; worst ` MakeFunctionCallable(first) ` "
-            "+1.1%, "), text)
-        self.assertIn(" · time ⚠ 3 moved > 10% (🔥 > 5%) · retained bytes "
+            "instructions per call: 13 of 368 rows slower, 3 faster, 352 "
+            "unchanged · "), text)
+        self.assertIn("\n🔴 ` MakeFunctionCallable(first) ` +1.1%", text)
+        self.assertIn("\ninstructions per call by class: ` reflection ` 🔴 4 "
+                      "🟢 2 ⚪ 213 · ` lookup ` 🔴 2 ⚪ 24 · ` AST mutation ` "
+                      "🔴 2 ⚪ 49 · ` generation ` 🔴 5 🟢 1 ⚪ 66\n", text)
+        self.assertIn(" (≤ 2%) · retained bytes "
                       "⚠ 3 grew; worst ` E IsSubclass(null) ` +185 B, "
-                      "` IsSubclass ` +148 B, ` IsSubclass(same) ` +148 B · "
-                      "watched functions 🔴 3 · ", text)
-        self.assertIn("accept: ` /ci perf accept MakeFunctionCallable(first) "
-                      "` or `/ci perf accept all` · [run](…)", text)
+                      "` IsSubclass ` +148 B, ` IsSubclass(same) ` +148 B — ",
+                      text)
+        self.assertIn("\ntime ⚠ 3 moved > 10% (🔥 > 5%)\nwatched functions: "
+                      "3 of 20 moved\n🔴 ` Cpp::IsSubclass ` in ", text)
+        self.assertIn(" · accept: ` /ci perf accept MakeFunctionCallable("
+                      "first) ` or `/ci perf accept all` · [run](…)", text)
 
     def test_where_it_moved_from_the_dumps(self):
-        why = bench_report.why(full_report(), code)
-        self.assertEqual(why[0], (
+        why = note(full_report()).split("\n")
+        self.assertEqual(why[3], (
             "🔴 ` IsSubclass ` +131.5% (+2211 instructions per call): the "
             "project's code +1842, libstdc++ +64, libc +295, other +10; "
-            "` Cpp::IsSubclass ` +1842, ` _int_malloc ` +206; time 204.9 ± "
-            "33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 5%)"))
-        # Construct's +94 is clang's and libc's: a rebuild's doing. Its
-        # -16 at 0x000000000c221e80, a function with no symbol, is not
+            "` Cpp::IsSubclass ` +1842, ` _int_malloc ` +206 (0 → 0.99 "
+            "calls); time 204.9 ± 33.8 → 889.2 ± 119.7 ns ⚠ +333.9% (> 5%); "
+            "allocations 0 → 1.01 per call"))
+        self.assertIn("` _int_malloc ` +184 (0 → 1 call);", "\n".join(why))
+        # Construct's +94 is clang's and libc's, which it calls more often.
+        # Its -16 at 0x000000000c221e80, a function with no symbol, is not
         # named.
         self.assertIn("🔴 ` Construct ` +4.3% (+94 instructions per call): "
                       "the project's code -14, clang/LLVM +74, libc +26, "
-                      "other +8; ` llvm::FoldingSetNodeID::AddNodeID ` +31, "
-                      "` llvm::FoldingSet::NodeEquals ` +15 — not the "
-                      "project's code", why)
+                      "other +8; ` llvm::FoldingSetNodeID::AddNodeID ` +31 "
+                      "(1 → 2 calls), ` llvm::FoldingSet::NodeEquals ` +15 "
+                      "(1 → 2 calls)", why)
 
     def test_the_watched_functions(self):
         got = {(w["symbol"], w["case"]): (w["base"], w["head"], w["class"])
@@ -215,9 +234,8 @@ class TestOnTheFixtures(unittest.TestCase):
     def test_without_one_sides_text(self):
         head = dict(HEAD, results=[x for x in HEAD["results"]
                                    if x["metric"] != "text_size"])
-        _, text = bench_report.note(compare.head_to_head(
-            head, BASE, CFG, {}), "…", code)
-        self.assertIn(" · .text size n/c · ", text)
+        self.assertIn(" · ` libCppInterOp.so ` .text n/c · ", note(
+            compare.head_to_head(head, BASE, CFG, {})))
 
     def test_bad_settings_fail(self):
         for bad in ({"gate": ["real_time"]}, {"gate": ["instructions"]},
@@ -292,8 +310,7 @@ class TestRules(unittest.TestCase):
                                ("lib.so", "text_size"): "red"})
         r = pair(b, [], gate)
         bench_report.check(r, PR)
-        _, text = bench_report.note(r, "…", code)
-        self.assertIn("worst ` x ` not in the head", text)
+        self.assertIn("\n🔴 ` x ` not in the head\n", note(r))
         # Not gated: not comparable. Only in the head: not comparable.
         self.assertEqual({r["class"] for r in pair(b, [])["rows"]}, {"nc"})
         self.assertEqual({r["class"] for r in pair([], b, gate)["rows"]},
@@ -352,10 +369,14 @@ class TestAccepted(unittest.TestCase):
         self.assertTrue(rows(r, "allocs")["IsSubclass"]["accepted"])
         # Only a red row is accepted.
         self.assertNotIn("accepted", rows(r, "ir")["GetNamed"])
-        _, text = bench_report.note(r, "…", code, commands=True)
-        self.assertTrue(text.startswith("🔴 11 new · 1 accepted · 🟢 3"),
-                        text)
-        self.assertIn("allocations per call 🔴 2 new · 1 accepted", text)
+        text = note(r, commands=True)
+        self.assertTrue(text.startswith("instructions per call: 11 of 368 "
+                                        "rows slower (1 more "
+                                        "accepted), 3 faster"), text)
+        self.assertIn("\n12 slower rows (11 new, 1 accepted), 3 rows allocate "
+                      "more (2 new, 1 accepted)\n", text)
+        self.assertIn(" · 2 rows allocate more (1 more accepted) · ", text)
+        self.assertIn("\n🔴 accepted ` IsSubclass ` +131.5%", text)
         self.assertIn("accept: ` /ci perf accept IsSubclass(same) `", text)
         # What /ci perf accept takes: the new ones.
         self.assertEqual(bench_report.red_rows(r)[:2], [
@@ -389,10 +410,9 @@ class TestAccepted(unittest.TestCase):
 
     def test_the_accept_command_only_for_new_reds(self):
         r = fixtures_report()
-        _, text = bench_report.note(r, "…", code, commands=True)
-        self.assertIn("accept: ` /ci perf accept IsSubclass ` or "
-                      "`/ci perf accept all` · [run]", text)
-        self.assertNotIn("/ci perf", bench_report.note(r, "…", code)[1])
+        self.assertIn(" · accept: ` /ci perf accept IsSubclass ` or "
+                      "`/ci perf accept all` · [run]", note(r, commands=True))
+        self.assertNotIn("/ci perf", note(r))
 
 
 # Two callgrind dumps of one region in benchmark-measure's kept form:
@@ -436,6 +456,70 @@ fn=(2) Cpp::IsSmartPtrType(void*)
 """
 
 
+class TestFolds(unittest.TestCase):
+    WHY = {"by": {"own": -5, "clang/LLVM": 15},
+           "top": [["clang::lookupImpl", 15], ["Cpp::F", -5]],
+           "calls": [[2.0, 2.0], None]}
+
+    def report(self, why=WHY, n=1):
+        names = [f"x{i}" for i in range(n)]
+        r = pair([one(x, m, [100.0 if m == "ir" else 1.0] * 3)
+                  for x in names for m in ("ir", "allocs")],
+                 [one(x, m, [120.0 - i if m == "ir" else 1.0] * 3)
+                  for i, x in enumerate(names) for m in ("ir", "allocs")])
+        for x in rows(r, "ir").values():
+            x["why"] = json.loads(json.dumps(why))
+        bench_report.check(r, PR)
+        return r
+
+    def test_a_slower_rows_line(self):
+        r = self.report()
+        self.assertIn("\n1 slower row\n🔴 ` x0 ` +20.0% (+20 instructions "
+                      "per call): the project's code -5, clang/LLVM +15; "
+                      "` clang::lookupImpl ` +15 (2 calls, as before), "
+                      "` Cpp::F ` -5\n", note(r))
+        self.assertIn("` clang::lookupImpl ` +15 (2 → 3 calls)", note(
+            self.report(dict(self.WHY, calls=[[2.0, 3.0], None]))))
+        # A hot row's allocations are red at any rise.
+        rows(r, "allocs")["x0"].update({"head": 1.004, "class": "red",
+                                        "hot": True})
+        text = note(r)
+        self.assertTrue(text.startswith("instructions per call: 1 of 1 row "
+                                        "slower · 1 row allocates more"))
+        self.assertIn("\n1 slower row, 1 row allocates more\n", text)
+        self.assertIn("; allocations 1 → 1.004 per call\n", text)
+
+    def test_no_row_dropped_unsaid(self):
+        r = self.report(n=10)
+        text = note(r)
+        self.assertIn("\n10 slower rows\n", text)
+        self.assertIn("` x7 `", text)
+        self.assertNotIn("` x8 `", text)
+        self.assertIn("\n…and 2 more slower rows\n", text)
+        # A row not listed keeps its allocation rise.
+        rows(r, "allocs")["x9"].update(head=3.0, **{"class": "red"})
+        self.assertIn("\n10 slower rows, 1 row allocates more\n", note(r))
+        self.assertIn("\nallocations of the rows not listed above: "
+                      "` x9 ` +2.0 per call", note(r))
+        # Another row of those named, the same counts: the comment is
+        # edited.
+        other = json.loads(json.dumps(r))
+        rows(other, "ir")["x0"]["name"] = "y"
+        self.assertNotEqual(bench_report.note(r, "u", code)[0],
+                            bench_report.note(other, "u", code)[0])
+
+    def test_a_row_that_only_allocates_more(self):
+        r = pair([one("x", "ir", [100.0]), one("y", "allocs", [1.0] * 3)],
+                 [one("x", "ir", [100.0]), one("y", "allocs", [3.0] * 3)])
+        text = note(r)
+        self.assertIn(" · 1 row allocates more — ", text)
+        self.assertIn("\n1 row allocates more\nallocations of the rows not "
+                      "listed above: ` y ` +2.0 per call\n", text)
+        r = pair([one(f"y{i}", "allocs", [1.0] * 3) for i in range(4)],
+                 [one(f"y{i}", "allocs", [3.0] * 3) for i in range(4)])
+        self.assertIn("` y2 ` +2.0 per call, …and 1 more\n", note(r))
+
+
 class TestAttribution(unittest.TestCase):
     def dumps(self, base, head, text=DUMP):
         d = tempfile.TemporaryDirectory()
@@ -455,6 +539,15 @@ class TestAttribution(unittest.TestCase):
                                      "libc": 0})
         self.assertEqual(got["top"], [["clang::Decl::getAttrs", 40],
                                       ["Cpp::GetX", -20]])
+        # Each one's calls per op, base and head; none of the own.
+        self.assertEqual(got["calls"], [[0.5, 0.5], None])
+        more = self.dumps({"own": 1, "libc": 1, "clang": 1, "incl": 1,
+                           "calls": 1},
+                          {"own": 3, "libc": 1, "clang": 9, "incl": 1,
+                           "calls": 3},
+                          DUMP.replace("calls=1", "calls={calls}"))
+        self.assertEqual(compare.attribution(more, "x", ["libCppInterOp.so"])
+                         ["calls"], [[0.5, 1.5], None])
         # Without the own library, it is someone else's code.
         self.assertEqual(compare.attribution(d, "x", [])["by"],
                          {"other": 20, "libc": 0})
@@ -501,12 +594,12 @@ class TestTimeAndRss(unittest.TestCase):
                          [190.0 * MIB, 189.6 * MIB, 190.4 * MIB]),
                         ([0.40e9, 0.43e9, 0.41e9], [0.42e9, 0.45e9, 0.43e9]))
         bench_report.check(r, PR)
-        _, text = bench_report.note(r, "…", code)
-        self.assertEqual(
-            text, "` start-up `: RSS 182.1 ± 0.3 → 190.0 ± 0.4 MiB ⚠ +4.3% "
-            "(> 2%) · time 413.3 ± 15.3 → 433.3 ± 15.3 ms (+4.8%, ≤ 10%) · "
-            f"{bench_report.NOISE} not measured yet · [run](…) · "
-            f"{bench_report.HELP}")
+        self.assertEqual(note(r).split("\n")[:3], [
+            "⚠ peak memory +4.3% ` start-up ` (> 2%) — vs `17f689d` on "
+            f"`z840-x86_64-u2404-r1` · [run](…) · {bench_report.HELP}",
+            "Classes, processes, watched functions",
+            "` start-up `: RSS 182.1 ± 0.3 → 190.0 ± 0.4 MiB ⚠ +4.3% "
+            "(> 2%) · time 413.3 ± 15.3 → 433.3 ± 15.3 ms (+4.8%, ≤ 10%)"])
         self.assertEqual(rows(r, "peak_rss")["start-up"]["class"], "look")
 
     def test_time_and_rss_rows_are_means(self):
@@ -519,7 +612,7 @@ class TestTimeAndRss(unittest.TestCase):
     def test_overlapping_runs_are_not_flagged(self):
         r = self.report(([100 * MIB] * 3, [101 * MIB] * 3),
                         ([1.0e6, 1.0e6, 2.0e6], [1.5e6, 1.6e6, 1.9e6]))
-        _, text = bench_report.note(r, "…", code)
+        text = note(r)
         self.assertIn("RSS 100.0 ± 0.0 → 101.0 ± 0.0 MiB (+1.0%, ≤ 2%)", text)
         self.assertIn("time 1.33 ± 0.58 → 1.67 ± 0.21 ms (+25.0%, runs "
                       "overlap)", text)
@@ -529,6 +622,8 @@ class TestTimeAndRss(unittest.TestCase):
         r = self.report(([100 * MIB] * 3, [200 * MIB] * 3),
                         ([1.0e6] * 3, [9.0e6] * 3))
         self.assertEqual({x["class"] for x in r["rows"]}, {"look"})
+        # A process's time is on its own line, not counted with the rows'.
+        self.assertNotIn("\ntime ⚠", note(r))
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         for side in ("base", "head"):
@@ -609,7 +704,7 @@ class TestHot(unittest.TestCase):
         times = {x["name"]: x for x in rows(r, "real_time").values()}
         self.assertEqual([bench_report.limit(r, times[n]) for n in "hn"],
                          [5.0, 10.0])
-        _, text = bench_report.note(r, "…", code)
+        text = note(r)
         self.assertIn("time ⚠ 1 moved > 10% (🔥 > 5%)", text)
         self.assertIn("retained bytes ⚠ 1 grew; worst ` h ` +8 B", text)
         # A red hot row may be under one allocation in ten calls.
@@ -684,9 +779,8 @@ class TestCategories(unittest.TestCase):
         self.assertEqual(r["categories"], ["reflection", "generation",
                                            "lookup"])
         bench_report.check(r, PR)
-        _, text = bench_report.note(r, "…", code)
-        self.assertIn("— instructions per call (` reflection ` 🔴 1 · "
-                      "` generation ` ⚪ 1), head-to-head", text)
+        self.assertIn("\ninstructions per call by class: ` reflection ` 🔴 1 "
+                      "· ` generation ` ⚪ 1\n", note(r))
         r["rows"][0]["category"] = "other"
         with self.assertRaises(bench_report.Invalid):
             bench_report.check(r, PR)
@@ -703,14 +797,14 @@ class TestCategories(unittest.TestCase):
                                             ("c", 0.0))]
         r = pair(b, h, accepted={("a", "ir"): 10.0},
                  categories={"k": ["a", "b", "c", "d"]})
-        _, text = bench_report.note(r, "…", code)
+        text = note(r)
         self.assertTrue(text.startswith(
-            "🔴 1 new · 1 accepted · ⚪ 0 · 2 n/c — instructions per call (` k "
-            "` 🔴 1 new, 1 accepted n/c 2), "), text)
+            "instructions per call: 1 of 4 rows slower (1 more accepted), 2 "
+            "not comparable — "), text)
+        self.assertIn("by class: ` k ` 🔴 1 new, 1 accepted n/c 2\n", text)
         r = pair(b[:1], h[:1], accepted={("a", "ir"): 10.0},
                  categories={"k": ["a"]})
-        self.assertIn("(` k ` 🔴 0 new, 1 accepted)", bench_report.note(
-            r, "…", code)[1])
+        self.assertIn("by class: ` k ` 🔴 0 new, 1 accepted\n", note(r))
 
     def test_a_category_name_is_shown_as_it_is(self):
         # The report is a fork's: a name that is Markdown is refused.
@@ -727,8 +821,7 @@ class TestCategories(unittest.TestCase):
             got = dict(r, categories=[name],
                        rows=[dict(r["rows"][0], category=name)])
             bench_report.check(got, PR)
-            _, text = bench_report.note(got, "…", code)
-            self.assertIn(f"(` {name} ` ⚪ 1)", text)
+            self.assertIn(f"by class: ` {name} ` ⚪ 1\n", note(got))
         # Each name once, at most 8.
         for bad in (["k", "k"], ["k"] + [str(i) for i in range(8)]):
             with self.assertRaises(bench_report.Invalid, msg=bad):
@@ -757,8 +850,7 @@ class TestCategories(unittest.TestCase):
             h = dict(x, hot=True)
             self.assertEqual(bench_report.limit(dict(r, threshold=dict(
                 r["threshold"], hot={"real_time": hot})), h), min(hot, 3))
-        self.assertIn("time ⚠ 1 moved > 10% (` c ` > 3%)",
-                      bench_report.note(r, "…", code)[1])
+        self.assertIn("time ⚠ 1 moved > 10% (` c ` > 3%)", note(r))
         self.assertTrue(bench_report.spread(x, bench_report.limit(r, x))
                         .endswith("⚠ +5.0% (> 3%)"))
         # The summary's rules say it; not a category of no row.
@@ -856,8 +948,8 @@ class TestWatched(unittest.TestCase):
             "instructions per call",
             "` Cpp::Gone ` in ` x `: not in the head's dump (inlined, or not "
             "called: watch its caller)"])
-        _, text = bench_report.note(r, "…", code)
-        self.assertIn(" · watched functions 🔴 1 · ", text)
+        self.assertIn("\nwatched functions: 1 of 4 moved\n🔴 ` Cpp::GetX ` in "
+                      "` x `: ", note(r))
         x = next(x for x in r["rows"] if x["name"] == "x")
         x["hot"] = False
         with self.assertRaises(bench_report.Invalid):
@@ -963,12 +1055,29 @@ class TestReport(unittest.TestCase):
             bench_report.parse(json.dumps(r).replace("91486957", "NaN")
                                .encode(), sha)
 
+    def test_the_text_size_clause(self):
+        r = pair([one("l", "text_size", 100000)],
+                 [one("l", "text_size", 109000)])
+        self.assertTrue(note(r).startswith(
+            "🔴 ` l ` +9 KiB (+9.0%, > 4 KiB) — "))
+        # A side missing: n/c, whatever the class says; refused unless n/c.
+        lost = dict(r, rows=[{"name": "l", "metric": "text_size",
+                              "class": "red", "base": None, "head": 100}])
+        self.assertTrue(note(lost).startswith("` l ` .text n/c — "))
+        with self.assertRaises(bench_record.Invalid):
+            bench_report.check(lost, PR)
+        # At most three libraries.
+        libs = pair([], [one(f"l{i}", "text_size", 1) for i in range(4)])
+        self.assertIn("` l2 ` .text n/c · 1 more .text size — ", note(libs))
+        # No rows, nothing to fold.
+        self.assertEqual(bench_report.note(dict(lost, rows=[]), "u", code)[2],
+                         [])
+
     def test_names_in_the_note_are_code_spans(self):
         r = fixtures_report()
         red = rows(r, "ir")["IsSubclass"]
         red["name"] = "[x](https://e.example) @someone `"
-        _, text = bench_report.note(r, URL, code)
-        self.assertIn("`` [x](https://e.example) @someone ` ``", text)
+        self.assertIn("`` [x](https://e.example) @someone ` ``", note(r))
 
 
 class TestMain(unittest.TestCase):
@@ -1040,8 +1149,8 @@ class TestMain(unittest.TestCase):
             self.assertEqual(rc, 0, why)
             note = (out / "note.md").read_text()
             self.assertTrue(note.startswith(f"- **Perf:** not measured: {says}"
-                                            " · "), note)
-            self.assertNotIn("head-to-head", note)
+                                            " — "), note)
+            self.assertNotIn(" of ", note)
             report = json.loads((out / "report.json").read_text())
             self.assertEqual((report["skipped"], report["rows"]), (why, []))
         # Nor are the watched functions, whose base was not measured.
@@ -1074,8 +1183,7 @@ class TestMain(unittest.TestCase):
         note = (out / "note.md").read_text()
         self.assertTrue(note.startswith(
             "- **Perf:** instructions per call not measured (the base "
-            "recorded none) · 🔴 "), note)
-        self.assertIn(" — allocations per call, head-to-head", note)
+            "recorded none) · 3 rows allocate more · "), note)
         # One the line does not show has its name too, and its own key.
         other = dict(report, unmeasured=["alloc_bytes"])
         self.assertIn("allocated bytes not measured",

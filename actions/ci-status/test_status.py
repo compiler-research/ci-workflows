@@ -1080,31 +1080,46 @@ def perf_pr(sha=HEAD, repo="dev/r", ref="feature"):
 
 
 class TestPerf(unittest.TestCase):
-    def perf(self, pr, state="ahead", report=REPORT):
+    def perf(self, pr, state="ahead", report=REPORT, env=ENV):
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
                          {"status": state}})
         with mock.patch.object(status.artifact, "fetch",
                                return_value=json.dumps(report).encode()) \
                 as fetch:
-            got = status.perf(gh, ENV, PERF_RUN, pr)
+            got = status.perf(gh, env, PERF_RUN, pr)
         return got, fetch
 
     def test_the_note(self):
         got, _ = self.perf(perf_pr())
-        key, text, more, watched = got["notes"][status.PERF_KIND]
-        # No row with a why (no dumps), no watch list: nothing folded.
-        self.assertEqual((more, watched), ([], []))
+        key, text, folds = got["notes"][status.PERF_KIND]
+        self.assertEqual([f for f, _ in folds], [
+            "12 slower rows, 3 rows allocate more",
+            "Classes, processes, watched functions"])
         self.assertTrue(text.startswith(
-            "🔴 12 · 🟢 3 · ⚪ 353 — instructions per call, head-to-head vs "
-            "`17f689d` on `z840-x86_64-u2404-r1`; worst ` IsSubclass ` "
-            "+131.5%, "), text)
+            "instructions per call: 12 of 368 rows slower, 3 faster, 353 "
+            "unchanged · "), text)
         self.assertTrue(text.endswith(
-            f" · {status.bench_report.NOISE} not measured yet · "
+            " — vs `17f689d` on `z840-x86_64-u2404-r1` · "
             "[run](https://github.com/o/r/actions/runs/5) · "
             f"{status.bench_report.HELP}"), text)
         self.assertIn("IsSubclass", key)
         self.assertEqual(got["red"], RED)
         self.assertEqual(len(RED), 15)
+
+    def test_the_dashboard_of_a_repository_it_reads(self):
+        board = status.bench_report.DASHBOARD
+        for repo, shown in (("compiler-research/CppInterOp", True),
+                            ("vgvassilev/clad", True), ("o/r", False),
+                            ("compiler-research/a..b", False)):
+            got, _ = self.perf(perf_pr(), env=dict(
+                ENV, GITHUB_REPOSITORY=repo))
+            _, text, folds = got["notes"][status.PERF_KIND]
+            self.assertEqual(f" · [history]({board}?repo={repo}) · " in text,
+                             shown, repo)
+            # Each slower row links its row there.
+            self.assertEqual(folds[0][1][0].startswith(
+                f"🔴 [` IsSubclass `]({board}?repo={repo}#row-IsSubclass) "),
+                shown, repo)
 
     def test_only_the_runs_own_pull_request(self):
         for pr in (perf_pr(repo="other/r"), perf_pr(ref="main"),
@@ -1159,7 +1174,8 @@ class TestPerfInTheComment(unittest.TestCase):
         data = self.comment(HEAD)
         self.completed(data)
         body = status.status_comment.render(data)
-        self.assertIn("- **Perf:** 🔴 12 · 🟢 3", body)
+        self.assertIn("- **Perf:** instructions per call: 12 of 368 rows "
+                      "slower, 3 faster", body)
         # The red rows, for /ci perf accept; the accepted ones stay.
         self.assertEqual(data["perf"], {"sha": HEAD, "red": RED})
         # A new note's red rows replace the old ones; the accepted stay.
@@ -1208,9 +1224,7 @@ class TestPerfInTheComment(unittest.TestCase):
         top = status.status_comment.render(data).split("History")[0]
         self.assertIn("  - 🔴 ` Construct ` +4.3% (+94 instructions per call): "
                       "the project's code -57, clang/LLVM +78; "
-                      "` @admin [x](http://e) ` +78 — not the project's "
-                      "code",
-                      top)
+                      "` @admin [x](http://e) ` +78\n", top)
 
     def test_another_workflows_run_is_not_read(self):
         data = self.comment(HEAD)

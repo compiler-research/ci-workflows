@@ -136,12 +136,18 @@ A flavor changes the cost of every row: change `env-label` with it (e.g.
 ## Reading the Perf line
 
 ```
-- **Perf:** 🔴 1 · 🟢 367 · ⚪ 1 — instructions per call, head-to-head vs `688cff6` on `gh-ubuntu-24.04-x86_64-r1`; worst ` GetFunctionAddress_str ` +3.6% · ` start-up `: RSS 182.1 ± 0.3 → 182.4 ± 0.2 MiB (+0.2%, ≤ 2%) · time 413.3 ± 15.3 → 418.0 ± 12.9 ms (+1.1%, ≤ 10%) · rebuild noise not measured yet · accept: ` /ci perf accept GetFunctionAddress_str ` or `/ci perf accept all` · [run](…) · [?](…)
-  <details><summary>Where it moved</summary>
-  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): the project's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96
+- **Perf:** instructions per call: 1 of 370 rows slower, 312 faster, 56 unchanged, 1 not comparable · 1 row allocates more · ⚪ ` libCppInterOp.so ` +3 KiB (+0.0%, ≤ 4 KiB) · peak memory +0.5% ` hot cases `, +0.8% ` start-up ` (≤ 2%) — vs `0fe430d` on `gh-ubuntu-24.04-x86_64-r1` · [history](…) · accept: ` /ci perf accept GetFunctionAddress_str ` or `/ci perf accept all` · [run](…) · [?](…)
+  <details><summary>1 slower row, 1 row allocates more</summary>
+  - 🔴 ` GetFunctionAddress_str ` +3.6% (+124 instructions per call): the project's code +118, clang/LLVM +6; ` Cpp::GetFunctionAddress ` +96; allocations 1 → 2 per call
   </details>
-  <details><summary>Watched functions</summary>
+  <details><summary>Classes, processes, watched functions</summary>
+  - instructions per call by class: ` reflection ` 🔴 1 🟢 207 ⚪ 9 · …
+  - ` hot cases `: RSS 114.3 ± 0.2 → 114.8 ± 0.2 MiB (+0.5%, ≤ 2%) · time 2.93 ± 0.02 → 2.91 ± 0.02 s (-0.6%, ≤ 10%)
+  - ` start-up `: RSS 56.5 ± 0.3 → 57.0 ± 0.2 MiB (+0.8%, ≤ 2%) · time 25.1 ± 8.8 → 28.2 ± 7.2 ms (+12.7%, runs overlap)
+  - time ⚠ 2 moved > 10% (🔥 > 5%)
+  - watched functions: 1 of 20 moved
   - 🔴 ` Cpp::GetFunctionAddress ` in ` GetFunctionAddress_str `: 3,410 → 3,528 inclusive (+3.5%), 412 → 530 self instructions per call
+  - rebuild noise not measured yet
   </details>
 ```
 
@@ -156,14 +162,26 @@ both built and run in the same job.
   **retained bytes per call** are what a call keeps allocated: the live
   bytes at the region's end minus at its start, from the same counter;
   **.text size** is the library's code size.
-- **Categories**, after "instructions per call" in parentheses
-  ("`reflection` ⚪ 219 · `lookup` ⚪ 26 · `AST mutation` 🔴 1 ⚪ 50 ·
+- **The line** counts the rows of instructions per call: slower (🔴,
+  new), faster (🟢), unchanged (⚪) and not comparable; then the rows
+  that allocate more, the change of `.text` size against its rule and
+  each process's peak memory against its threshold; a clause with
+  nothing to say is left out. Two folds under it hold the rows: the
+  slower ones and those that allocate more, at most 8 of them named
+  ("…and 2 more slower rows"), and the rest (classes, processes, time,
+  watched functions); a fold title counts accepted rows apart ("3 slower
+  rows (2 new, 1 accepted)"). The line ends with the command that
+  accepts the worst new 🔴 row, ready to copy.
+  **[history]** links the [dashboard](#nightly), for a repository it
+  reads (compiler-research's and vgvassilev/clad), and each row's name
+  in the folds links its row there.
+- **Categories**, in the second fold ("instructions per call by class:
+  `reflection` ⚪ 219 · `lookup` ⚪ 26 · `AST mutation` 🔴 1 ⚪ 50 ·
   `generation` ⚪ 72"), count the rows of each category the repository
-  gives its cases (`categories` in bench-watch.json), as the line counts
-  them: new and accepted 🔴 apart, and n/c; each category can have its
-  own thresholds. CppInterOp's are the classes of its API, by
-  the rule of its error model (a function that mixes them is classified
-  by its worst case):
+  gives its cases (`categories` in bench-watch.json): new and accepted
+  🔴 apart, and n/c; each category can have its own thresholds.
+  CppInterOp's are the classes of its API, by the rule of its error
+  model (a function that mixes them is classified by its worst case):
   - **reflection**: questions about what exists (predicates, getters,
     list lookups); bare metal: 1% and any further allocation is 🔴.
   - **lookup**: reflection lookups by name that can miss; as reflection.
@@ -175,19 +193,19 @@ both built and run in the same job.
 - 🔴 the row got worse beyond its threshold: more than 2% more
   instructions (and every head run above every base run), more than half
   an allocation per call more, or more than 4096 B more `.text`. Look at
-  "Where it moved", fix it, or, if it is the price of the change, accept
-  it. A row of a gating metric that the base has and the head does not
+  where it moved, in the first fold, fix it, or, if it is the price of
+  the change, accept it. A row of a gating metric that the base has and
+  the head does not
   ("not in the head") is 🔴 too: a case that stops being measured must
   not pass the gate; accept it if the case went on purpose.
 - 🟢 better beyond the same threshold. ⚪ neither. **n/c** not
   comparable: the row is missing on one side, or a side measured 0.
 - **accepted**: a 🔴 row the repository's CI users accepted with
   `/ci perf accept` ([bot commands](bot-commands.md)); it is counted
-  apart ("🔴 0 new · 5 accepted") and does not fail the check while it
-  rises no further than it had when it was accepted plus one threshold
-  (2% more instructions, half an allocation per call, 4096 B); beyond
-  that it is new again. The line suggests the command for the worst new
-  row, ready to copy.
+  apart ("0 of 370 rows slower (5 more accepted)") and does not fail the
+  check while it rises no further than it had when it was accepted plus
+  one threshold (2% more instructions, half an allocation per call, 4096
+  B); beyond that it is new again.
 - **not measured**: the line says why: the check mode differs between
   base and head (nothing is measured), the base has no benchmarks (the
   pull request adds them), or the base did not build or recorded
@@ -197,7 +215,7 @@ both built and run in the same job.
   no rows, and a warning in the log says so; their gate does not judge
   the pull request. The two time steps share their metrics: one of them
   that crashed on the base only leaves its rows n/c.
-- **Where it moved**, folded under the line, for 🔴 rows: the
+- **Where it moved**, in the first fold, for each 🔴 row: the
   change in instructions per call by where they ran. **the project's
   code** is the project's own library, all of it, not only what the pull
   request changed, but for **clang/LLVM**: the functions in it whose
@@ -206,20 +224,23 @@ both built and run in the same job.
   linked: a template of LLVM's instantiated in the project's code is
   LLVM's, and code inlined into the project's functions is the
   project's.
-  **libstdc++**, **libc** (with the dynamic loader) and **other** are the
-  rest. Then the two functions that changed most, by name: all
-  instantiations of a template add up, and a lambda counts under its
-  function. "Not the project's code" says the project's own code did not
-  grow: the cost moved into clang, LLVM or the C library, which a
-  rebuild or a different inlining can do.
-- **Watched functions**, folded under the line whenever the repository
-  watches some ([hot rows](#hot-rows-and-watched-functions)): each
-  watched function in each hot case, base → head, its inclusive
-  instructions per call (with what it calls) and its self ones (its own
-  code). 🔴 beyond the case's instructions threshold: the hot one, 1%, or
-  its category's where that is stricter; "watched functions 🔴 1" on the
-  line counts them. "Not in the head's dump" means the compiler inlined
-  it, or the case no longer calls it. 🔥 marks a hot row in the summary.
+  **libstdc++**, **libc** (with the dynamic loader) and **other** (code
+  JIT-compiled at run time among it) are the rest. Then the two
+  functions that changed most, by name: all instantiations of a template
+  add up, and a lambda counts under its function; one not of the
+  project says how often a call of the row calls it, base → head ("1 →
+  3 calls"). A row's allocations follow when they rose too; those of
+  rows not listed (only allocating more, or past the first 8) close the
+  first fold.
+- **Watched functions**, in the second fold whenever the repository
+  watches some ([hot rows](#hot-rows-and-watched-functions)): "watched
+  functions: 3 of 20 moved", and those 🔴 or 🟢, each function in each
+  hot case, base → head, its inclusive instructions per call (with what
+  it calls) and its self ones (its own code). 🔴 beyond the case's
+  instructions threshold: the hot one, 1%, or its category's where that
+  is stricter. The job summary lists all of them; "not in the head's
+  dump" there means the compiler inlined it, or the case no longer calls
+  it. 🔥 marks a hot row in the summary.
 - **time** and **RSS** are shown as mean ± standard deviation over the K
   runs of each side, base → head. They are never 🔴 and never fail the
   check: on a shared runner they move with the machine. A ⚠ marks a
@@ -227,12 +248,14 @@ both built and run in the same job.
   (`thresholds.json`), when also the two sides' runs do not overlap
   (every head run above, or below, every base run); "runs overlap" says
   that a large move of the mean was within the runs' own spread. "time ⚠
-  3 moved > 10%" counts the benchmarks' rows; the process lines (` start-up
-  `) give the whole process's peak RSS and wall time. ⚠ is worth a look
-  when it repeats on a re-run; it is never a verdict.
-- **rebuild noise not measured yet**: there is no nightly yet, so every
-  row is judged by the plain rule, more than 2% ([rebuild
-  noise](#rebuild-noise)).
+  3 moved > 10% (🔥 > 5%)", in the second fold, counts the benchmarks'
+  rows of time, a hot row's beyond its own threshold; "peak memory" on
+  the line gives each process's change of peak RSS, and the second
+  fold its lines (` start-up `), with the whole process's wall time. ⚠
+  is worth a look when it repeats on a re-run; it is never a verdict.
+- **rebuild noise not measured yet**, in the second fold: there is no
+  nightly yet, so every row is judged by the plain rule, more than 2%
+  ([rebuild noise](#rebuild-noise)).
 - **[run]** links the run, whose compare job's summary has every row.
 
 To look at one row in depth (cache misses included), run the harness on
@@ -252,9 +275,9 @@ of one commit over the last nights, from the [nightly](#nightly), which
 builds main a second time and gives that build's record
 `provenance.role: rebuild`. The reading of those records in
 `benchmark-compare` comes in a later change. Until then every row is
-judged by the plain rule, more than 2%, and the Perf line says "rebuild
+judged by the plain rule, more than 2%, and the Perf note says "rebuild
 noise not measured yet", without a warning: a red row can be such a
-row, which "Where it moved" may show ("not the project's code").
+row.
 
 ## Nightly
 
