@@ -18,8 +18,12 @@ so the asset extracts to any consumer workspace path correctly.
 
 Inputs (env): see actions/lib/llvm_build.py docstring.
   RECIPE_VERSION         major LLVM version (release/{major}.x),
-                         optionally naming the emsdk to build with:
-                         '22' (DEFAULT_EMSDK) or '22-emsdk6.0.8'.
+                         optionally naming the emsdk and build profile:
+                         '22' (DEFAULT_EMSDK)
+                         '22-emsdk6.0.8'
+                         '22-emsdk6.0.8-debug'
+                         '22-emsdk6.0.8-asan'
+                         '22-emsdk6.0.8-ubsan'
 
 Outputs (env, written to GITHUB_ENV when present):
   SRC_COMMIT             sha of llvm-project HEAD that was built
@@ -41,6 +45,47 @@ sys.path.insert(0, str(SCRIPT_DIR / ".." / ".." / "actions" / "setup-recipe"))
 import llvm_build  # noqa: E402
 import recipe_patches  # noqa: E402
 
+# Build profiles: what a version suffix ('23-emsdk6.0.8-asan') adds to
+# the release build. "cmake" follows COMMON_FLAGS, so its -D wins, and
+# LLVM_USE_SANITIZER compiles the sanitizer into LLVM's objects; "emcc"
+# joins -fwasm-exceptions in EMCC_CFLAGS for the build and for the
+# install's reconfigure alike. Only compile-time flags belong here: a
+# static library carries no link setting, so -fsanitize=address (in
+# Emscripten it includes LSan), -fsanitize=undefined and -gsource-map
+# are the consumer's link flags.
+BUILD_PROFILES: dict[str, dict[str, list[str]]] = {
+    "release": {"cmake": [], "emcc": []},
+    # Assertions and DWARF; the consumer links with -gsource-map. The
+    # profiles build without LTO: a full-LTO link of libclang with debug
+    # info or sanitizer instrumentation runs the runner out of memory.
+    "debug": {
+        "cmake": [
+            "-DLLVM_ENABLE_ASSERTIONS=ON",
+            "-DLLVM_ENABLE_LTO=OFF",
+            "-DCMAKE_C_FLAGS_RELEASE=-Oz -DNDEBUG",
+            "-DCMAKE_CXX_FLAGS_RELEASE=-Oz -DNDEBUG",
+        ],
+        "emcc": ["-gsource-map"],
+    },
+    "asan": {
+        "cmake": [
+            "-DCMAKE_C_FLAGS_RELEASE=-O2 -g0 -DNDEBUG",
+            "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -g0 -DNDEBUG",
+            "-DLLVM_ENABLE_LTO=OFF",
+            "-DLLVM_USE_SANITIZER=Address",
+        ],
+        "emcc": [],
+    },
+    "ubsan": {
+        "cmake": [
+            "-DCMAKE_C_FLAGS_RELEASE=-O2 -g0 -DNDEBUG",
+            "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -g0 -DNDEBUG",
+            "-DLLVM_ENABLE_LTO=OFF",
+            "-DLLVM_USE_SANITIZER=Undefined",
+        ],
+        "emcc": [],
+    },
+}
 
 # Wasm cmake flags. List form is what record_cmake_args expects.
 COMMON_FLAGS: list[str] = [
@@ -91,20 +136,37 @@ WINDOWS = sys.platform == "win32"
 EXE = ".exe" if WINDOWS else ""
 
 
-def parse_version(version: str) -> tuple[str, str]:
-    """Split RECIPE_VERSION into (LLVM major, emsdk version).
+def parse_version(version: str) -> tuple[str, str, str]:
+    """Split RECIPE_VERSION into (LLVM major, emsdk version, profile).
 
-    The emsdk is part of the version, not a separate knob, so that it is
-    part of the cache key and of the ccache's: emcc's clang is not the
-    compiler ccache's compiler_check sees, so objects from one emsdk would
-    otherwise be served to a build with another.
+    '22' builds release with DEFAULT_EMSDK, '22-emsdk6.0.8' names the
+    emsdk, and '22-emsdk6.0.8-asan' also names a BUILD_PROFILES entry; a
+    profile needs the emsdk. Both are part of the version, not separate
+    knobs, so that they are part of the cache key and of the ccache's:
+    emcc's clang is not the compiler ccache's compiler_check sees, and
+    EMCC_CFLAGS is not on the command line it hashes.
     """
-    m = re.fullmatch(r"(\d+)(?:-emsdk(\d+\.\d+\.\d+))?", version)
+    m = re.fullmatch(
+        r"(\d+)(?:-emsdk(\d+\.\d+\.\d+)(?:-([a-z][a-z0-9-]*))?)?",
+        version,
+    )
     if not m:
         raise ValueError(
-            f"llvm-wasm expects an LLVM major ('22') or a major and an "
-            f"emsdk ('22-emsdk6.0.8'); got '{version}'")
-    return m.group(1), m.group(2) or DEFAULT_EMSDK
+            f"llvm-wasm expects an LLVM major ('22'), a major and "
+            f"emsdk ('22-emsdk6.0.8'), or a major, emsdk and profile "
+            f"('22-emsdk6.0.8-asan'); got '{version}'"
+        )
+
+    major, emsdk, profile = m.groups()
+    profile = profile or "release"
+
+    if profile not in BUILD_PROFILES:
+        raise ValueError(
+            f"Unknown build profile '{profile}'. "
+            f"Available profiles: {', '.join(BUILD_PROFILES)}"
+        )
+
+    return major, emsdk or DEFAULT_EMSDK, profile
 
 
 def _record_src_ref(ref: str) -> None:
@@ -254,11 +316,19 @@ def main() -> int:
     work_dir = Path(os.environ["WORK_DIR"])
     out_dir = Path(os.environ["OUT_DIR"])
     try:
-        version, emsdk_version = parse_version(os.environ["RECIPE_VERSION"])
+        version, emsdk_version, profile = parse_version(
+            os.environ["RECIPE_VERSION"]
+        )
     except ValueError as e:
         print(f"::error::{e}", file=sys.stderr)
         return 1
     ncpus = os.environ["NCPUS"]
+    profile_config = BUILD_PROFILES[profile]
+    # -fwasm-exceptions: wasm exception ABI for the targets CppInterOp
+    # links against. Build_LLVM_WASM passes this same flag.
+    emcc_cflags = " ".join(["-fwasm-exceptions", *profile_config["emcc"]])
+    print(f"build.py: LLVM {version}, emsdk {emsdk_version}, "
+          f"profile {profile}", flush=True)
 
     os.chdir(work_dir)
     emsdk_dir = install_emsdk(work_dir, emsdk_version)
@@ -289,7 +359,7 @@ def main() -> int:
         "-DCMAKE_C_COMPILER=clang;-DCMAKE_CXX_COMPILER=clang++"
     )
 
-    cmake_args = list(COMMON_FLAGS) + [
+    cmake_args = list(COMMON_FLAGS) + profile_config["cmake"] + [
         f"-DCMAKE_INSTALL_PREFIX={wasm_install}",
         f"-DCROSS_TOOLCHAIN_FLAGS_NATIVE={native_toolchain_flags}",
         "../llvm",
@@ -308,10 +378,8 @@ def main() -> int:
               flush=True)
         return 0
 
-    # EMCC_CFLAGS=-fwasm-exceptions: wasm exception ABI for the targets
-    # CppInterOp links against. Build_LLVM_WASM passes this same flag.
     run_in_emsdk("emmake", ["ninja", "-j", ncpus, *WASM_TARGETS],
-                 emsdk_dir, build, EMCC_CFLAGS="-fwasm-exceptions")
+                 emsdk_dir, build, EMCC_CFLAGS=emcc_cflags)
 
     # Install wasm tree, in the environment it was built in.
     # run_install_distribution reconfigures first, and on Windows
@@ -321,7 +389,7 @@ def main() -> int:
     # with no exception handling.
     os.chdir(build)
     # emsdk_env() copies os.environ, so build it before clearing.
-    env = emsdk_env(emsdk_dir, EMCC_CFLAGS="-fwasm-exceptions")
+    env = emsdk_env(emsdk_dir, EMCC_CFLAGS=emcc_cflags)
     os.environ.clear()
     os.environ.update(env)
     llvm_build.run_install_distribution(";".join(_wasm_dist_components(build)))

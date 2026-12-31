@@ -61,11 +61,27 @@ class EmsdkPlumbingTests(unittest.TestCase):
 
 class VersionTests(unittest.TestCase):
     def test_emsdk_is_named_by_the_version(self):
-        self.assertEqual(build.parse_version("22"), ("22", build.DEFAULT_EMSDK))
-        self.assertEqual(build.parse_version("22-emsdk6.0.8"), ("22", "6.0.8"))
-        for bad in ("22.1", "22-emsdk", "22-emsdk6", "22-emsdklatest"):
+        self.assertEqual(
+            build.parse_version("22"),
+            ("22", build.DEFAULT_EMSDK, "release"),
+        )
+        self.assertEqual(
+            build.parse_version("22-emsdk6.0.8"),
+            ("22", "6.0.8", "release"),
+        )
+        for bad in ("22.1", "22-emsdk", "22-emsdk6", "22-emsdklatest",
+                    "22-asan", "22-emsdk6.0.8-", "22-emsdk6.0.8-lsan",
+                    "22-emsdk6.0.8-safe-heap"):
             with self.assertRaises(ValueError, msg=bad):
                 build.parse_version(bad)
+
+    def test_build_profiles(self):
+        for profile in ("debug", "asan", "ubsan"):
+            with self.subTest(profile=profile):
+                self.assertEqual(
+                    build.parse_version(f"22-emsdk6.0.8-{profile}"),
+                    ("22", "6.0.8", profile),
+                )
 
 
 if __name__ == "__main__":
