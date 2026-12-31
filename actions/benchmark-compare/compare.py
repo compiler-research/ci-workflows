@@ -8,6 +8,11 @@
             --renames F    (.github/benchmarks/renames.json)
             --watch F      bench-watch.json: the hot rows, the
                            functions to watch and the rows' categories
+  layouts:  --layout-tests F  write the tests of the red instructions
+                           rows, as the watch file's "tests" names them,
+                           ':'-separated, for benchmark-measure --layouts,
+                           and stop
+            --layouts DIR  benchmark-measure --layouts' records
   outputs:  --report F     report.json v1, the benchmark-report artifact
             --summary F    the full table, Markdown (the step summary)
             --run-url U    the Perf note's link, for --note
@@ -42,6 +47,16 @@ dumps (--dumps) give its own (self) and inclusive instructions per call,
 red beyond the case's instructions threshold. --dumps holds
 benchmark-measure's kept callgrind dumps (base/, head/): the red rows say
 where their instructions moved.
+
+With --layouts, a red instructions row measured on each of the other
+layouts (base-<seed>.json and head-<seed>.json in DIR) is judged by
+them instead: with d its change on each, m their median and s their
+range, a row whose s is at most the larger of its threshold T and |m|/2
+is red if m > T, green if m < -T, else neutral; any other is
+layout-sensitive, neutral with "sensitive", as its change depends on
+where the heap and the stack start, not on the code. A row is never
+red for its first run alone once its layouts are measured; one that
+misses a layout keeps its first verdict.
 
 With --pull-request, the rows the CI users accepted with /ci perf accept
 (docs/bot-commands.md) are read from the pull request's status comment,
@@ -146,6 +161,16 @@ def watch_file(path) -> tuple:
     the job."""
     if not path:
         return [], {}
+    got = load_watch(path)
+    return got["watch"], got.get("categories", {})
+
+
+def watch_tests(path) -> dict:
+    """bench-watch.json's "tests", test -> its rows; none without it."""
+    return load_watch(path).get("tests", {}) if path else {}
+
+
+def load_watch(path) -> dict:
     try:
         got = bench_record.loads(Path(path).read_bytes())
     except ValueError as e:
@@ -157,7 +182,7 @@ def watch_file(path) -> tuple:
             for x in xs))
     if not (isinstance(got, dict) and got.get("version") == 1
             and {"version", "watch"} <= set(got)
-            <= {"version", "watch", "categories"}
+            <= {"version", "watch", "categories", "tests"}
             and isinstance(got["watch"], list)
             and len(got["watch"]) <= MAX_WATCH
             and all(isinstance(e, dict)
@@ -180,7 +205,17 @@ def watch_file(path) -> tuple:
             == len({x for v in cats.values() for x in v})):
         raise SystemExit(f"error: {path}: categories is a name (letters, "
                          "digits, ' ._-') -> its rows, each row in one")
-    return got["watch"], cats
+    tests = got.get("tests", {})
+    if not (isinstance(tests, dict) and len(tests) <= bench_report.MAX_ROWS
+            and all(bench_record.NAME.fullmatch(t) and ":" not in t
+                    and isinstance(v, list)
+                    and len(v) <= bench_report.MAX_ROWS
+                    and all(isinstance(x, str)
+                            and bench_record.NAME.fullmatch(x) for x in v)
+                    for t, v in tests.items())):
+        raise SystemExit(f"error: {path}: tests is a test's name (no ':') "
+                         "-> its rows")
+    return got
 
 
 def by_key(rec: dict, renames: dict) -> dict:
@@ -245,10 +280,11 @@ def slack(metric: str, profile: dict, cfg: dict) -> float:
 
 def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
                  dumps=None, accepted=None, watch=(),
-                 categories=None) -> dict:
+                 categories=None, layouts=()) -> dict:
     """\\p dumps: the directory of the kept callgrind dumps; \\p accepted:
     (name, metric) -> the amount it was accepted at; \\p watch and
-    \\p categories: bench-watch.json's."""
+    \\p categories: bench-watch.json's; \\p layouts: [(head, base)] records
+    of other layouts."""
     h, b = by_key(head, renames), by_key(base, renames)
     accepted = accepted or {}
     hot = {renames.get(n, n) for e in watch for n in e["cases"]}
@@ -259,7 +295,7 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
     # failed on the base only) is not measured, not n/c row by row. A
     # base of no results at all is the caller's "base-failed".
     lost = sorted({m for _, m in h} - {m for _, m in b}) if b else []
-    rows, profiles = [], {}
+    rows, profiles, other = [], {}, {}
     for name, metric in sorted(h.keys() | b.keys()):
         if metric in lost:
             continue
@@ -273,6 +309,15 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             c = "red"
         else:
             c = classify(metric, bs, hs, cfg["threshold"], profile)
+        pairs = by_layout(name, layouts, renames) \
+            if c == "red" and metric == "ir" and hs else []
+        if pairs:
+            c, sensitive = layout_rule(pairs, profile.get(
+                "ir", cfg["threshold"]["ir"]))
+            other[name] = {"layouts": [[round(x, 3) for x in p]
+                                       for p in pairs]}
+            if sensitive:
+                other[name]["sensitive"] = True
         rows.append((name, metric, c))
     out = []
     own = [n for n, m in h if m == "text_size"]
@@ -291,10 +336,15 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             row["hot"] = True
         if name in category:
             row["category"] = category[name]
+        if metric == "ir":
+            row.update(other.get(name, {}))
         if metric in WATCH and c != "nc" and min(len(bs), len(hs)) > 1:
             row["spread"] = [bench_report.mean_sd(bs),
                              bench_report.mean_sd(hs)]
-        if c == "red" and metric == "ir" and dumps:
+        # A layout-sensitive row's too: whether the project's code got
+        # dearer is for the reader to see, as it is not red.
+        if (c == "red" or "sensitive" in other.get(name, {})) \
+                and metric == "ir" and dumps:
             w = attribution(dumps, name, own)
             if w:
                 row["why"] = w
@@ -326,6 +376,30 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
             strictest(cfg["category"].get(category.get(case), {}),
                       cfg["hot"])["ir"]))
     return report
+
+
+def by_layout(name: str, layouts: list, renames: dict) -> list:
+    """[base, head] instructions per call of \\p name on each of
+    \\p layouts, [(head, base)] records; [] if a layout lacks it."""
+    out = []
+    for head, base in layouts:
+        sides = [by_key(rec, renames).get((name, "ir"))
+                 for rec in (base, head)]
+        if not all(sides) or 0 in sides[0] + sides[1]:
+            return []
+        out.append([median(x) for x in sides])
+    return out
+
+
+def layout_rule(pairs: list, t: float) -> tuple:
+    """(class, sensitive) of a row of [base, head] per layout
+    (docs/benchmarks.md, layout-sensitive rows): by the median change
+    when the changes agree within the larger of \\p t and half of it."""
+    d = sorted(pct(b, h) for b, h in pairs)
+    m = median(d)
+    if d[-1] - d[0] > max(t, abs(m) / 2):
+        return "neutral", True
+    return ("red" if m > t else "green" if m < -t else "neutral"), False
 
 
 def strictest(*profiles) -> dict:
@@ -645,6 +719,29 @@ def summary_md(report: dict, cfg: dict, note: str) -> str:
     return "\n".join(out)
 
 
+def layout_records(path) -> list:
+    """[(head, base)] of benchmark-measure --layouts' directory, by
+    seed; a seed without both sides is left out."""
+    if not path:
+        return []
+    out = []
+    for h in sorted(Path(path).glob("head-*.json")):
+        b = h.with_name("base-" + h.name[len("head-"):])
+        if b.exists():
+            out.append((bench_record.load(h), bench_record.load(b)))
+    return out
+
+
+def layout_tests(report: dict, tests: dict, renames: dict) -> str:
+    """The tests of \\p report's red instructions rows, ':'-separated;
+    \\p tests names the base's rows."""
+    red = {r["name"] for r in report["rows"]
+           if r["metric"] == "ir" and r["class"] == "red"
+           and r["head"] is not None}
+    return ":".join(t for t, rs in sorted(tests.items())
+                    if red & {renames.get(x, x) for x in rs})
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--head", required=True)
@@ -658,6 +755,8 @@ def main(argv=None) -> int:
     ap.add_argument("--dumps", default="")
     ap.add_argument("--watch", default="")
     ap.add_argument("--pull-request", type=int, default=0)
+    ap.add_argument("--layout-tests", default="")
+    ap.add_argument("--layouts", default="")
     ap.add_argument("--skipped", default="",
                     choices=["", *bench_report.SKIPPED])
     a = ap.parse_args(argv)
@@ -672,10 +771,14 @@ def main(argv=None) -> int:
             if a.pull_request else {}
         base = bench_record.load(a.base)
         report = head_to_head(head, base, cfg, renames, a.dumps, accepted,
-                              watch, categories)
+                              watch, categories, layout_records(a.layouts))
     except (OSError, ValueError) as e:
         print(f"::error title=benchmark-compare::no comparison: {e}")
         return 1
+    if a.layout_tests:
+        Path(a.layout_tests).write_text(
+            layout_tests(report, watch_tests(a.watch), renames))
+        return 0
     skipped = a.skipped or ("base-failed" if head["results"]
                             and not base["results"] else "")
     if skipped:

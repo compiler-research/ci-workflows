@@ -754,6 +754,122 @@ class TestHot(unittest.TestCase):
         self.assertEqual(compare.watch_file(""), ([], {}))
 
 
+class TestLayouts(unittest.TestCase):
+    """A red instructions row measured again on other heap layouts."""
+
+    def compare(self, base, head, layouts, cfg=CFG):
+        """Row x, base and head per call on the first run, then on each
+        layout ([base, head], or None for a layout without x)."""
+        # y, green on the first run, is unchanged on every layout.
+        other = [(rec(PR, [one("y", "ir", [100.0])]
+                      + ([one("x", "ir", [h])] if h else [])),
+                  rec(MAIN, [one("y", "ir", [100.0])]
+                      + ([one("x", "ir", [b])] if b else [])))
+                 for b, h in (p or (0, 0) for p in layouts)]
+        r = pair([one("x", "ir", [base]), one("y", "ir", [100.0])],
+                 [one("x", "ir", [head]), one("y", "ir", [90.0])], cfg,
+                 layouts=other)
+        bench_report.check(r, PR)
+        return rows(r)
+
+    def test_the_rule(self):
+        # The change agrees on every layout: judged by its median.
+        x = self.compare(100, 107, [(100, 107), (200, 213), (50, 53.5),
+                                    (100, 108)])["x"]
+        self.assertEqual((x["class"], x.get("sensitive")), ("red", None))
+        self.assertEqual(x["layouts"][1], [200, 213])
+        # The median, not the least change: +1.5% on one layout of four.
+        self.assertEqual(self.compare(100, 103, [
+            (100, 103), (100, 103), (100, 101.5), (100, 102.5)])["x"]["class"],
+            "red")
+        # Red on the first run alone, unchanged on every other.
+        x = self.compare(100, 110, [(100, 100.5)] * 4)["x"]
+        self.assertEqual((x["class"], x.get("sensitive")),
+                         ("neutral", None))
+        # Both ways by the layout: never red.
+        x = self.compare(100, 110, [(100, 267.7), (100, 55.5), (100, 104),
+                                    (100, 90)])["x"]
+        self.assertEqual((x["class"], x["sensitive"]), ("neutral", True))
+        # The range may be half the median's size: +20% ± 4.5 is red,
+        # ± 5.5 is not.
+        for d, c in ((4.5, "red"), (5.5, "neutral")):
+            self.assertEqual(self.compare(100, 120, [
+                (100, 120 - d), (100, 120 + d), (100, 120)])["x"]["class"],
+                c)
+        # A row missing on a layout keeps its first verdict; a row that
+        # was not red is not judged again.
+        got = self.compare(100, 110, [(100, 100)] * 3 + [None])
+        self.assertEqual(got["x"]["class"], "red")
+        self.assertNotIn("layouts", got["x"])
+        self.assertEqual(got["y"]["class"], "green")
+        self.assertNotIn("layouts", got["y"])
+
+    def test_the_rows_threshold(self):
+        # A reflection row's 1%: +1.5% on every layout is red.
+        cfg = dict(CFG, category={"r": {"ir": 1.0}})
+        r = pair([one("x", "ir", [100.0])], [one("x", "ir", [101.5])], cfg,
+                 categories={"r": ["x"]},
+                 layouts=[(rec(PR, [one("x", "ir", [101.5])]),
+                           rec(MAIN, [one("x", "ir", [100.0])]))] * 3)
+        self.assertEqual(r["rows"][0]["class"], "red")
+
+    def test_the_note(self):
+        x = self.compare(100, 110, [(100, 267.7), (100, 55.5), (100, 104),
+                                    (100, 90)])["x"]
+        r = pair([], [])
+        r["rows"] = [x, dict(x, name="z", **{"class": "red"},
+                             layouts=[[100, 107], [100, 108]])]
+        del r["rows"][1]["sensitive"]
+        bench_report.check(r, PR)
+        text = note(r)
+        self.assertTrue(text.startswith("instructions per call: 1 of 2 rows "
+                                        "slower, 1 layout-sensitive"), text)
+        self.assertIn("\n🔴 ` z ` +10.0% (+10 instructions per call), "
+                      "+7.0…+8.0% on 2 layouts\n", text)
+        self.assertIn("\n1 layout-sensitive row\nnot 🔴: a change smaller "
+                      "than about twice a row's range across layouts is "
+                      "not shown 🔴\n⚪~ ` x ` +10.0% (+10 instructions per "
+                      "call), -44.5…+167.7% on 4 layouts", text)
+        # Another row of them: the comment is edited.
+        other = json.loads(json.dumps(r))
+        other["rows"][0]["name"] = "w"
+        self.assertNotEqual(bench_report.note(r, "u", code)[0],
+                            bench_report.note(other, "u", code)[0])
+
+    def test_check(self):
+        x = self.compare(100, 110, [(100, 267.7), (100, 55.5)])["x"]
+        r = pair([], [])
+        for bad in (dict(x, metric="allocs"), dict(x, layouts=[]),
+                    dict(x, layouts=[[100, 0]]),
+                    dict(x, layouts=[[100, 1, 2]]),
+                    dict(x, layouts=[[100, 101]] * 9),
+                    dict(x, sensitive=False),
+                    dict(x, **{"class": "red"}),
+                    {k: v for k, v in x.items() if k != "layouts"}):
+            with self.assertRaises(bench_record.Invalid, msg=bad):
+                bench_report.check(dict(r, rows=[bad]), PR)
+
+    def test_the_tests_of_the_red_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            w = Path(d, "w.json")
+            tests = {"S.b": ["x", "q"], "S.a": ["x"], "S.c": ["y"]}
+            w.write_text(json.dumps({"version": 1, "watch": [],
+                                     "tests": tests}))
+            self.assertEqual(compare.watch_tests(str(w)), tests)
+            self.assertEqual(compare.watch_file(str(w)), ([], {}))
+            r = pair([one("x", "ir", [100.0]), one("y", "ir", [100.0])],
+                     [one("x", "ir", [110.0]), one("y", "ir", [100.0])])
+            self.assertEqual(compare.layout_tests(r, tests, {}), "S.a:S.b")
+            # The base's names, renamed.
+            self.assertEqual(compare.layout_tests(r, {"S.d": ["old"]},
+                                                  {"old": "x"}), "S.d")
+            for bad in ({"S:a": ["x"]}, {"S.a": "x"}, []):
+                w.write_text(json.dumps({"version": 1, "watch": [],
+                                         "tests": bad}))
+                with self.assertRaises(SystemExit, msg=bad):
+                    compare.watch_tests(str(w))
+
+
 class TestCategories(unittest.TestCase):
     """bench-watch.json's categories, e.g. CppInterOp's API classes, with
     thresholds.json's "category"."""
@@ -1081,6 +1197,14 @@ class TestReport(unittest.TestCase):
 
 
 class TestMain(unittest.TestCase):
+    def setUp(self):
+        # The same output as on a runner, whose GITHUB_REPOSITORY may be one
+        # the dashboard links to; a test that needs one sets it.
+        env = mock.patch.dict(compare.os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        compare.os.environ.pop("GITHUB_REPOSITORY", None)
+
     def run_main(self, *extra, base=BASE, head=HEAD):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -1209,6 +1333,46 @@ class TestMain(unittest.TestCase):
         self.assertIn("| ⚠🔴 | ` IsSubclass ` 🔥 |", md)
         self.assertIn("<details><summary>Watched functions (20)</summary>",
                       md)
+
+    def test_layouts(self):
+        # The first run's red rows' tests, then their layouts.
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        w = Path(d.name, "w.json")
+        w.write_text(json.dumps({"version": 1, "watch": [], "tests": {
+            "S.a": ["Construct"], "S.b": ["GetNamed"]}}))
+        rc, out = self.run_main("--watch", str(w), "--layout-tests",
+                                str(Path(d.name, "t")))
+        self.assertEqual((rc, Path(d.name, "t").read_text()), (0, "S.a"))
+        self.assertFalse((out / "report.json").exists())
+        name = "Construct"
+        b, h = (next(r["samples"][0] for r in x["results"]
+                     if (r["name"], r["metric"]) == (name, "ir"))
+                for x in (BASE, HEAD))
+        lay = Path(d.name, "layouts")
+        lay.mkdir()
+        for seed in (1, 2):
+            for side, commit, v in (("base", MAIN, b), ("head", PR, b)):
+                (lay / f"{side}-{seed}.json").write_text(json.dumps(
+                    rec(commit, [one(name, "ir", [v])])))
+        # A seed of one side only is no layout.
+        (lay / "head-3.json").write_text(json.dumps(
+            rec(PR, [one(name, "ir", [h])])))
+        _, out = self.run_main("--layouts", str(lay))
+        x = rows(json.loads((out / "report.json").read_text()), "ir")[name]
+        self.assertEqual((x["class"], x["layouts"]),
+                         ("neutral", [[b, b], [b, b]]))
+        # Both ways on the layouts: not red, but where it moved is shown.
+        for seed, v in ((1, 1.5 * b), (2, 0.6 * b)):
+            (lay / f"head-{seed}.json").write_text(json.dumps(
+                rec(PR, [one(name, "ir", [v])])))
+        _, out = self.run_main("--layouts", str(lay), "--dumps", DUMPS)
+        x = rows(json.loads((out / "report.json").read_text()), "ir")[name]
+        self.assertTrue(x["sensitive"])
+        self.assertEqual(x["why"]["by"]["clang/LLVM"], 74)
+        self.assertIn("⚪~ ` Construct ` +4.3% (+94 instructions per call), "
+                      "-40.0…+50.0% on 2 layouts: the project's code -14",
+                      (out / "s.md").read_text())
 
     def test_summary_escapes_pipes(self):
         _, out = self.run_main()

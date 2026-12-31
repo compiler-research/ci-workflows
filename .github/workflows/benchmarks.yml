@@ -137,6 +137,15 @@ on:
         description: >-
           The run records' environment label, set with runs-on; empty:
           gh-ubuntu-24.04-x86_64-r1.
+      layouts:
+        type: number
+        default: 0
+        description: >-
+          With a watch-file whose "tests" names each test's rows, on both
+          sides: the tests of the red instructions rows run again on this
+          many other heap layouts a side, and those rows are judged by
+          them (docs/benchmarks.md, layout-sensitive rows); 4 is what was
+          validated. 0: off; at most 8.
       timeout-minutes:
         type: number
         default: 120
@@ -170,7 +179,13 @@ jobs:
           SHA: ${{ job.workflow_sha }}
           EVENT: ${{ github.event_name }}
           MODE: ${{ inputs.mode }}
+          LAYOUTS: ${{ inputs.layouts }}
         run: |
+          # benchmark-measure runs at most 8 layouts (bench_report.MAX_LAYOUTS).
+          if [[ ! "${LAYOUTS}" =~ ^[0-8]$ ]]; then
+            echo "::error title=benchmarks::layouts is ${LAYOUTS}: 0 (off) to 8"
+            exit 1
+          fi
           case "$MODE/$EVENT" in
             pull-request/pull_request | nightly/schedule | nightly/workflow_dispatch) ;;
             *) echo "::error title=benchmarks::mode ${MODE} does not run on ${EVENT}"
@@ -407,6 +422,54 @@ jobs:
           process-name: every case
           env-label: ${{ env.BENCH_ENV_LABEL }}
 
+      # A red instructions row whose change may come from where the heap
+      # and the stack start, not from the code: its tests run again on
+      # other layouts, and compare judges it by them (docs/benchmarks.md,
+      # layout-sensitive rows). Only when both sides' watch files say
+      # which test has which row, as a harness that reads BENCH_FILTER and
+      # BENCH_LAYOUT writes them: a head without would run every test on
+      # every layout.
+      - name: Find the tests of the red rows
+        id: red
+        if: inputs.layouts > 0 && inputs.mode != 'nightly' && steps.build.outputs.watch != '' && steps.ir.outputs.base-record != ''
+        env:
+          HEAD_RECORD: ${{ steps.ir.outputs.record }}
+          BASE_RECORD: ${{ steps.ir.outputs.base-record }}
+          WATCH: ${{ steps.build.outputs.watch }}
+          HEAD_WATCH: head/${{ inputs.watch-file }}
+          THRESHOLDS: base/${{ inputs.thresholds }}
+          RENAMES: base/${{ inputs.renames }}
+        run: |
+          has_tests() {
+            python3 -I -c 'import json, sys
+          sys.exit("tests" not in json.load(open(sys.argv[1])))' "$1" 2>/dev/null
+          }
+          if ! has_tests "$WATCH" || ! has_tests "$HEAD_WATCH"; then
+            echo "::notice title=benchmarks::a side's watch file has no tests: red rows are not measured on other layouts"
+            exit 0
+          fi
+          python3 .ci-workflows/actions/benchmark-compare/compare.py \
+            --head "$HEAD_RECORD" --base "$BASE_RECORD" --watch "$WATCH" \
+            --thresholds "$THRESHOLDS" --renames "$RENAMES" \
+            --layout-tests "$RUNNER_TEMP/layout-tests"
+          echo "tests=$(cat "$RUNNER_TEMP/layout-tests")" >> "$GITHUB_OUTPUT"
+      - name: Count the red rows' instructions on other layouts
+        id: layouts
+        if: steps.red.outputs.tests != ''
+        # Without them, compare judges the rows by their first run.
+        continue-on-error: true
+        # 9 tests, 8 runs at once, took 2 minutes on a 56-core machine.
+        timeout-minutes: 15
+        uses: ./.ci-workflows/actions/benchmark-measure
+        with:
+          counter: callgrind
+          layouts: ${{ inputs.layouts }}
+          filter: ${{ steps.red.outputs.tests }}
+          command: head/${{ inputs.bench-command }}
+          base-command: ${{ format('{0}/{1}', steps.build.outputs.base, inputs.bench-command) }}
+          base-commit: ${{ steps.sides.outputs.base }}
+          env-label: ${{ env.BENCH_ENV_LABEL }}
+
       # A side not measured has a record of no results, and the report
       # says why.
       - name: Merge the head's records
@@ -455,6 +518,7 @@ jobs:
           head: ${{ steps.head.outputs.record }}
           dumps: ${{ steps.ir.outputs.dumps }}
           watch: ${{ steps.build.outputs.watch }}
+          layouts: ${{ steps.layouts.outputs.layouts }}
           skipped: ${{ steps.build.outputs.skipped }}
           thresholds: base/${{ inputs.thresholds }}
           renames: base/${{ inputs.renames }}
