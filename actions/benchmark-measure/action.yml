@@ -43,6 +43,16 @@ inputs:
       callgrind: 'true' keeps each region's dump of the last run, for
       benchmark-compare's dumps input (the attribution of a red row).
     default: 'false'
+  layouts:
+    description: >-
+      callgrind, with base-command: run the tests that filter names on
+      this many other heap layouts a side, in parallel, instead
+      (BENCH_FILTER, BENCH_LAYOUT; docs/benchmarks.md, layout-sensitive
+      rows); for benchmark-compare's layouts input. 0: off.
+    default: '0'
+  filter:
+    description: With layouts, the tests to run, ':'-separated.
+    default: ''
 
 outputs:
   record:
@@ -54,6 +64,9 @@ outputs:
   dumps:
     description: With keep-dumps, the directory of the kept dumps.
     value: ${{ steps.measure.outputs.dumps }}
+  layouts:
+    description: With layouts, the directory of each side's and layout's record.
+    value: ${{ steps.measure.outputs.layouts }}
 
 runs:
   using: composite
@@ -71,10 +84,20 @@ runs:
         BASE_COMMIT: ${{ inputs.base-commit }}
         KEEP_DUMPS: ${{ inputs.keep-dumps }}
         PROCESS_NAME: ${{ inputs.process-name }}
+        LAYOUTS: ${{ inputs.layouts }}
+        FILTER: ${{ inputs.filter }}
         # On a pull request github.sha is the merge commit; the record is
         # of the head, which ci-status matches the run against.
         COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
       run: |
+        if [ "$LAYOUTS" != 0 ]; then
+          exec python3 "$GITHUB_ACTION_PATH/measure.py" --counter "$COUNTER" \
+            --layouts "$LAYOUTS" --filter "$FILTER" --command "$COMMAND" \
+            --base-command "$BASE_COMMAND" --base-commit "$BASE_COMMIT" \
+            --env-label "$ENV_LABEL" --commit "$COMMIT" \
+            --layout-dir "$(mktemp -d -p "$RUNNER_TEMP" layouts-XXXXXX)" \
+            --lib-dir "$RUNNER_TEMP"
+        fi
         # A file of its own per step: two steps may use one counter.
         out="$(mktemp -p "$RUNNER_TEMP" "record-$COUNTER-XXXXXX.json")"
         args=(--counter "$COUNTER" --command "$COMMAND" --repetitions "$REPETITIONS"

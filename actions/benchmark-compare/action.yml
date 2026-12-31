@@ -34,6 +34,12 @@ inputs:
       benchmark-measure's dumps output (keep-dumps), for where the
       instructions of a red row moved, and for the watched functions.
     default: ''
+  layouts:
+    description: >-
+      benchmark-measure's layouts output: a red instructions row is judged
+      by its runs on the other layouts (docs/benchmarks.md,
+      layout-sensitive rows).
+    default: ''
   skipped:
     description: >-
       Why the base, or both sides, were not measured, for a report that
@@ -70,6 +76,7 @@ runs:
         RENAMES: ${{ inputs.renames }}
         DUMPS: ${{ inputs.dumps }}
         WATCH: ${{ inputs.watch }}
+        LAYOUTS: ${{ inputs.layouts }}
         GITHUB_TOKEN: ${{ inputs.token }}
         PULL_REQUEST: ${{ github.event.pull_request.number || '0' }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -79,6 +86,7 @@ runs:
         python3 "$GITHUB_ACTION_PATH/compare.py" --head "$HEAD_RECORD" \
           --base "$BASE_RECORD" --skipped "$SKIPPED" \
           --dumps "$DUMPS" --watch "$WATCH" --pull-request "$PULL_REQUEST" \
+          --layouts "$LAYOUTS" \
           --thresholds "$THRESHOLDS" --renames "$RENAMES" \
           --report "$RUNNER_TEMP/benchmark-report/report.json" \
           --run-url "$RUN_URL" || rc=$?

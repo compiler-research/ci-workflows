@@ -39,6 +39,7 @@ benchmarks:
     text-of: build/lib/libCppInterOp.so       # optional: a .text row
     check-mode-file: build/include/CppInterOp/Config.h   # optional
     check-mode-macro: CPPINTEROP_ENABLE_ABI_BREAKING_CHECKS
+    layouts: 4                                # optional: red rows on 4 other layouts
 ```
 
 It checks out the merge commit and the base it was made on (the merge
@@ -253,6 +254,12 @@ both built and run in the same job.
   the line gives each process's change of peak RSS, and the second
   fold its lines (` start-up `), with the whole process's wall time. ⚠
   is worth a look when it repeats on a re-run; it is never a verdict.
+- **layout-sensitive**, with `layouts`: rows that were 🔴 on the first
+  run and whose change, measured again on other layouts, depends on the
+  layout ([layout-sensitive rows](#layout-sensitive-rows)). A fold of
+  their own names them with the range of their change ("⚪~ ` IsAllocator
+  ` -44.5…+167.7% on 4 layouts"); a 🔴 row that was measured on them
+  gives its range too.
 - **rebuild noise not measured yet**, in the second fold: there is no
   nightly yet, so every row is judged by the plain rule, more than 2%
   ([rebuild noise](#rebuild-noise)).
@@ -278,6 +285,57 @@ builds main a second time and gives that build's record
 judged by the plain rule, more than 2%, and the Perf note says "rebuild
 noise not measured yet", without a warning: a red row can be such a
 row.
+
+## Layout-sensitive rows
+
+Where the heap and the stack start changes some rows' counts: a hash of
+pointers probes another number of times, `malloc` walks other bins.
+Two builds of one commit, or one build run in two environments, then
+differ by tens of percent on such a row, both ways, whatever a pull
+request changed. On the pair of compiler-research/CppInterOp#1251, one
+run a side gave 6 to 12 🔴 rows depending on the layout; 5 were real.
+
+With the workflow's `layouts: K`, the tests of the 🔴 instructions rows
+run again, base and head, on K other layouts each: the harness runs the
+tests `BENCH_FILTER` names (`:`-separated) alone, on the layout of
+`BENCH_LAYOUT=<seed>` (seeds 1 to K), and `benchmark-measure` lengthens
+the environment by 173 bytes per seed, which moves the stack. The 2K
+runs go min(2K, cores) at once; the memory of 8 callgrind runs at once
+on the Dell has not been measured yet. `layouts` is 0 to 8. For each
+re-measured row, with d its change on each layout, m their median, s
+their range (max − min) and T the row's instructions threshold:
+
+- s ≤ max(T, |m|/2): the change does not depend on the layout, and m
+  is judged: 🔴 above T, 🟢 below −T, else ⚪;
+- otherwise the row is **layout-sensitive**: ⚪, never 🔴, shown with
+  its range and, as a 🔴 row, where its instructions moved on the
+  first run.
+
+So a change smaller than about twice a row's range across layouts is
+not shown 🔴: DetectResourceDir, whose range was 5.6% on #1251's pair,
+goes 🔴 only from about +11%. The fold of layout-sensitive rows says so
+and gives each row's change by origin and its top functions; whether
+the project's code got dearer is for the reader to judge there (that
+split is by namespace, and clang is linked into the project's library,
+so it is no verdict).
+
+A row missing on a layout (its run failed) keeps its first run's
+verdict. Rows that were not 🔴 are not measured again. The bench
+command must read `BENCH_FILTER` and `BENCH_LAYOUT`, and both sides'
+watch files must have `"tests"`, each test's gtest name (no `:`) and its
+rows; without them on either side, the step says so and the rows keep
+their first verdict.
+
+On CppInterOp, the rule was checked on six layouts a side of #1251's
+pair: any 4 of them keep its 5 real 🔴 rows 🔴 and give no false 🔴 (15
+subsets); 3 gave one false 🔴 in 20 subsets, 2 several. Through the
+workflow with K = 4, that pair goes from 12 🔴 rows to its 5 real ones,
+for 2 minutes more on 9 tests (z840, 56 cores, 8 runs at once; a
+4-vCPU runner takes longer), and main against its own rebuild from 6 🔴
+rows to none. A real regression in a path that depends on the layout,
+smaller than twice its range, is reported layout-sensitive, not 🔴.
+What the layouts do not move, code layout among it, they cannot tell
+apart.
 
 ## Nightly
 
@@ -435,10 +493,13 @@ An optional `categories` maps up to 8 category names to their rows, each
 row in at most one: `{"reflection": ["GetNamed", ...], ...}`; the Perf
 line counts them in that order, and thresholds.json's `category` gives
 each its thresholds; a category's `real_time` there is what its rows'
-time lines say they are held to. A category's name is 1-40 letters,
-digits, spaces and `._-`, shown in a code span as every name is; every
-other name is 1-200 printable ASCII characters, at most 200 of each. A
-file that does not check out fails the step.
+time lines say they are held to. An optional `tests` maps each test, by
+the name the bench command's `BENCH_FILTER` takes (no `:`), to its rows,
+for `layouts` ([layout-sensitive rows](#layout-sensitive-rows)). A
+category's name is 1-40 letters, digits, spaces and `._-`, shown in a
+code span as every name is; every other name is 1-200 printable ASCII
+characters, at most 200 of each. A file that does not check out fails
+the step.
 
 ## Annotations on the changed functions
 

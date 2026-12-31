@@ -66,7 +66,14 @@ WATCH = ("real_time", "peak_rss")
 # head], or null for the project's own);
 # and a WATCH row its runs' spread ("spread": [[mean, sd] of the base, of
 # the head]).
-OPTIONAL = {"accepted", "why", "spread", "hot", "category"}
+OPTIONAL = {"accepted", "why", "spread", "hot", "category", "layouts",
+            "sensitive"}
+# Added within VERSION 1: an instructions row that was red, measured again
+# on other heap layouts (benchmark-measure --layouts), has "layouts", its
+# [base, head] per call on each, and the class of compare.py's layout
+# rule; "sensitive": true, a row whose change depends on the layout,
+# which is neutral (⚪~) and shows its range.
+MAX_LAYOUTS = 8
 ORIGINS = ("own", "clang/LLVM", "libstdc++", "libc", "other")
 ORIGIN = {"own": "the project's code"}
 MAX_TOP, MAX_WHY = 2, 8
@@ -113,6 +120,18 @@ def checked_spread(sp) -> bool:
     return (isinstance(sp, list) and len(sp) == 2
             and all(isinstance(x, list) and len(x) == 2
                     and all(map(finite, x)) for x in sp))
+
+
+def checked_layouts(r) -> bool:
+    ls = r.get("layouts")
+    if ls is None:
+        return "sensitive" not in r
+    return (r["metric"] == "ir" and isinstance(ls, list)
+            and 0 < len(ls) <= MAX_LAYOUTS
+            and all(isinstance(x, list) and len(x) == 2
+                    and all(finite(v) and v > 0 for v in x) for x in ls)
+            and r.get("sensitive", True) is True
+            and ("sensitive" not in r or r["class"] == "neutral"))
 
 
 def check(data, head_sha: str) -> dict:
@@ -171,6 +190,7 @@ def check(data, head_sha: str) -> dict:
                 and r.get("hot", True) is True
                 and ("category" not in r or r["category"] in cats)
                 and checked_why(r.get("why", {}))
+                and checked_layouts(r)
                 and ("spread" not in r or r["metric"] in WATCH
                      and checked_spread(r["spread"]))):
             raise Invalid("a row is malformed")
@@ -226,6 +246,13 @@ def per_call(r: dict) -> str:
             r["base"] is None or r["head"] is None:
         return ""
     return f"{r['head'] - r['base']:+.0f} {SHOWN[r['metric']]}"
+
+
+def layout_range(r: dict) -> str:
+    """A re-measured row's change on its layouts: "-44.5…+167.7% on 4
+    layouts"."""
+    d = sorted(100 * (h - b) / b for b, h in r["layouts"])
+    return f"{d[0]:+.1f}…{d[-1]:+.1f}% on {plural(len(d), 'layout')}"
 
 
 def mean(xs) -> float:
@@ -389,10 +416,13 @@ def why(report: dict, r: dict, code, link, allocs: dict) -> str:
     """Red row \\p r's line, folded under the Perf note: its change by
     origin, the functions that changed most with their calls, its time,
     and its allocations if they rose too; \\p link shows a row's name."""
-    mark = MARK.get(r["class"], "") + ("" if new(r) else " accepted")
+    mark = "⚪~" if r.get("sensitive") else \
+        MARK.get(r["class"], "") + ("" if new(r) else " accepted")
     line = f"{mark} {link(r['name'])} {delta(r)}"
     if per_call(r):
         line += f" ({per_call(r)})"
+    if "layouts" in r:
+        line += f", {layout_range(r)}"
     w = r.get("why", {})
     by = {k: v for k, v in w.get("by", {}).items() if abs(v) >= 1}
     if by:
@@ -507,11 +537,17 @@ def note(report: dict, url: str, code, commands: bool = False,
         text = f"{SHOWN['ir']}: {n['red']} of " \
             f"{plural(len(by['ir']), 'row')} slower" + (
                 f" ({n['accepted']} more accepted)" if n["accepted"] else "")
+        moved = [r for r in by["ir"] if r.get("sensitive")]
+        n["neutral"] -= len(moved)
+        n["sensitive"] = len(moved)
         text += "".join(f", {n[c]} {w}" for c, w in (
             ("green", "faster"), ("neutral", "unchanged"),
+            ("sensitive", "layout-sensitive"),
             ("nc", "not comparable")) if n[c])
         parts.append(text)
         key.append(f"ir {counts(by['ir'])}")
+        if moved:
+            key.append("sensitive " + ",".join(r["name"] for r in moved))
     n = tally(by["allocs"])
     if n["red"] or n["accepted"]:
         parts.append(allocate(n["red"]) + (
@@ -565,6 +601,15 @@ def note(report: dict, url: str, code, commands: bool = False,
         folds.append((", ".join(
             [counted(slow, plural(len(slow), "slower row"))] * bool(slow)
             + [counted(more, allocate(len(more)))] * bool(more)), lines))
+    moved = sorted((r for r in by["ir"] if r.get("sensitive")), key=rise,
+                   reverse=True)
+    if moved:
+        folds.append((plural(len(moved), "layout-sensitive row"), [
+            "not 🔴: a change smaller than about twice a row's range "
+            "across layouts is not shown 🔴"] + [
+            why(report, r, code, link, allocs) for r in moved[:MAX_WHY]] + ([
+                "…and " + plural(len(moved) - MAX_WHY, "more")]
+                if len(moved) > MAX_WHY else [])))
     rest = []
     per = by_category(report, by["ir"], code)
     if per:

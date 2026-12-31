@@ -6,6 +6,9 @@
              [--base-text-of SO]... --env-label L
              --commit SHA [--base-commit SHA] --out FILE [--base-out FILE]
              [--lib-dir DIR] [--keep-dumps DIR]
+  measure.py --counter callgrind --layouts K --filter TESTS
+             --command ARGV --base-command ARGV --layout-dir DIR
+             --env-label L --commit SHA --base-commit SHA
 
 ARGV is split like a shell would split it, then run without a shell. With
 --base-command, base and head runs are interleaved: base 1, head 1, base 2,
@@ -44,9 +47,19 @@ With --keep-dumps DIR (callgrind), each region's dump of the last run is
 kept as DIR/<side>/<bench_record.dump_file(name)>, gzipped, behind a
 "desc: Ops: N" line: benchmark-compare attributes a red row's change from
 it.
+
+With --layouts K, the command and the base's run the tests TESTS names
+alone (BENCH_FILTER=TESTS) on K other heap layouts, the seeds 1 to K
+(BENCH_LAYOUT=<seed>, which the command reads), and an environment longer
+by LAYOUT_PAD bytes per seed (BENCH_LAYOUT_PAD, which nothing reads),
+which moves the stack. The 2K runs go in parallel, callgrind's count
+being the same whatever else runs; each writes DIR/<side>-<seed>.json.
+benchmark-compare --layouts judges the rows red on one layout by all of
+them (docs/benchmarks.md, layout-sensitive rows).
 """
 
 import argparse
+import concurrent.futures
 import gzip
 import os
 import re
@@ -60,6 +73,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "benchmark-lib"))
 import bench_record  # noqa: E402
+import bench_report  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 COUNTERS = ("callgrind", "alloc", "time")
@@ -67,6 +81,8 @@ METRIC = {"callgrind": "ir", "time": "real_time", "alloc": "allocs"}
 TIMEOUT = 3600   # seconds per run
 ALLOC_N = 100    # BENCH_OPS of the first alloc run; the second has 2N
 TAIL = 20        # lines of a failed run's stderr shown
+LAYOUT_PAD = 173  # bytes of environment per layout seed
+MAX_LAYOUTS = bench_report.MAX_LAYOUTS
 TRIGGER = re.compile(r"^desc: Trigger: Client Request: (.*)$", re.M)
 TOTALS = re.compile(r"^totals: (\d+)", re.M)
 
@@ -150,17 +166,19 @@ def tail(path: Path) -> str:
 
 
 def run_once(argv, counter: str, libs: dict, work: Path, ops=None,
-             keep=None, proc=None) -> dict:
+             keep=None, proc=None, more=None) -> dict:
     """One process of \\p argv: name -> (ops, [values]). With \\p keep,
     a directory, callgrind's dump of each region is kept there; with
-    \\p proc, a dict, the process's wall time and peak RSS go there."""
+    \\p proc, a dict, the process's wall time and peak RSS go there;
+    \\p more, variables added to its environment."""
     out = work / "bench-out"
     out.unlink(missing_ok=True)
     cg = work / "cg"
     cg.mkdir(exist_ok=True)
     for f in cg.iterdir():
         f.unlink()
-    env = dict(os.environ, BENCH_COUNTER=counter, BENCH_OUT=str(out))
+    env = dict(os.environ, **(more or {}), BENCH_COUNTER=counter,
+               BENCH_OUT=str(out))
     # Why: the preload is in the measured process's environment only, never
     # in the job's (docs/benchmarks.md, LD_PRELOAD hygiene).
     env["LD_PRELOAD"] = str(libs["alloc" if counter == "alloc"
@@ -342,6 +360,22 @@ def record(commit, env_label, by_metric, texts, load) -> dict:
     return bench_record.check(rec)
 
 
+def layouts(sides: dict, k: int, tests: str, libs: dict) -> dict:
+    """(side, seed) -> metric -> name -> [sample] of the runs of \\p tests
+    on the layouts of seeds 1 to \\p k, in parallel."""
+    def one(side, seed):
+        more = {"BENCH_FILTER": tests, "BENCH_LAYOUT": str(seed),
+                "BENCH_LAYOUT_PAD": "x" * (LAYOUT_PAD * seed)}
+        with tempfile.TemporaryDirectory() as d:
+            got = per_op("callgrind", run_once(sides[side], "callgrind", libs,
+                                               Path(d), more=more))
+        return {m: {n: [v] for n, v in by.items()} for m, by in got.items()}
+    jobs = [(s, seed) for seed in range(1, k + 1) for s in sides]
+    with concurrent.futures.ThreadPoolExecutor(
+            min(len(jobs), os.cpu_count() or 1)) as pool:
+        return dict(zip(jobs, pool.map(lambda j: one(*j), jobs)))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--counter", required=True, choices=COUNTERS)
@@ -353,7 +387,7 @@ def main(argv=None) -> int:
     ap.add_argument("--env-label", required=True)
     ap.add_argument("--commit", required=True)
     ap.add_argument("--base-commit", default="")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out", default="")
     ap.add_argument("--base-out", default="")
     ap.add_argument("--lib-dir", default=os.environ.get("RUNNER_TEMP",
                                                          tempfile.gettempdir()))
@@ -362,7 +396,15 @@ def main(argv=None) -> int:
     ap.add_argument("--process-name", default="",
                     help="time: the name of the process's own rows; by "
                     "default the command's file name")
+    ap.add_argument("--layouts", type=int, default=0,
+                    help="run --filter's tests on this many other layouts")
+    ap.add_argument("--filter", default="")
+    ap.add_argument("--layout-dir", default="")
     a = ap.parse_args(argv)
+    if a.layouts:
+        return main_layouts(a)
+    if not a.out:
+        raise SystemExit("error: --out is required")
     # The caller's own settings: mistakes fail the step.
     least = bench_record.min_samples(METRIC[a.counter])
     if a.repetitions < least:
@@ -405,6 +447,35 @@ def main(argv=None) -> int:
         print("::error title=benchmark-measure::the head recorded nothing: "
               "see the warnings above", flush=True)
         return 1
+    return 0
+
+
+def main_layouts(a) -> int:
+    """--layouts: the records of each side and layout; the caller's
+    mistakes fail the step, a run that records nothing does not."""
+    if not (a.counter == "callgrind" and 0 < a.layouts <= MAX_LAYOUTS
+            and a.filter and a.layout_dir and a.base_command
+            and a.base_commit):
+        raise SystemExit(f"error: --layouts is 1 to {MAX_LAYOUTS}, for "
+                         "callgrind, with --filter, --layout-dir and the "
+                         "base's command and commit")
+    if not bench_record.ENV.fullmatch(a.env_label):
+        raise SystemExit(f"error: env-label {a.env_label!r} is malformed")
+    sides = {"base": shlex.split(a.base_command),
+             "head": shlex.split(a.command)}
+    libs = build_libs(Path(a.lib_dir))
+    out = Path(a.layout_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    commit = {"base": a.base_commit, "head": a.commit}
+    for (side, seed), got in layouts(sides, a.layouts, a.filter,
+                                     libs).items():
+        rec = record(commit[side], a.env_label, got, [], None)
+        (out / f"{side}-{seed}.json").write_text(bench_record.dump(rec))
+        print(f"{side} layout {seed}: {len(rec['results'])} results")
+    gho = os.environ.get("GITHUB_OUTPUT")
+    if gho:
+        with open(gho, "a") as fh:
+            fh.write(f"layouts={out}\n")
     return 0
 
 

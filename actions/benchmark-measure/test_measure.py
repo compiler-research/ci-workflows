@@ -29,7 +29,9 @@ ENV = "z840-x86_64-u2404-r1"
 # a region "other" after each op's; a third argument touches that many
 # MiB more before the end. BENCH_KEEP: each op keeps a block of that many
 # bytes; below 0, frees one of -BENCH_KEEP bytes that was allocated before
-# the region.
+# the region. BENCH_FILTER names the region; BENCH_LAYOUT=<seed> adds seed
+# malloc/free pairs per op, and fails unless BENCH_LAYOUT_PAD is 173 bytes
+# per seed.
 HARNESS = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +57,13 @@ int main(int argc, char **argv) {
   long n = e ? atol(e) : 50;
   keep = getenv("BENCH_KEEP") ? atol(getenv("BENCH_KEEP")) : 0;
   int k = atoi(argv[1]);
+  const char *name = getenv("BENCH_FILTER") ? getenv("BENCH_FILTER") : "op";
+  if (getenv("BENCH_LAYOUT")) {
+    k += atoi(getenv("BENCH_LAYOUT"));
+    const char *pad = getenv("BENCH_LAYOUT_PAD");
+    if (!pad || strlen(pad) != 173 * (size_t)atol(getenv("BENCH_LAYOUT")))
+      return 5;
+  }
   if (argc > 2 && !strcmp(argv[2], "noregion")) return 0;
   if (bench_region_begin && fork() == 0) {
     bench_region_begin("child"); for (long i = 0; i < n; ++i) op(9);
@@ -65,7 +74,7 @@ int main(int argc, char **argv) {
     /* Per op, outside the region: not counted. */
     char *q = malloc(32); sink += (long)q; free(q);
     if (keep < 0) older = malloc(-keep);
-    if (bench_region_begin) bench_region_begin("op");
+    if (bench_region_begin) bench_region_begin(name);
     op(k);
     if (bench_region_end) bench_region_end(1);
     if (argc > 2 && !strcmp(argv[2], "ab") && bench_region_begin) {
@@ -302,6 +311,29 @@ class TestRuns(Harness):
             totals = re.findall(r"^totals: (\d+)", fh.read(), re.M)
         self.assertEqual(len(totals), 50)
         self.assertAlmostEqual(sum(map(int, totals)) / 50, ir, places=2)
+
+    @unittest.skipUnless(shutil.which("valgrind"), "no valgrind")
+    def test_layouts(self):
+        out = Path(self.tmp.name) / "layouts"
+        args = ["--counter", "callgrind", "--layouts", "2", "--filter",
+                "S.a:S.b", "--command", f"{self.bin} 8", "--base-command",
+                f"{self.bin} 1", "--base-commit", "1" * 40, "--commit",
+                SHA, "--env-label", ENV, "--layout-dir", str(out),
+                "--lib-dir", str(Path(self.tmp.name) / "lib")]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(measure.main(args), 0)
+        ir = {f.stem: self.samples(json.loads(f.read_text()), "ir", "S.a:S.b")
+              for f in out.iterdir()}
+        self.assertEqual(sorted(ir), ["base-1", "base-2", "head-1",
+                                      "head-2"])
+        # Seed 2 runs one more malloc/free pair per op than seed 1.
+        self.assertGreater(ir["base-2"][0], ir["base-1"][0] + 20)
+        self.assertGreater(ir["head-1"][0], ir["base-2"][0])
+        for bad in (("--layouts", "9"), ("--filter", ""),
+                    ("--counter", "time")):
+            i = args.index(bad[0])
+            with self.assertRaises(SystemExit):
+                measure.main(args[:i] + list(bad) + args[i + 2:])
 
     def test_text_size_is_the_sections(self):
         so = self.libs["region"]
