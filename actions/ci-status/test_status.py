@@ -1153,8 +1153,9 @@ class TestPerf(unittest.TestCase):
 class TestPerfInTheComment(unittest.TestCase):
     def completed(self, data, workflow=".github/workflows/ci.yml",
                   head_now=HEAD, show="observes,perf", report=REPORT,
-                  raw=b""):
-        event = {"workflow_run": dict(PERF_RUN, event="pull_request")}
+                  raw=b"", bench="", path=PERF_RUN["path"]):
+        event = {"workflow_run": dict(PERF_RUN, event="pull_request",
+                                      path=path)}
         if raw == b"":
             raw = json.dumps(report).encode()
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
@@ -1165,7 +1166,7 @@ class TestPerfInTheComment(unittest.TestCase):
             json.dump(event, fh)
         self.addCleanup(os.unlink, fh.name)
         env = dict(ENV, GITHUB_EVENT_PATH=fh.name, GITHUB_TOKEN="t",
-                   SHOW=show, RUN_WORKFLOW=workflow)
+                   SHOW=show, RUN_WORKFLOW=workflow, PERF_WORKFLOW=bench)
         with mock.patch.dict(os.environ, env), \
                 mock.patch.object(status, "GitHub", return_value=gh), \
                 mock.patch.object(status.artifact, "fetch",
@@ -1299,6 +1300,23 @@ class TestPerfInTheComment(unittest.TestCase):
         fetch.assert_not_called()
         self.assertIn("no artifacts note", out)
         self.assertEqual(data["builds"][0]["notes"], {})
+
+    def test_a_benchmarks_workflow_of_its_own(self):
+        # Its run, finished before CI's: the Perf note alone.
+        bench = ".github/workflows/benchmarks.yml"
+        data = self.comment(HEAD)
+        with mock.patch.object(status, "observes") as ob, \
+                mock.patch.object(status, "ended") as en:
+            self.completed(data, show="observes,runs,perf", bench=bench,
+                           path=bench)
+        ob.assert_not_called()
+        en.assert_not_called()
+        self.assertEqual(list(data["builds"][0]["notes"]), [status.PERF_KIND])
+        # CI's run, finished later, leaves that note be.
+        note = data["builds"][0]["notes"][status.PERF_KIND]
+        fetch, _ = self.completed(data, show="perf", bench=bench, raw=None)
+        fetch.assert_not_called()
+        self.assertEqual(data["builds"][0]["notes"][status.PERF_KIND], note)
 
     def test_a_push_between_the_check_and_the_write(self):
         # The comment does not have the build, and the head moved on.

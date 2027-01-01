@@ -38,6 +38,13 @@ inputs:
       .github/workflows/ci.yml: the artifacts of observes and perf are read
       only from its runs in this repository. Empty: none are read.
     default: ''
+  perf-workflow:
+    description: >-
+      The path of a workflow of its own that runs the benchmarks, as
+      .github/workflows/benchmarks.yml, whose runs bring the Perf note as
+      soon as they finish, instead of the run-workflow runs. Empty: the
+      run-workflow runs.
+    default: ''
   bot-commands:
     description: >-
       'true' if the repository takes bot commands
@@ -112,4 +119,5 @@ runs:
         # Why: the step lists and downloads the run's artifacts itself,
         # checked (github-lib/artifact.py), with no runner-side gh.
         RUN_WORKFLOW: ${{ inputs.run-workflow }}
+        PERF_WORKFLOW: ${{ inputs.perf-workflow }}
       run: python3 "${GITHUB_ACTION_PATH}/status.py" completed
