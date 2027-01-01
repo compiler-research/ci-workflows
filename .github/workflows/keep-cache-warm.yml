@@ -90,11 +90,11 @@ jobs:
           path: ${{ github.workspace }}/.ccache
           key: ${{ matrix.key }}
 
-      # Surface the restore outcome and self-heal on a miss.
-      # Once a cell's ccache key has aged out of the GHA cache,
-      # restoring it back is impossible -- only a fresh publish-recipe
-      # save writes the entry. Dispatch one with force=true so the next
-      # cron cycle finds the entry alive again.
+      # Surface the restore outcome and self-heal on a miss. A lost
+      # entry is no reason to rebuild a published cell: without force,
+      # publish-recipe skips it ("Skip if asset already published") and
+      # builds only a cell whose prebuilt is missing. The lost entry is
+      # not written again until the cell's key moves.
       - name: Refresh or repopulate
         shell: bash
         env:
@@ -112,11 +112,10 @@ jobs:
             echo "::notice::refreshed $KEY"
             exit 0
           fi
-          echo "::warning::no cache entry for $KEY (matched='$MATCHED'); dispatching publish-recipe force=true"
+          echo "::warning::no cache entry for $KEY (matched='$MATCHED'); dispatching publish-recipe (rebuilds only if the prebuilt is missing)"
           gh workflow run publish-recipe.yml \
             --repo "$REPO" \
             --field recipe="$RECIPE" \
             --field version="$VERSION" \
             --field os="$OS" \
-            --field arch="$ARCH" \
-            --field force=true
+            --field arch="$ARCH"
