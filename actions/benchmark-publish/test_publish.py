@@ -102,6 +102,20 @@ class TestPublish(unittest.TestCase):
             "Add benchmark records", "", f"{DAY}-rebuild.json",
             f"{DAY}.json", "Start"])
 
+    def test_time_and_rss_only_from_a_machine_known_to_be_exclusive(self):
+        timed = record()["results"] + [
+            {"name": "p", "metric": "real_time", "samples": [5.0] * 3},
+            {"name": "p", "metric": "peak_rss", "value": 7.0}]
+        for day, machine, kept in ((7, "exclusive", 3), (8, "shared", 1),
+                                   (9, None, 1)):
+            prov = {"machine": machine} if machine else {}
+            self.publish(record(results=timed, provenance=prov,
+                                date=f"2026-12-2{day}T02:41Z"))
+            got = json.loads(git("--git-dir", self.remote, "show",
+                                 "benchmark-results:records/"
+                                 f"{ENV}/2026-12-2{day}-{SHA}.json"))
+            self.assertEqual(len(got["results"]), kept, machine)
+
     def test_a_night_is_written_once(self):
         # The rebuild that did not build recorded nothing: left out.
         self.assertIn("left out", self.publish(record(), record(results=[])))

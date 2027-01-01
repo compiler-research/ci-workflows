@@ -14,8 +14,10 @@ on workflow_dispatch of the default branch: head.json and base.json,
 regular files, and watch/, whose bench-watch.json action.yml passes as
 --watch, nothing else. Both are checked before anything is
 written: schema 1, the run's commit and environment label, at most
-MAX_BYTES and MAX_RESULTS results. A record of no results (a side that
-did not build) is left out. Each goes to
+MAX_BYTES and MAX_RESULTS results. A record whose machine is not known to
+be exclusive (bench_record.machine()) loses its time and RSS rows, as a
+pull request's comparison does; one of no results (a side that did not
+build) is left out. Each goes to
 records/<env>/<day>-<commit>[-<role>].json, the day of the run's
 earliest record, a path made of checked fields only; one that is there
 already is kept, so a run is written once and publishing it again
@@ -109,6 +111,12 @@ def nightly(a) -> dict:
         if any(BAD_TEXT.search(k + v)
                for k, v in rec.get("provenance", {}).items()):
             raise bench_record.Invalid(f"{p.name}: control characters")
+        if bench_record.machine(rec) != "exclusive" and any(
+                r["metric"] in bench_record.LOADED for r in rec["results"]):
+            warn(f"{p.name}: the machine is not known to be ours: no time "
+                 "or RSS rows")
+            rec = dict(rec, results=[r for r in rec["results"] if r["metric"]
+                                     not in bench_record.LOADED])
         if not rec["results"]:
             warn(f"{p.name}: no results, left out")
             continue

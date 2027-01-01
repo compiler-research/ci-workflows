@@ -27,8 +27,11 @@ DUMPS = str(FIX / "dumps")
 
 
 def fixture(name):
+    """A fixture's record, on a machine of its own."""
     with gzip.open(FIX / name) as fh:
-        return bench_record.check(bench_record.loads(fh.read()))
+        rec = bench_record.loads(fh.read())
+    rec.setdefault("provenance", {})["machine"] = "exclusive"
+    return bench_record.check(rec)
 
 
 BASE, HEAD = fixture("base.json.gz"), fixture("head.json.gz")
@@ -51,9 +54,10 @@ def one(name, metric, samples):
     return {"name": name, "metric": metric, key: samples}
 
 
-def rec(commit, results):
+def rec(commit, results, machine="exclusive"):
     return {"schema": 1, "commit": commit, "date": "2026-12-29T17:21Z",
-            "env": ENV, "results": results}
+            "env": ENV, "provenance": {"machine": machine} if machine else {},
+            "results": results}
 
 
 def pair(results_b, results_h, cfg=CFG, renames=None, **kw):
@@ -648,6 +652,29 @@ class TestTimeAndRss(unittest.TestCase):
         self.assertEqual({x["class"] for x in r["rows"]}, {"info"})
         bench_report.check(r, PR)
 
+    def test_only_from_a_machine_known_to_be_exclusive(self):
+        timed = [one("x", "ir", [9.0]), one("p", "real_time", [5.0] * 3),
+                 {"name": "p", "metric": "peak_rss", "value": 7.0}]
+        for head, base, why in (
+                ("exclusive", "exclusive", None),
+                ("shared", "exclusive", "the machine was shared"),
+                ("exclusive", None, "the machine's state was not recorded"),
+                (None, None, "the machine's state was not recorded")):
+            r = compare.head_to_head(rec(PR, timed, head),
+                                     rec(MAIN, timed, base), CFG, {})
+            bench_report.check(r, PR)
+            self.assertEqual(len(r["rows"]), 3 if why is None else 1)
+            said = "time and RSS not compared: "
+            self.assertEqual(said in note(r), why is not None)
+            if why:
+                self.assertTrue(note(r).startswith(
+                    f"instructions per call: 0 of 1 row slower, 1 "
+                    f"unchanged · {said}{why} — "), note(r))
+        # Nothing timed (no startup-args or hot-args): nothing to say.
+        r = compare.head_to_head(rec(PR, timed[:1], None),
+                                 rec(MAIN, timed[:1], None), CFG, {})
+        self.assertNotIn("machine", r)
+
 
 # Overloads that call each other, and a function that calls itself.
 OVERLOADS = """desc: Ops: 2
@@ -1157,6 +1184,11 @@ class TestReport(unittest.TestCase):
                dict(r, rows=[text], unmeasured=["nope"]),
                dict(r, rows=[text], unmeasured=["ir", "ir"]),
                dict(r, rows=[text], unmeasured=[["ir"]]),
+               dict(r, rows=[text], machine="ours"),
+               dict(r, rows=[text], machine=["shared"]),
+               dict(r, machine="shared"),
+               dict({k: v for k, v in r.items() if k != "watched"},
+                    rows=[], skipped="no-base", machine="shared"),
                dict(r, threshold={}),
                dict(r, threshold=dict(r["threshold"], peak_rss=-1)),
                dict(r, rows=[dict(r["rows"][0], spread=[[1, 1], [1, 1]])]),

@@ -244,8 +244,11 @@ jobs:
 
       # What the records were measured with (docs/benchmarks.md, run
       # records): in the nightly history, a change of llvm-recipe or cxx
-      # starts a segment. A nightly's second build is its rebuild.
-      - name: Describe the toolchain
+      # starts a segment. A nightly's second build is its rebuild. The
+      # machine is the Dell's job gate's (docs/benchmarks.md, Nightly):
+      # GATE_EXCLUSIVE=1 when the job has it to itself, 0 when it runs
+      # next to other jobs; anything else records none.
+      - name: Describe the toolchain and the machine
         id: provenance
         env:
           RECIPE: ${{ steps.llvm.outputs.key }}
@@ -261,24 +264,20 @@ jobs:
           with open("/proc/cpuinfo") as fh:
               cpu = next((l.split(":", 1)[1].strip() for l in fh
                           if l.startswith("model name")), "")
+          try:
+              with open("/tmp/job-gate.state") as fh:
+                  gate = fh.read().strip()
+          except FileNotFoundError:
+              gate = ""
+          machine = {"GATE_EXCLUSIVE=1": "exclusive",
+                     "GATE_EXCLUSIVE=0": "shared"}.get(gate, "")
           head = {k: v[:120] for k, v in (("llvm-recipe", os.environ["RECIPE"]),
-                                          ("cxx", cxx), ("cpu", cpu)) if v}
+                                          ("cxx", cxx), ("cpu", cpu),
+                                          ("machine", machine)) if v}
           base = dict(head, role="rebuild") if os.environ["MODE"] == "nightly" else head
           print("head=" + json.dumps(head))
           print("base=" + json.dumps(base))
           PY
-
-      # The Dell's job gate (docs/benchmarks.md, Nightly) writes
-      # GATE_EXCLUSIVE=1 when the job has the machine to itself. Without
-      # it, a nightly keeps the counts and drops the times.
-      - name: Read the gate state
-        id: gate
-        if: inputs.mode == 'nightly'
-        run: |
-          if ! grep -qx 'GATE_EXCLUSIVE=1' /tmp/job-gate.state 2>/dev/null; then
-            echo "::warning title=benchmarks::the machine is not known to be ours: no time or RSS rows"
-            echo "shared=true" >> "$GITHUB_OUTPUT"
-          fi
 
       # ccache shares the objects of the two sides of this job only (a
       # nightly's rebuild uses none); CMake reads the launchers from the
@@ -388,7 +387,7 @@ jobs:
           text-of: ${{ inputs.text-of && format('head/{0}', inputs.text-of) || '' }}
           base-text-of: ${{ inputs.text-of && steps.build.outputs.base && format('{0}/{1}', steps.build.outputs.base, inputs.text-of) || '' }}
       - name: Time the start-up
-        if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != '' && steps.gate.outputs.shared != 'true'
+        if: steps.build.outputs.skipped != 'check-mode' && inputs.startup-args != ''
         uses: ./.ci-workflows/actions/benchmark-measure
         with:
           counter: time
@@ -411,7 +410,7 @@ jobs:
           env-label: ${{ env.BENCH_ENV_LABEL }}
       # A nightly times every case, which the hot cases are among.
       - name: Time every case
-        if: inputs.mode == 'nightly' && steps.build.outputs.skipped != 'check-mode' && steps.gate.outputs.shared != 'true'
+        if: inputs.mode == 'nightly' && steps.build.outputs.skipped != 'check-mode'
         uses: ./.ci-workflows/actions/benchmark-measure
         with:
           counter: time

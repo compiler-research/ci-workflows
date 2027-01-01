@@ -13,7 +13,8 @@ import math
 import re
 import urllib.parse
 
-from bench_record import ENV, METRICS, NAME, SHA, Invalid, finite, loads
+from bench_record import (ENV, LOADED, METRICS, NAME, SHA, Invalid, finite,
+                          loads)
 
 VERSION = 1
 MODES = ("head-to-head",)
@@ -35,6 +36,11 @@ KEYS = {"version", "head_sha", "mode", "env", "base_sha", "threshold",
 SKIPPED = {"check-mode": "the check mode differs between base and head",
            "no-base": "the base has no benchmarks",
            "base-failed": "the base did not build, or recorded nothing"}
+# Added within VERSION 1: the report's "machine", why it has no time or
+# RSS rows though a side measured some: a side's machine was "shared", or
+# its state was "not recorded" (bench_record.machine()).
+MACHINE = {"shared": "the machine was shared",
+           "not recorded": "the machine's state was not recorded"}
 # Added within VERSION 1: the report's "unmeasured", the metrics the head
 # recorded and the base did not (its step failed on the base only): no
 # rows of them, and the note says that they were not measured.
@@ -57,7 +63,7 @@ MAX_WATCHED = 400
 ROW = {"name", "metric", "base", "head", "class"}
 # Never red, never failing: shown as mean ± sd, ⚠ beyond their threshold
 # (the report's "threshold", in %).
-WATCH = ("real_time", "peak_rss")
+WATCH = LOADED
 # A row may also say that the CI users accepted it ("accepted": true,
 # /ci perf accept), why it moved ("why": its change in instructions per
 # call by origin, from benchmark-measure's kept callgrind dumps, with at
@@ -137,7 +143,8 @@ def checked_layouts(r) -> bool:
 def check(data, head_sha: str) -> dict:
     """\\p data if it is a report of \\p head_sha, else raises Invalid."""
     if not (isinstance(data, dict) and KEYS <= set(data) <= KEYS
-            | {"watched", "categories", "skipped", "unmeasured"}):
+            | {"watched", "categories", "skipped", "unmeasured",
+               "machine"}):
         raise Invalid("not a report")
     if type(data["version"]) is not int or data["version"] != VERSION:
         raise Invalid(f"version {data['version']!r}")
@@ -153,7 +160,8 @@ def check(data, head_sha: str) -> dict:
     if "skipped" in data and not (isinstance(data["skipped"], str)
                                   and data["skipped"] in SKIPPED
                                   and data["rows"] == []
-                                  and "watched" not in data):
+                                  and "watched" not in data
+                                  and "machine" not in data):
         raise Invalid("skipped is unknown, or has rows")
     cats = data.get("categories", [])
     if not (isinstance(cats, list) and len(cats) <= MAX_CATEGORIES and all(
@@ -214,6 +222,11 @@ def check(data, head_sha: str) -> dict:
             and len(set(lost)) == len(lost)
             and not any(r["metric"] in lost for r in rows)):
         raise Invalid("unmeasured is not a list of metrics without rows")
+    if "machine" in data and not (isinstance(data["machine"], str)
+                                  and data["machine"] in MACHINE
+                                  and not any(r["metric"] in WATCH
+                                              for r in rows)):
+        raise Invalid("machine is unknown, or has time or RSS rows")
     return data
 
 
@@ -609,6 +622,10 @@ def note(report: dict, url: str, code, commands: bool = False,
         text, said = memory(report, procs, code)
         parts.append(text)
         key.append("rss " + ",".join(said))
+    if "machine" in report:
+        parts.append("time and RSS not compared: "
+                     + MACHINE[report["machine"]])
+        key.append("machine " + report["machine"])
     named = {p["name"] for p in procs}
     looks = [r for r in rows if r["class"] == "look"
              and r["metric"] == "real_time" and r["name"] not in named]
