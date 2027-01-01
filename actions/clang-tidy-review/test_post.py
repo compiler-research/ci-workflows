@@ -585,6 +585,7 @@ class TestMain(unittest.TestCase):
         self.reviews, self.posts, self.refuse = [], [], False
         self.comments, self.patches = [], []
         self.refuse_patch = None
+        self.threads, self.resolved, self.refuse_resolve = [], [], False
         env = {"RUN_EVENT": "pull_request", "HEAD_REPO": "fork/r",
                "HEAD_BRANCH": "feature", "HEAD_SHA": SHA,
                "GITHUB_REPOSITORY": "o/r", "GITHUB_TOKEN": "t"}
@@ -598,7 +599,18 @@ class TestMain(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, **kw):
+        if path == "/graphql":
+            if "resolveReviewThread" not in body["query"]:
+                page = {"pageInfo": {"hasNextPage": False}, "nodes":
+                        self.threads}
+                return {"data": {"repository": {"pullRequest": {
+                    "reviewThreads": page}}}}
+            if self.refuse_resolve:
+                return {"errors": [{"message": "Resource not accessible"}]}
+            self.resolved.append(body["variables"]["id"])
+            return {"data": {"resolveReviewThread": {"thread": {
+                "id": body["variables"]["id"]}}}}
         if method == "PATCH":
             self.patches.append((path, body))
             if isinstance(self.refuse_patch, Exception):
@@ -693,6 +705,97 @@ class TestMain(unittest.TestCase):
         self.main(review(f))
         self.assertEqual(self.patches, [])
         self.assertEqual(len(self.posts[0]["comments"]), 1)
+
+    def thread(self, c, resolved=False):
+        """Comment c as the bot posted it, in a thread of its own."""
+        self.threads.append({"id": f"T{c['id']}", "isResolved": resolved,
+                             "comments": {"nodes": [{"databaseId": c["id"]}]}})
+        return posted(c)
+
+    def test_a_comment_no_longer_reported_is_resolved(self):
+        # Those of 5185581 that 348063b did not report, on CppInterOp 1317.
+        [gone, kept] = post.plan(review(finding(1), apart(2)), FILES, [],
+                                 10)[0]
+        self.comments = [self.thread(dict(gone, id=11)),
+                         self.thread(dict(kept, id=12)),
+                         self.thread(dict(OLD, id=13))]
+        self.main(review(apart(2)))
+        self.assertEqual(self.resolved, ["T11", "T13"])
+        [(path, body), (old, _)] = self.patches
+        self.assertEqual((path, old), ("pulls/comments/11",
+                                       "pulls/comments/13"))
+        self.assertEqual(body["body"], f"~~{gone['body']}~~ (not reported "
+                         "at `aaaaaaa`)")
+        # A re-run does nothing again, even were the threads unresolved:
+        # a struck comment is no longer in this action's form.
+        for (_, new), c in zip(self.patches, self.comments[::2]):
+            c["body"] = new["body"]
+        self.resolved, self.patches = [], []
+        self.main(review(apart(2)))
+        self.assertEqual((self.resolved, self.patches), ([], []))
+        # The finding back: a comment of its own, not the struck one.
+        self.main(review(finding(1), apart(2)))
+        self.assertEqual([c["line"] for c in self.posts[-1]["comments"]], [1])
+
+    def test_a_check_still_reported_keeps_its_comment(self):
+        # Elsewhere in the file, or outside the changed lines.
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [self.thread(dict(c, id=11))]
+        for r in (review(finding(9)), review(finding(1, in_diff=False))):
+            self.main(r)
+        self.assertEqual(self.resolved, [])
+
+    def test_only_the_bots_own_comments_no_one_replied_to(self):
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [
+            dict(self.thread(dict(c, id=11)), user={"login": "someone"}),
+            self.thread(dict(c, id=12)),
+            posted({"id": 13, "in_reply_to_id": 12, "body": "why?"},
+                   login="someone"),
+            self.thread(dict(c, id=14, body="Another workflow's note")),
+            self.thread(dict(c, id=15), resolved=True)]
+        self.main(review())
+        self.assertEqual((self.resolved, self.patches), ([], []))
+
+    def test_nothing_is_resolved_when_a_finding_was_skipped(self):
+        # Its comment would look no longer reported.
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [self.thread(dict(c, id=11))]
+        note = {"path": "a/../b", "line": 1, "message": "m"}
+        code, out = self.main(review(dict(finding(1), notes=[note])))
+        self.assertEqual((code, self.resolved, self.patches), (0, [], []))
+        self.assertIn("not resolving", out)
+
+    def test_a_file_with_no_checks_keeps_its_comments(self):
+        # Its checks were turned off, not its findings fixed.
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [self.thread(dict(c, id=11))]
+        self.main(review(unchecked=["lib/a.cpp"]))
+        self.assertEqual((self.resolved, self.patches), ([], []))
+
+    def test_resolutions_are_capped_at_max_comments(self):
+        found = [apart(i) for i in range(1, 4)]
+        self.comments = [self.thread(dict(c, id=10 + i)) for i, c in
+                         enumerate(post.plan(review(*found), FILES, [],
+                                             10)[0])]
+        self.threads[0]["isResolved"] = True
+        self.main(review(), "--max-comments", "1")
+        self.assertEqual(self.resolved, ["T11"])
+
+    def test_a_refused_resolution_is_a_warning(self):
+        [c], _, _ = post.plan(review(finding(1)), FILES, [], 10)
+        self.comments = [self.thread(dict(c, id=11))]
+        self.refuse_resolve = True
+        code, out = self.main(review())
+        self.assertEqual((code, self.patches), (0, []))
+        self.assertIn("could not resolve", out)
+        self.assertIn("Resource not accessible", out)
+        # Resolved, but not struck out: still resolved, and said.
+        self.refuse_resolve = False
+        self.refuse_patch = urllib.error.URLError("down")
+        code, out = self.main(review())
+        self.assertEqual((code, self.resolved), (0, ["T11"]))
+        self.assertIn("could not update comment 11", out)
 
     def test_posts_under_stop_commands(self):
         code, out = self.main(review(finding(1)))
