@@ -37,6 +37,12 @@ on:
           only runs whose artifacts observes and perf read.
         type: string
         default: ''
+      perf-workflow:
+        description: >-
+          A benchmarks workflow's path, whose runs bring the Perf note as
+          soon as they finish; empty: run-workflow's runs.
+        type: string
+        default: ''
       bot-commands:
         description: >-
           Whether the repository takes bot commands, whose documentation
@@ -87,4 +93,5 @@ jobs:
           history: ${{ inputs.history }}
           runner-repos: ${{ inputs.runner-repos }}
           run-workflow: ${{ inputs.run-workflow }}
+          perf-workflow: ${{ inputs.perf-workflow }}
           bot-commands: ${{ inputs.bot-commands }}

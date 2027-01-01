@@ -36,7 +36,8 @@ when they change. Folded below, every push with the notes it brought:
   verdict job uploads nothing keeps the earlier attempt's note.
 - **Perf** (with `perf` in `show`, and `completed` among the caller's
   `workflow_run` types): the counts of [benchmark-compare](benchmarks.md)'s
-  `benchmark-report` artifact once the CI run has finished, as "🔴 1 · 🟢
+  `benchmark-report` artifact once the CI run has finished, or with
+  `perf-workflow` once the benchmarks workflow's run has, as "🔴 1 · 🟢
   328 · ⚪ 40 · 2 n/c — instructions per call, head-to-head vs `0a8ed84`
   on `z840-x86_64-u2404-r1`; worst ` DetectResourceDir ` +25.2% ·
   allocations per call … · .text size ⚪ +912 B · [run] · [?]": at most 3
@@ -54,7 +55,11 @@ when they change. Folded below, every push with the notes it brought:
   advisory; the compare job's own check is the gate. Folded under it, at
   most 8 lines of where the red rows moved, rendered here from the
   report's checked numbers, with names as code spans; only under the
-  latest Perf note, never in the history.
+  latest Perf note, never in the history. Only a finished run, not a
+  finished job, starts a workflow: to have the note when the benchmarks
+  finish rather than after the CI run's slowest job, run them in a
+  workflow of their own, name it in `perf-workflow` and in `workflows:`,
+  and skip its requested runs in the job's `if`.
 - **clang-tidy**: the counts of `actions/clang-tidy-review/post` with
   `status: true`: findings on changed lines first, the others only when
   there are any, or ✅ and no findings.
@@ -280,6 +285,7 @@ jobs:
 | --- | --- | --- |
 | `show` | `changes,linked,macos,codecov` | also `infra`, `waiting`, `observes`, `runs`, `perf` |
 | `run-workflow` | empty | the followed workflow's path; `observes` and `perf` read artifacts only from its runs, and nothing without it |
+| `perf-workflow` | empty | a benchmarks workflow's path: `perf` reads only its runs, as each finishes, and not `run-workflow`'s |
 | `linked-repo` | empty | `owner/name` of the linked repository |
 | `history` | `details` | `details`: every build, folded; `none`: the top alone |
 | `runner-repos` | empty | up to 5 `owner/name`, names distinct |

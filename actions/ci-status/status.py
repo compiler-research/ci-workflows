@@ -18,16 +18,17 @@ code spans and into git as plain arguments.
   status.py completed
                     whether the tests observe the change, from the summary
                     record the finished run uploaded; its benchmarks' Perf
-                    note, from its benchmark-report; whether it was
-                    cancelled, or which jobs no runner took
+                    note, from its benchmark-report, or from that of a run
+                    of PERF_WORKFLOW; whether it was cancelled, or which
+                    jobs no runner took
 
 A note that cannot be had is left out with a warning: the status comment
 is never why a pull request's checks fail.
 
 Reads GITHUB_EVENT_PATH, GITHUB_REPOSITORY, GITHUB_TOKEN, GITHUB_SERVER_URL,
-GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS, HISTORY, BOT_COMMANDS
-and RUN_WORKFLOW; writes the range-diff to GITHUB_STEP_SUMMARY. See
-docs/ci-status.md.
+GITHUB_RUN_ID, and SHOW, LINKED_REPO, RUNNER_REPOS, HISTORY, BOT_COMMANDS,
+RUN_WORKFLOW and PERF_WORKFLOW; writes the range-diff to
+GITHUB_STEP_SUMMARY. See docs/ci-status.md.
 """
 
 import json
@@ -608,6 +609,15 @@ def main(argv=None) -> int:
             len({r.split("/")[-1] for r in repos}) < len(repos):
         raise SystemExit(f"error: runner-repos {', '.join(repos)}: not at "
                          f"most {MAX_REPOS} owner/name of different names")
+    # Why: a benchmarks workflow of its own finishes long before the CI
+    # run, whose slowest job it would otherwise wait for: its runs bring
+    # the Perf note alone, and the followed workflow's runs none.
+    bench = env.get("PERF_WORKFLOW", "")
+    if bench and bench != env.get("RUN_WORKFLOW"):
+        if (event.get("workflow_run") or {}).get("path") == bench:
+            show &= {"perf"}
+        else:
+            show.discard("perf")
     if step != "push" and step not in show and not (
             step == "completed" and show & {"observes", "runs", "perf"}):
         return 0
@@ -735,9 +745,11 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
     elif step == "completed":
         # Why: workflow_run matches its workflows by name, which a fork's
         # workflow can take: artifacts only of the expected file's runs.
+        bench = env.get("PERF_WORKFLOW", "")
         expected = bool(show & {"observes", "perf"}) and best_effort(
             "artifacts", artifact.check_run, run, env["GITHUB_REPOSITORY"],
-            env.get("RUN_WORKFLOW", ""))
+            bench if bench and run.get("path") == bench
+            else env.get("RUN_WORKFLOW", ""))
         note = best_effort("observes", observes, gh, env, run) \
             if expected and "observes" in show else {}
     infra = None
