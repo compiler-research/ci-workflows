@@ -380,21 +380,63 @@ class TestObserves(unittest.TestCase):
             with self.assertRaises(ValueError, msg=bad):
                 self.note(bad)
 
-    def observes(self, record=BLIND):
-        raw = None if record is None else json.dumps(record).encode()
+    def observes(self, record=BLIND, verdict_job="success", raw=None,
+                 name=status.OBSERVES_KIND, **run):
+        """observes() on run 5, of NEW, whose verdict job, \\p name,
+        ended as \\p verdict_job ("": it has none; None: still runs)."""
+        raw = raw or (None if record is None else json.dumps(record).encode())
+        run = {"id": 5, "head_sha": NEW, "run_attempt": 2, **run}
+        job_list = [{"name": "build", "conclusion": "failure"}]
+        if verdict_job != "":
+            job_list.append({"name": name, "conclusion": verdict_job})
+        gh = FakeGitHub({"actions/runs/5/attempts/2/jobs":
+                         {"jobs": job_list}})
         with mock.patch.object(status.artifact, "fetch",
-                               return_value=raw) as fetch:
-            got = status.observes("gh", ENV, {"id": 5})
-        fetch.assert_called_once_with("gh", {"id": 5}, status.OBSERVES,
-                                      status.SUMMARY)
+                               return_value=raw) as fetch, \
+                contextlib.redirect_stdout(io.StringIO()):
+            got = status.observes(gh, ENV, run)
+        self.fetched = fetch.call_args_list
         return got
 
     def test_the_runs_summary(self):
         self.assertEqual(self.observes()["notes"][status.OBSERVES_KIND][1],
                          self.note(BLIND)[1])
+        self.assertEqual(self.fetched, [mock.call(
+            mock.ANY, mock.ANY, status.OBSERVES, status.SUMMARY)])
 
-    def test_no_summary_no_note(self):
+    def test_nothing_to_decide_no_note(self):
+        # A verdict job that succeeds without a record found no touched
+        # tests, or the skip label; a run without one expects no verdict.
         self.assertEqual(self.observes(record=None), {})
+        self.assertEqual(self.observes(record=None, verdict_job=""), {})
+        # Nor while a re-run's verdict job still runs.
+        self.assertEqual(self.observes(record=None, verdict_job=None), {})
+
+    def test_no_verdict_is_said(self):
+        # Skipped, timed out, cancelled, or failed as no row reported: the
+        # head's line is never the previous push's verdict unsaid.
+        for job in ("failure", "timed_out", "cancelled", "skipped"):
+            self.assertEqual(self.observes(record=None, verdict_job=job),
+                             {"notes": {status.OBSERVES_KIND: (
+                                 "no verdict", f"no verdict for "
+                                 f"`{NEW[:7]}` · [run]({RUN_URL})")}},
+                             job)
+        # The job as a reusable workflow's, under its caller's name.
+        self.assertIn(status.OBSERVES_KIND, self.observes(
+            record=None, verdict_job="failure",
+            name=f"checks / {status.OBSERVES_KIND}")["notes"])
+
+    def test_no_valid_verdict_is_said(self):
+        for raw in (b"{", json.dumps({"verdict": "skipped"}).encode()):
+            self.assertEqual(self.observes(raw=raw), {"notes": {
+                status.OBSERVES_KIND: (
+                    "no valid verdict", f"no valid verdict for "
+                    f"`{NEW[:7]}` · [run]({RUN_URL})")}}, raw)
+
+    def test_a_run_held_for_approval_says_nothing_yet(self):
+        self.assertEqual(self.observes(record=None, verdict_job="skipped",
+                                       conclusion="action_required"), {})
+        self.assertEqual(self.fetched, [])
 
 
 def finished(conclusion="cancelled", attempt=2):
@@ -404,7 +446,8 @@ def finished(conclusion="cancelled", attempt=2):
 
 class TestEnded(unittest.TestCase):
     def ended(self, run, head=NEW, job_list=()):
-        gh = FakeGitHub({"actions/runs/5/jobs": {"jobs": list(job_list)}})
+        gh = FakeGitHub({f"actions/runs/5/attempts/{run['run_attempt']}/jobs":
+                         {"jobs": list(job_list)}})
         self.paths = gh.paths
         return status.ended(gh, run, dict(pr(), head={"sha": head}))
 
@@ -869,7 +912,7 @@ class TestMain(unittest.TestCase):
     def test_the_completed_step_notes_the_finished_run(self):
         data = self.comment(NEW)
         ob, en, po = self.completed(data, "observes,runs")
-        ob.assert_called_once_with(mock.ANY, mock.ANY, mock.ANY)
+        ob.assert_called_once_with(mock.ANY, mock.ANY, mock.ANY, mock.ANY)
         b = data["builds"][0]
         self.assertEqual(b["notes"][status.OBSERVES_KIND]["text"], "✅")
         self.assertEqual([e["text"] for e in b["events"]], ["ended"])
@@ -906,8 +949,10 @@ class TestMain(unittest.TestCase):
         data = self.comment(NEW, OLD)    # OLD is the head now
         moved = dict(pr(), head={"sha": OLD, "ref": "feature"},
                      labels=[{"name": "full-baseline"}])
-        self.completed(data, "observes,runs", prs=[moved],
-                       conclusion="cancelled")
+        ob, *_ = self.completed(data, "observes,runs", prs=[moved],
+                                conclusion="cancelled")
+        # Its summary and jobs are not even looked up.
+        ob.assert_not_called()
         head, old = data["builds"]
         self.assertEqual((head["sha"], old["sha"]), (OLD, NEW))
         # Not the head's note, nor its labels' history; only its own.
@@ -1153,14 +1198,19 @@ class TestPerf(unittest.TestCase):
 class TestPerfInTheComment(unittest.TestCase):
     def completed(self, data, workflow=".github/workflows/ci.yml",
                   head_now=HEAD, show="observes,perf", report=REPORT,
-                  raw=b"", bench="", path=PERF_RUN["path"]):
+                  raw=b"", bench="", path=PERF_RUN["path"],
+                  verdict_job="success", prs=None):
         event = {"workflow_run": dict(PERF_RUN, event="pull_request",
                                       path=path)}
         if raw == b"":
             raw = json.dumps(report).encode()
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
                          {"status": "ahead"},
-                         "pulls/7": {"head": {"sha": head_now}}})
+                         "pulls/7": {"head": {"sha": head_now}},
+                         "actions/runs/5/attempts/1/jobs": {"jobs": [
+                             {"name": status.OBSERVES_KIND,
+                              "conclusion": verdict_job}]}})
+        self.gh = gh
         with tempfile.NamedTemporaryFile("w", suffix=".json",
                                          delete=False) as fh:
             json.dump(event, fh)
@@ -1172,7 +1222,7 @@ class TestPerfInTheComment(unittest.TestCase):
                 mock.patch.object(status.artifact, "fetch",
                                   return_value=raw) as fetch, \
                 mock.patch.object(status, "pulls_of",
-                                  return_value=[perf_pr()]), \
+                                  return_value=prs or [perf_pr()]), \
                 mock.patch.object(status.status_comment, "update",
                                   lambda gh, n, change, *a:
                                   change(data)), \
@@ -1293,6 +1343,29 @@ class TestPerfInTheComment(unittest.TestCase):
         data = self.comment(HEAD)
         self.completed(data, raw=None, show="observes")
         self.assertNotIn(status.PERF_KIND, data["builds"][0]["notes"])
+
+    def test_a_run_without_a_verdict(self):
+        data = self.comment(HEAD)
+        self.completed(data, raw=None, verdict_job="timed_out",
+                       show="observes,runs")
+        # The jobs are listed once, for this note and for the Runs events.
+        self.assertEqual(sum("/jobs" in p for p in self.gh.paths), 1)
+        body = status.status_comment.render(data)
+        self.assertIn(f"- **{status.OBSERVES_KIND}:** no verdict for "
+                      f"`{HEAD[:7]}` · [run](", body)
+        # None expected: a repository that does not show the verdict, a
+        # build a newer push followed, or a verdict job that succeeded
+        # without a record, as it does for a label that skips it.
+        labelled = dict(perf_pr(), labels=[
+            {"name": status.status_comment.SKIP}])
+        for kw in ({"verdict_job": "timed_out", "show": "perf"},
+                   {"verdict_job": "timed_out", "prs": [
+                       perf_pr(sha=OLD)]},
+                   {"prs": [labelled]}):
+            data = self.comment(HEAD)
+            self.completed(data, raw=None, **kw)
+            self.assertNotIn(status.OBSERVES_KIND,
+                             data["builds"][0]["notes"], kw)
 
     def test_another_workflows_run_is_not_read(self):
         data = self.comment(HEAD)

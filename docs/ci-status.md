@@ -31,9 +31,14 @@ when they change. Folded below, every push with the notes it brought:
   "❌ 2 blind: `S.A` (only comments or layout changed), `S.B`; move a
   comment-only edit out of the change, or label `no-baseline-check`"
   (the default `skip-label`), with a link to the run; at most 5 names.
-  No artifact means no note: no verdict job, no touched tests, the skip
-  label, or a verdict that failed as no row reported. A re-run whose
-  verdict job uploads nothing keeps the earlier attempt's note.
+  No artifact means no note when the run's attempt has no job named
+  "Tests observe the change" (or "<caller> / Tests observe the change")
+  or that job succeeded (no touched tests, or the skip label) or still
+  runs; when it ended otherwise (skipped, timed out, or failed as no
+  row reported) the note says "no verdict for `abc1234`", and for a
+  record that does not read "no valid verdict for `abc1234`", linking
+  the run, as the Perf line does. A re-run whose verdict job uploads
+  nothing keeps the earlier attempt's note.
 - **Perf** (with `perf` in `show`, and `completed` among the caller's
   `workflow_run` types): the counts of [benchmark-compare](benchmarks.md)'s
   `benchmark-report` artifact once the CI run has finished, or with
