@@ -23,9 +23,11 @@ enforced here:
   printed under stop-commands. Every body is built to stay under GitHub's
   limit.
 - Comments and reviews are deduplicated only against this token's bot's,
-  and only the bot's comments are edited. github-actions[bot] is every
-  workflow's that posts with github.token, so a comment is taken for this
-  action's only by a first line exactly as it writes one.
+  and only the bot's comments are edited, or resolved once the review no
+  longer reports them, and then only those no one has replied to.
+  github-actions[bot] is every workflow's that posts with github.token,
+  so a comment is taken for this action's only by a first line exactly as
+  it writes one.
 
 A fork can still put any finding it likes on its own pull request.
 
@@ -244,6 +246,14 @@ def first_line(c: dict) -> str:
     return (c.get("body") or "").split("\n", 1)[0]
 
 
+def names(line: str, name: str) -> bool:
+    """Whether a comment's first line is of check \\p name, in this form or
+    the one post.py wrote before it ("**clang-tidy** warning `[check]`:
+    ...", where only what follows the level is post.py's own)."""
+    return bool(line.endswith(" " + check(name)) or re.match(
+        r"\*\*clang-tidy\*\* [a-z]+ `\[" + re.escape(name) + r"\]`: ", line))
+
+
 def placed(old: dict, c: dict, head: str) -> bool:
     """Whether the bot's comment old is c's, to edit: in this form, with
     c's first line, on c's lines, as a suggestion is placed by them."""
@@ -278,11 +288,8 @@ def plan(review: dict, files: set, existing: list[dict], max_comments: int):
             outside.append(f)
     for f, *repeats in groups.values():
         c = comment(f, repeats)
-        old = re.compile(r"\*\*clang-tidy\*\* [a-z]+ `\["
-                         + re.escape(f["check"]) + r"\]`: ")
-        posted = [m for m in mine if m.get("path") == c["path"] and (
-            first_line(m).endswith(" " + check(f["check"]))
-            or old.match(first_line(m)))]
+        posted = [m for m in mine if m.get("path") == c["path"]
+                  and names(first_line(m), f["check"])]
         if not posted:
             new.append(c)
             continue
@@ -313,6 +320,96 @@ def plan(review: dict, files: set, existing: list[dict], max_comments: int):
         "total": sum(map(len, groups.values())), "comments": len(groups),
         "duplicate": len(groups) - len(new), "folded": folded, "edits": edits,
         "dropped": max(len(new) - max_comments, 0)}
+
+
+# A first line as this action writes one, in either form.
+OURS = re.compile(r"(?:warning|error|note|remark): .* \[.*\]"
+                  r"|\*\*clang-tidy\*\* [a-z]+ `\[[^`]*\]`: .*")
+
+
+def stale(review: dict, existing: list[dict]) -> list[dict]:
+    """The bot's own comments that \\p review no longer reports: no
+    finding on its path, in the diff or not, has its check. Only one in
+    this action's form, and none anyone has replied to: a reply is a
+    conversation for people to close. None on a file the review checked
+    nothing in: its checks were turned off there, not its findings
+    fixed."""
+    checks = {}
+    for f in review["findings"]:
+        checks.setdefault(f["path"], set()).add(f["check"])
+    replied = {c.get("in_reply_to_id") for c in existing}
+    unchecked = set(review["unchecked"])
+    return [c for c in existing
+            if (c.get("user") or {}).get("login") == BOT
+            and type(c.get("id")) is int and c["id"] not in replied
+            and c.get("path") not in unchecked
+            and OURS.fullmatch(first_line(c))
+            and not any(names(first_line(c), n)
+                        for n in checks.get(c.get("path"), ()))]
+
+
+THREADS = """query($owner: String!, $name: String!, $pr: Int!,
+                   $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $pr) {
+      reviewThreads(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id isResolved comments(first: 1) { nodes { databaseId } } }
+      }
+    }
+  }
+}"""
+RESOLVE = """mutation($id: ID!) {
+  resolveReviewThread(input: {threadId: $id}) { thread { id } }
+}"""
+
+
+def graphql(gh, query: str, **variables) -> dict:
+    """GitHub's answer to \\p query, or ValueError with its errors."""
+    got = gh.call("POST", "/graphql",
+                  {"query": query, "variables": variables}, safe=True)
+    if not isinstance(got, dict) or got.get("errors") or \
+            not isinstance(got.get("data"), dict):
+        raise ValueError(f"GraphQL answered {str(got)[:500]}")
+    return got["data"]
+
+
+def retire(gh, pr: int, gone: list[dict], sha: str, most: int) -> int:
+    """Resolves the threads of at most \\p most of the bot's comments
+    \\p gone not yet resolved, and strikes out each one's first line,
+    saying since which commit: a finding that comes back then gets a
+    comment of its own, as the first line no longer names its check. How
+    many it resolved."""
+    owner, name = gh.repo.split("/", 1)
+    threads, after = {}, None
+    while True:
+        page = graphql(gh, THREADS, owner=owner, name=name, pr=pr,
+                       after=after)["repository"]["pullRequest"][
+                           "reviewThreads"]
+        for t in page["nodes"]:
+            for c in t["comments"]["nodes"][:1]:
+                threads[c["databaseId"]] = t
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    done = 0
+    for c in gone:
+        t = threads.get(c["id"])
+        if not t or t["isResolved"]:
+            continue
+        if done == most:
+            break
+        graphql(gh, RESOLVE, id=t["id"])
+        done += 1
+        head, nl, rest = c["body"].partition("\n")
+        body = f"~~{head}~~ (not reported at `{sha[:7]}`){nl}{rest}"
+        try:
+            gh.call("PATCH", f"pulls/comments/{c['id']}", {"body": body})
+        except OSError as e:  # resolved all the same
+            why = getattr(e, "code", type(e).__name__)
+            print("::warning title=clang-tidy-review::could not update "
+                  f"comment {c['id']} ({why})")
+    return done
 
 
 def listed(text: str, items: list[str]) -> str:
@@ -521,9 +618,8 @@ def main(argv=None) -> int:
         return 0
 
     files = {f["filename"] for f in gh.all(f"pulls/{pr}/files")}
-    comments, outside, counts = plan(review, files,
-                                     gh.all(f"pulls/{pr}/comments"),
-                                     a.max_comments)
+    existing = gh.all(f"pulls/{pr}/comments")
+    comments, outside, counts = plan(review, files, existing, a.max_comments)
     link = run_link(env)
     text = summary(review, outside, counts, len(comments), len(skipped),
                    link)
@@ -574,6 +670,23 @@ def main(argv=None) -> int:
             # the status note is still worth making.
             print("::warning title=clang-tidy-review::could not update "
                   f"comment {cid} ({getattr(e, 'code', type(e).__name__)})")
+    # The bot's comments the review no longer reports would otherwise look
+    # current, GitHub moving them onto lines that are still there. Not when
+    # validate() dropped a finding: its comment would look no longer
+    # reported.
+    if skipped:
+        print("::notice title=clang-tidy-review::not resolving the bot's "
+              "comments: the review reports on paths not shown here")
+    elif gone := stale(review, existing):
+        try:
+            # Writes, under the same secondary rate limit as the review's.
+            n = retire(gh, pr, gone, run[2], a.max_comments)
+            print(f"::notice title=clang-tidy-review::resolved {n} of the "
+                  "bot's comments this review no longer reports")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print("::warning title=clang-tidy-review::could not resolve the "
+                  f"bot's comments this review no longer reports "
+                  f"({escape(str(e))[:500]})")
     token = secrets.token_hex(16)
     print(f"::stop-commands::{token}\n{text}\n::{token}::")
     if env.get("GITHUB_STEP_SUMMARY"):

@@ -32,6 +32,11 @@ with inline comments.
    of the line: as a suggestion when it rewrites only changed lines near the
    finding, else as a diff to read. Comments it posted before are not
    repeated; one whose fix, notes or repeats changed is edited in place.
+   One whose check the review no longer reports in its file, and that no
+   one has replied to, has its thread resolved and its first line struck
+   out, with the same `pull-requests: write`; a finding that comes back
+   gets a comment of its own. Not on a file with no checks enabled, and
+   none when `post` left out a finding whose paths it will not show.
    Findings outside the changed lines, the lines of repeats folded into a
    comment posted before and files with no checks enabled are listed in the
    review's summary, which links the review run, whose summary lists every
