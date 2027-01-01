@@ -17,7 +17,8 @@
       "type": "object", "maxProperties": 8,
       "propertyNames": {"pattern": "^[\\x21-\\x7e][\\x20-\\x7e]{0,199}$"},
       "additionalProperties": {"type": "string", "maxLength": 120},
-      "properties": {"role": {"enum": ["reference", "rebuild"]}}
+      "properties": {"role": {"enum": ["reference", "rebuild"]},
+                     "machine": {"enum": ["exclusive", "shared"]}}
     },
     "load": {"type": "array", "minItems": 3, "maxItems": 3,
              "items": {"type": "number", "minimum": 0}},

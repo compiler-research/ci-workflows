@@ -220,6 +220,12 @@ both built and run in the same job.
   no rows, and a warning in the log says so; their gate does not judge
   the pull request. The two time steps share their metrics: one of them
   that crashed on the base only leaves its rows n/c.
+- **no report for `abc1234`**: the run finished without a report of
+  its head (the job was skipped or failed early); a repository that
+  turns benchmarks off with `BENCHMARKS_DISABLED` leaves `perf` out of
+  ci-status's `show`, so there it means a misconfiguration. **no valid
+  report**: an artifact that does not read, a report of another commit,
+  or one whose base is not in the base branch ([ci-status](ci-status.md)).
 - **Where it moved**, in the first fold, for each 🔴 row: the
   change in instructions per call by where they ran. **the project's
   code** is the project's own library, all of it, not only what the pull
@@ -258,6 +264,11 @@ both built and run in the same job.
   the line gives each process's change of peak RSS, and the second
   fold its lines (` start-up `), with the whole process's wall time. ⚠
   is worth a look when it repeats on a re-run; it is never a verdict.
+  They are compared only when both records say the machine was
+  `exclusive` ([Nightly](#nightly)); otherwise "time and RSS not
+  compared: the machine was shared" (the job gate gave up waiting), or
+  "… the machine's state was not recorded" (no gate wrote it), takes
+  their place. A run that timed nothing says nothing of the machine.
 - **layout-sensitive**, with `layouts`: rows that were 🔴 on the first
   run and whose change, measured again on other layouts, depends on the
   layout ([layout-sensitive rows](#layout-sensitive-rows)). A fold of
@@ -366,10 +377,15 @@ as the `benchmark-records` artifact (7 days), which the caller's
 
 On the Dell, the job gate writes `GATE_EXCLUSIVE=1` to
 `/tmp/job-gate.state` when a benchmark job has the machine to itself,
-and 0 when it waited too long and runs next to other jobs. A nightly
-keeps its time and RSS rows only with 1; otherwise (0, no gate, a
-hosted runner) it keeps the instruction and allocation counts, which do
-not depend on the load.
+and 0 when it waited too long and runs next to other jobs; the gate
+clears the file at the start and the end of each job. The job records
+it as the records' `provenance.machine`, `exclusive` or `shared`;
+anything else (no gate, a hosted runner) records none. Time and RSS
+count only from an `exclusive` machine: `benchmark-publish` stores a
+nightly's records without them otherwise, with the instruction and
+allocation counts, which do not depend on the load, and a pull
+request's comparison drops them the same way ([reading the Perf
+line](#reading-the-perf-line)).
 
 ```yaml
 on:
@@ -736,6 +752,9 @@ reader's colour scheme. raw.githubusercontent.com serves them as
   `value`; `peak_rss` one `value` or, for its spread, samples.
 - `provenance.role` is `reference` (a reference build's series) or
   `rebuild` (a second build of a commit, for the rebuild noise).
+- `provenance.machine` is `exclusive` (the job had the machine to
+  itself) or `shared` (it ran next to other jobs); without it, the state
+  was not recorded. Time and peak RSS count only when it is `exclusive`.
 - `.github/benchmarks/renames.json`, `{"old": "new"}`, one hop, joins a
   renamed benchmark's rows.
 

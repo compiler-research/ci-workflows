@@ -71,6 +71,10 @@ could change what this step reads, so it is not a security boundary
 (docs/benchmarks.md). A record that does not load fails the job too: it
 is no comparison.
 
+Time and peak RSS rows are compared only when both records say their
+machine was exclusive (bench_record.machine()); otherwise they are
+dropped, and the report's "machine" says why.
+
 With --skipped (bench_report.SKIPPED), the base was not measured, or
 nothing was: the report has no rows and says why. A base record of no
 results beside a head's is "base-failed": the base's benchmark broke,
@@ -286,6 +290,14 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
     \\p categories: bench-watch.json's; \\p layouts: [(head, base)] records
     of other layouts."""
     h, b = by_key(head, renames), by_key(base, renames)
+    # Time and RSS move with the load: compared only when both sides had
+    # the machine to themselves (docs/benchmarks.md, run records).
+    machine = bench_record.machine(head, base)
+    dropped = machine != "exclusive" and any(
+        m in WATCH for _, m in h.keys() | b.keys())
+    if dropped:
+        h, b = ({k: v for k, v in x.items() if k[1] not in WATCH}
+                for x in (h, b))
     accepted = accepted or {}
     hot = {renames.get(n, n) for e in watch for n in e["cases"]}
     categories = categories or {}
@@ -356,6 +368,8 @@ def head_to_head(head: dict, base: dict, cfg: dict, renames: dict,
               "rows": out}
     if lost:
         report["unmeasured"] = lost
+    if dropped:
+        report["machine"] = machine
     if categories:
         report["categories"] = list(categories)
         # A category's own time threshold, which its rows' lines show.
@@ -784,6 +798,7 @@ def main(argv=None) -> int:
     if skipped:
         report.update(skipped=skipped, rows=[])
         report.pop("watched", None)
+        report.pop("machine", None)
     for m in report.get("unmeasured", []):
         print(f"::warning title=benchmark-compare::the base recorded no "
               f"{m}: not measured" + (", and not gated" if m in cfg["gate"]

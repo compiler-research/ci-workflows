@@ -44,7 +44,13 @@ when they change. Folded below, every push with the notes it brought:
   the table, and [reading the Perf line](benchmarks.md#reading-the-perf-line).
   Only for the pull request whose head repository, branch and commit are
   the run's, and only if the base the compare job built is in the pull
-  request's base branch. The classes are the report's: the note is
+  request's base branch. A finished run without such a report says so,
+  linking the run: "no report for `abc1234`" (the benchmark job was
+  skipped or failed early) or "no valid report for `abc1234`" (its
+  artifact does not read, or its report is of another commit or base);
+  a run held for a maintainer's approval says nothing until it really
+  runs, and one whose artifacts GitHub does not answer for is left out
+  with a warning. The classes are the report's: the note is
   advisory; the compare job's own check is the gate. Folded under it, at
   most 8 lines of where the red rows moved, rendered here from the
   report's checked numbers, with names as code spans; only under the

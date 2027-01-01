@@ -35,6 +35,12 @@ ONE_SAMPLE = ("ir",)
 # series: how far rebuilding moves each row, its rebuild noise. The
 # nightly that writes them, and the reading of the noise, come later.
 ROLES = ("reference", "rebuild")
+# provenance.machine: "exclusive", the job had the machine to itself, or
+# "shared", it ran next to other jobs; a record without it, not recorded.
+# Time and peak RSS move with the load: they count only from records all
+# "exclusive" (machine()).
+MACHINES = ("exclusive", "shared")
+LOADED = ("real_time", "peak_rss")
 SHA = re.compile(r"[0-9a-f]{40}")
 DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z")
 # A label is a path part of the results branch, so it starts with no ".";
@@ -85,6 +91,8 @@ def check(rec) -> dict:
         raise Invalid("provenance is not at most 8 short strings")
     if "role" in prov and prov["role"] not in ROLES:
         raise Invalid(f"role {prov['role']!r} is not one of {ROLES}")
+    if "machine" in prov and prov["machine"] not in MACHINES:
+        raise Invalid(f"machine {prov['machine']!r} is not one of {MACHINES}")
     if "load" in rec and not (isinstance(rec["load"], list)
                               and len(rec["load"]) == 3
                               and all(map(finite, rec["load"]))):
@@ -116,6 +124,14 @@ def check(rec) -> dict:
                 raise Invalid(f"{name} {metric}: needs at least "
                               f"{min_samples(metric)} samples")
     return rec
+
+
+def machine(*recs) -> str:
+    """The machine state of \\p recs together: "exclusive" if every one's
+    is, else "shared" if one's is, else "not recorded"."""
+    got = {r.get("provenance", {}).get("machine") for r in recs}
+    return ("exclusive" if got == {"exclusive"} else
+            "shared" if "shared" in got else "not recorded")
 
 
 def min_samples(metric: str) -> int:

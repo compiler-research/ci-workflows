@@ -1083,9 +1083,10 @@ class TestPerf(unittest.TestCase):
     def perf(self, pr, state="ahead", report=REPORT, env=ENV):
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
                          {"status": state}})
+        raw = report and json.dumps(report).encode()
         with mock.patch.object(status.artifact, "fetch",
-                               return_value=json.dumps(report).encode()) \
-                as fetch:
+                               return_value=raw) as fetch, \
+                contextlib.redirect_stdout(io.StringIO()):
             got = status.perf(gh, env, PERF_RUN, pr)
         return got, fetch
 
@@ -1128,20 +1129,34 @@ class TestPerf(unittest.TestCase):
             self.assertEqual(got, {})
             fetch.assert_not_called()
 
-    def test_a_base_outside_the_base_branch(self):
-        with self.assertRaisesRegex(ValueError, "is not in main"):
-            self.perf(perf_pr(), state="diverged")
+    def test_a_run_held_for_approval_says_nothing_yet(self):
+        with mock.patch.object(status.artifact, "fetch") as fetch:
+            got = status.perf(FakeGitHub({}), ENV, dict(
+                PERF_RUN, conclusion="action_required"), perf_pr())
+        self.assertEqual(got, {})
+        fetch.assert_not_called()
 
-    def test_a_report_of_another_commit(self):
-        with self.assertRaises(ValueError):
-            self.perf(perf_pr(), report=dict(REPORT, head_sha=OLD))
+    def test_no_valid_report_is_said(self):
+        # The build's Perf slot is never empty unsaid: no report (the job
+        # was skipped or failed early), one of another commit, or one
+        # whose base is not in the base branch.
+        run = "[run](https://github.com/o/r/actions/runs/5)"
+        for why, kw in (("no report", {"report": None}),
+                        ("no valid report",
+                         {"report": dict(REPORT, head_sha=OLD)}),
+                        ("no valid report", {"state": "diverged"})):
+            got, _ = self.perf(perf_pr(), **kw)
+            self.assertEqual(got, {"notes": {status.PERF_KIND: (
+                why, f"{why} for `{HEAD[:7]}` · {run}", [])}, "red": []})
 
 
 class TestPerfInTheComment(unittest.TestCase):
     def completed(self, data, workflow=".github/workflows/ci.yml",
-                  head_now=HEAD, show="observes,perf", report=REPORT):
+                  head_now=HEAD, show="observes,perf", report=REPORT,
+                  raw=b""):
         event = {"workflow_run": dict(PERF_RUN, event="pull_request")}
-        raw = json.dumps(report).encode()
+        if raw == b"":
+            raw = json.dumps(report).encode()
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
                          {"status": "ahead"},
                          "pulls/7": {"head": {"sha": head_now}}})
@@ -1239,7 +1254,8 @@ class TestPerfInTheComment(unittest.TestCase):
             "accepted_by"] = {"login": "mallory"}
         data = self.comment(HEAD)
         self.completed(data, report=forged)
-        self.assertNotIn(status.PERF_KIND, data["builds"][0]["notes"])
+        self.assertEqual(data["builds"][0]["notes"][status.PERF_KIND]["key"],
+                         "no valid report")
 
     def test_perf_alone_reads_no_observes(self):
         data = self.comment(HEAD)
@@ -1265,6 +1281,17 @@ class TestPerfInTheComment(unittest.TestCase):
         self.assertIn("  - 🔴 ` Construct ` +4.3% (+94 instructions per call): "
                       "the project's code -57, clang/LLVM +78; "
                       "` @admin [x](http://e) ` +78\n", top)
+
+    def test_a_run_without_a_report(self):
+        data = self.comment(HEAD)
+        self.completed(data, raw=None)
+        body = status.status_comment.render(data)
+        self.assertIn(f"- **Perf:** no report for `{HEAD[:7]}` · [run](", body)
+        self.assertTrue(status.status_comment.checked(data))
+        # A repository that shows no Perf note: nothing.
+        data = self.comment(HEAD)
+        self.completed(data, raw=None, show="observes")
+        self.assertNotIn(status.PERF_KIND, data["builds"][0]["notes"])
 
     def test_another_workflows_run_is_not_read(self):
         data = self.comment(HEAD)

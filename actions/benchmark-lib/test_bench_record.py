@@ -50,6 +50,9 @@ class TestSchemaFileAgrees(unittest.TestCase):
                          bench_record.MIN_SAMPLES)
         self.assertEqual(props["provenance"]["properties"]["role"]["enum"],
                          list(bench_record.ROLES))
+        self.assertEqual(
+            props["provenance"]["properties"]["machine"]["enum"],
+            list(bench_record.MACHINES))
         self.assertEqual(props["env"]["pattern"],
                          "^" + bench_record.ENV.pattern + "$")
         self.assertEqual(props["commit"]["pattern"],
@@ -86,6 +89,7 @@ class TestCheck(unittest.TestCase):
                  "provenance")
         self.bad(changed(provenance={"llvm": "x" * 121}), "provenance")
         self.bad(changed(provenance={"role": "main"}), "role")
+        self.bad(changed(provenance={"machine": "ours"}), "machine")
         for role in ("reference", "rebuild"):
             bench_record.check(changed(provenance={"role": role}))
 

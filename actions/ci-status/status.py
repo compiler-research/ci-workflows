@@ -492,37 +492,50 @@ def observes(gh, env, run: dict) -> dict:
 
 
 def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
-    """The Perf note of run \\p run's benchmark-report for \\p pr, if any,
-    and, as "attributed", the note again, given the status comment's data,
-    saying who accepted which row from the bot's state alone: the report
-    comes from the pull request's run, which could forge it.
-    Only for the pull request whose head is the run's: its repository,
-    branch and commit (another fork's can share the commit); and only if
-    the base the compare job built is in the pull request's base
-    branch."""
+    """The Perf note of run \\p run's benchmark-report for \\p pr and, as
+    "attributed", the note again, given the status comment's data, saying
+    who accepted which row from the bot's state alone: the report comes
+    from the pull request's run, which could forge it. Only for the pull
+    request whose head is the run's: its repository, branch and commit
+    (another fork's can share the commit). A run that uploaded no report,
+    or one that does not read, is not of its head or whose base is not in
+    the pull request's base branch, has a note that says so. A run that
+    waited for a maintainer's approval has none yet: its real completion
+    brings it."""
     repo = (run.get("head_repository") or {}).get("full_name")
     if not (pr["head"]["sha"] == run["head_sha"]
             and (pr["head"].get("repo") or {}).get("full_name") == repo
-            and pr["head"]["ref"] == run.get("head_branch")):
+            and pr["head"]["ref"] == run.get("head_branch")) or \
+            run.get("conclusion") in STALLED:
         return {}
-    raw = artifact.fetch(gh, run, REPORT, REPORT_FILE)
-    if raw is None:
-        return {}
-    report = bench_report.parse(raw, run["head_sha"])
-    got = gh.call("GET", f"compare/{report['base_sha']}..."
-                         f"{urllib.parse.quote(pr['base']['ref'])}"
-                         "?per_page=1")
-    if got.get("status") not in ("ahead", "identical"):
-        raise ValueError(f"base {short(report['base_sha'])} is not in "
-                         f"{pr['base']['ref']}")
+    url = run_url(env, run)
+
+    def none(what):
+        text = f"{what} for `{run['head_sha'][:7]}` · [run]({url})"
+        return {"notes": {PERF_KIND: (what, text, [])}, "red": []}
+    try:
+        raw = artifact.fetch(gh, run, REPORT, REPORT_FILE)
+        if raw is None:
+            return none("no report")
+        report = bench_report.parse(raw, run["head_sha"])
+        got = gh.call("GET", f"compare/{report['base_sha']}..."
+                             f"{urllib.parse.quote(pr['base']['ref'])}"
+                             "?per_page=1")
+        if got.get("status") not in ("ahead", "identical"):
+            raise ValueError(f"base {short(report['base_sha'])} is not in "
+                             f"{pr['base']['ref']}")
+    except ValueError as e:
+        print(f"::warning title=ci-status::no valid Perf report "
+              f"({type(e).__name__}: {escape(str(e))[:500]})")
+        return none("no valid report")
     repo = env["GITHUB_REPOSITORY"]
 
     def attributed(data):
         return bench_report.note(
-            report, run_url(env, run), code, commands, repo,
+            report, url, code, commands, repo,
             status_comment.accepted_by(data, repo, int(pr["number"])))
     return {"notes": {PERF_KIND: bench_report.note(
-                report, run_url(env, run), code, commands, repo)},
+                report, url, code, commands, repo)},
             "red": bench_report.red_rows(report), "attributed": attributed}
 
 
@@ -748,7 +761,8 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
                     got["notes"] = {**got.get("notes", {}),
                                     **more["notes"]}
                     got["red"] = more["red"]
-                    got["attributed"] = more["attributed"]
+                    if "attributed" in more:
+                        got["attributed"] = more["attributed"]
                     got["recheck"] = lambda: gh.call(
                         "GET", f"pulls/{int(pr['number'])}")["head"]["sha"]
             if "runs" in show:
