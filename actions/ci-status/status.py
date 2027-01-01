@@ -31,6 +31,7 @@ RUN_WORKFLOW and PERF_WORKFLOW; writes the range-diff to
 GITHUB_STEP_SUMMARY. See docs/ci-status.md.
 """
 
+import functools
 import json
 import os
 import re
@@ -357,6 +358,21 @@ def jobs(gh, run: str) -> list:
     return gh.call("GET", f"{run}/jobs?filter=latest&per_page={PAGE}")["jobs"]
 
 
+def attempt_jobs(gh, run: dict) -> list:
+    """The jobs of finished run \\p run's attempt, one page: a re-run
+    started since has jobs of its own, still running."""
+    return gh.call("GET", f"actions/runs/{int(run['id'])}/attempts/"
+                          f"{int(run.get('run_attempt') or 1)}/jobs"
+                          f"?per_page={PAGE}")["jobs"]
+
+
+def verdict_job(job: dict) -> bool:
+    """Whether \\p job is observes-change's verdict job, as named in the
+    workflow or in a reusable workflow it calls."""
+    name = job.get("name") or ""
+    return name == OBSERVES_KIND or name.endswith(" / " + OBSERVES_KIND)
+
+
 def waiting(gh, env, sha: str, repos: list) -> dict:
     """The Waiting line of build sha: its jobs queued for a self-hosted
     runner, and the other jobs queued with the same labels in \\p repos,
@@ -484,12 +500,35 @@ def run_url(env, run: dict) -> str:
     return f"{web}/actions/runs/{int(run['id'])}"
 
 
-def observes(gh, env, run: dict) -> dict:
-    """The note of the summary record run \\p run uploaded, if any."""
-    raw = artifact.fetch(gh, run, OBSERVES, SUMMARY)
-    if raw is None:
+def observes(gh, env, run: dict, listed=None) -> dict:
+    """The note of the summary record run \\p run uploaded. Its verdict
+    job, the one named OBSERVES_KIND, succeeds without one when it has
+    nothing to decide (no touched tests, or the skip label): no note then,
+    nor for a run without that job, or with it unfinished. listed() gives
+    the run's jobs. A job that ended otherwise without a
+    record, and a record that does not read, have a note that says so. A
+    run that waited for a maintainer's approval has none yet: its real
+    completion brings it."""
+    if run.get("conclusion") in STALLED:
         return {}
-    return observed(json.loads(raw), run_url(env, run))
+    url = run_url(env, run)
+
+    def none(what):
+        text = f"{what} for `{run['head_sha'][:7]}` · [run]({url})"
+        return {"notes": {OBSERVES_KIND: (what, text)}}
+    try:
+        raw = artifact.fetch(gh, run, OBSERVES, SUMMARY)
+        if raw is not None:
+            return observed(json.loads(raw), url)
+    except ValueError as e:
+        print(f"::warning title=ci-status::no valid observes summary "
+              f"({type(e).__name__}: {escape(str(e))[:500]})")
+        return none("no valid verdict")
+    listed = listed or (lambda: attempt_jobs(gh, run))
+    job = next(filter(verdict_job, listed()), None)
+    if job is None or job.get("conclusion") in ("success", None):
+        return {}
+    return none("no verdict")
 
 
 def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
@@ -545,18 +584,19 @@ def unstarted(job: dict) -> bool:
     return job.get("conclusion") == "cancelled" and not job.get("steps")
 
 
-def ended(gh, run: dict, pr: dict) -> list:
+def ended(gh, run: dict, pr: dict, listed=None) -> list:
     """How finished run \\p run ended, as (key, text) events of its build,
     once per attempt: cancelled, maybe after a newer push to \\p pr; else
-    the jobs no runner took, which a cancelled run's would not tell."""
+    the jobs no runner took, which a cancelled run's would not tell;
+    listed() gives the run's jobs."""
     key = f"run {int(run['id'])}/{int(run.get('run_attempt') or 1)}"
     if run.get("conclusion") == "cancelled":
         text = "CI cancelled"
         if pr["head"]["sha"] != run["head_sha"]:
             text += f"; {short(pr['head']['sha'])} was pushed since"
         return [(f"{key} cancelled", text)]
-    names = sorted(j["name"] for j in
-                   jobs(gh, f"actions/runs/{int(run['id'])}") if unstarted(j))
+    listed = listed or (lambda: attempt_jobs(gh, run))
+    names = sorted(j["name"] for j in listed() if unstarted(j))
     more = len(names) - MAX_JOBS
     return [(f"{key} no runner", f"{len(names)} job{'s' * (len(names) != 1)}"
              f" ended with no runner: "
@@ -750,8 +790,11 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
             "artifacts", artifact.check_run, run, env["GITHUB_REPOSITORY"],
             bench if bench and run.get("path") == bench
             else env.get("RUN_WORKFLOW", ""))
-        note = best_effort("observes", observes, gh, env, run) \
-            if expected and "observes" in show else {}
+        # Each once, and only for the pull request whose head the run is.
+        listed = functools.cache(lambda: attempt_jobs(gh, run))
+        note = functools.cache(
+            lambda: best_effort("observes", observes, gh, env, run, listed)
+            if expected and "observes" in show else {})
     infra = None
     if step == "push" and "infra" in show:
         infra = best_effort("infra", rebuilds, gh, env)
@@ -765,7 +808,7 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
         if step == "completed":
             # A newer push followed: only the build's history takes how
             # its run ended.
-            got = dict({} if old else note or {}, old=old)
+            got = dict({} if old else note() or {}, old=old)
             if "perf" in show and expected and not old:
                 more = best_effort("perf", perf, gh, env, run, pr,
                                    bot) or {}
@@ -778,7 +821,8 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
                     got["recheck"] = lambda: gh.call(
                         "GET", f"pulls/{int(pr['number'])}")["head"]["sha"]
             if "runs" in show:
-                got["events"] = best_effort("runs", ended, gh, run, pr) or []
+                got["events"] = best_effort("runs", ended, gh, run, pr,
+                                            listed) or []
             if not got.get("notes") and not got.get("events"):
                 continue
         if not got:
