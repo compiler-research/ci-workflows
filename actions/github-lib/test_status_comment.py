@@ -35,6 +35,22 @@ class TestPerfBlock(unittest.TestCase):
             ["x", "ir", 1.5]]})), [("x", "ir", 1.5)])
         self.assertEqual(sc.accepted(None), [])
 
+    def test_who_accepted(self):
+        d = sc.empty()
+        d["perf"] = {"accepted": [["x", "ir", 1.0]]}
+        self.assertEqual(sc.accepted_by(d, "o/r", 7), {})
+        ok = ["x", "ir", "al-1", 9]
+        self.assertTrue(sc.checked(dict(d, accepted_by=[ok])))
+        # Only an accepted row's entry says anything.
+        self.assertEqual(sc.accepted_by(dict(d, accepted_by=[
+            ok, ["y", "ir", "bob", 8]]), "o/r", 7), {
+            ("x", "ir"): ("al-1",
+                          "https://github.com/o/r/pull/7#issuecomment-9")})
+        for bad in ("x", [ok[:3]], [ok + [1]], [["x", "ir", "@al", 9]],
+                    [ok[:3] + ["9"]], [ok[:3] + [0]], [ok[:3] + [True]],
+                    [ok] * 201):
+            self.assertFalse(sc.checked(dict(d, accepted_by=bad)), bad)
+
     def test_the_two_lists_are_bounded_together(self):
         # 200 rows of 190-character names each, red and accepted: GitHub
         # would refuse the comment.
@@ -51,6 +67,13 @@ class TestPerfBlock(unittest.TestCase):
         self.assertTrue(sc.checked(dict(d, perf={"red": fit})))
         d["perf"] = {"sha": A, "red": fit,
                      "accepted": sc.perf_fit(rows, 0)}
+        self.assertLess(len(sc.render(d)), sc.MAX_BODY)
+        # And who accepted rows, as much as the bot keeps.
+        by = [[r[0], "ir", "a" * 39, 2 ** 62] for r in rows]
+        while sc.perf_chars(by) > sc.MAX_BY_CHARS:
+            by.pop(0)
+        d["accepted_by"] = by
+        self.assertTrue(sc.checked(d))
         self.assertLess(len(sc.render(d)), sc.MAX_BODY)
         # A row the reader would refuse is not written: from 0.001 to
         # 1e10 instructions, +1e15%.

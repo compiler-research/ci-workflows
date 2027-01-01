@@ -90,6 +90,16 @@ MAX_PERF_NAMES = 200
 MAX_PERF_CHARS = 16000
 PERF_NAME = re.compile(r"[\x21-\x7e][\x20-\x7e]{0,199}")
 PERF_METRIC = re.compile(r"[a-z_]{1,20}")
+# Who accepted a row, in which comment: the block's
+# optional "accepted_by", the bot's, added within VERSION 1, each [name,
+# metric, login, the comment's id]; ci-status says
+# it in the Perf note, never a report. A key of its own, not more fields
+# of "accepted", so that a writer from before keeps it and reads the
+# rest as before; an accepted row without an entry, or an entry of a row
+# not accepted, says nothing. At most MAX_PERF_NAMES entries in
+# MAX_BY_CHARS of JSON, the newest kept.
+MAX_BY_CHARS = 8000
+LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 
 
 def now() -> str:
@@ -156,6 +166,10 @@ def checked(data) -> bool:
             and perf_chars(perf.get("red", []))
             + perf_chars(perf.get("accepted", [])) <= MAX_PERF_CHARS):
         return False
+    by = data.get("accepted_by", [])
+    if not (isinstance(by, list) and len(by) <= MAX_PERF_NAMES
+            and all(map(by_row, by)) and perf_chars(by) <= MAX_BY_CHARS):
+        return False
     now = data.get("now", {})
     return isinstance(now, dict) and all(
         k in NOW and text(t) for k, t in now.items())
@@ -168,6 +182,16 @@ def perf_row(r) -> bool:
             and PERF_METRIC.fullmatch(r[1])
             and isinstance(r[2], (int, float)) and not isinstance(r[2], bool)
             and -1e12 < r[2] < 1e12)    # neither NaN nor an int too big
+
+
+def by_row(r) -> bool:
+    """Whether \\p r is an entry of "accepted_by": [name, metric, login,
+    comment id]."""
+    return (isinstance(r, list) and len(r) == 4
+            and all(isinstance(x, str) for x in r[:3])
+            and PERF_NAME.fullmatch(r[0]) and PERF_METRIC.fullmatch(r[1])
+            and LOGIN.fullmatch(r[2])
+            and type(r[3]) is int and 0 < r[3] < 2 ** 63)
 
 
 def perf_chars(rows: list) -> int:
@@ -190,6 +214,17 @@ def accepted(data) -> list:
     loaded block."""
     return [tuple(r) for r in (data or {}).get("perf", {}).get("accepted",
                                                               [])]
+
+
+def accepted_by(data, repo: str, pr: int) -> dict:
+    """(name, metric) -> (login, the comment's URL) of the
+    accepted rows a loaded block of pull request \\p pr of \\p repo says
+    who accepted."""
+    taken = {tuple(r[:2]) for r in (data or {}).get("perf", {}).get(
+        "accepted", [])}
+    return {(n, m): (who, f"{SERVER}/{repo}/pull/{pr}#issuecomment-{c}")
+            for n, m, who, c in (data or {}).get("accepted_by", [])
+            if (n, m) in taken}
 
 
 def load(body: str):

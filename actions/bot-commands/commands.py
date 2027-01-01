@@ -40,11 +40,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "github-lib"))
 import status_comment  # noqa: E402
 from gh_rest import GitHub, code  # noqa: E402
-from status_comment import FULL, SKIP  # noqa: E402
+from status_comment import FULL, LOGIN, SKIP  # noqa: E402
 
 PREFIX = "/ci"
 FENCE = re.compile(r"\s{0,3}(```|~~~)")
-LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 USERS = ".github/ci-users"
 # A repository-relative path, with no "." or ".." part.
 FILE = re.compile(r"(?!\.\.?(/|$))[\w.-]+(/(?!\.\.?(/|$))[\w.-]+)*",
@@ -241,14 +240,15 @@ def row_name(text: str) -> str:
     return " ".join(text.replace("&lt;", "<").replace("&gt;", ">").split())
 
 
-def perf(data: dict, sha: str, opt: str) -> dict:
+def perf(data: dict, sha: str, opt: str, by=()) -> dict:
     """Applies /ci perf \\p opt to the status comment's data: accepts the
     red rows of a name of build \\p sha's Perf note, or of all its names,
     each at how far it rose there, or takes acceptance back. What it did,
     or the error. An accepted row leaves the red ones, and an unaccepted
     one goes back to them, so that it can be accepted again at once. A
     name accepted already is counted apart and changes nothing, so that a
-    retry of the edit does nothing more."""
+    retry of the edit does nothing more. \\p by, (login, comment id), is
+    who accepted the rows, and where, kept apart in "accepted_by"."""
     action, row = opt.split(" ", 1)
     state = data.get("perf", {})
     ours = state.get("sha") == sha
@@ -290,10 +290,32 @@ def perf(data: dict, sha: str, opt: str) -> dict:
     data["perf"] = dict(state, accepted=got, red=rest)
     if not got:
         del data["perf"]["accepted"]
+    attribute(data, picked if action == "accept" else [], by)
     out = {"rows": len(done)}
     if len(names) > len(done):
         out["already"] = len(names) - len(done)
     return out
+
+
+def attribute(data: dict, rows: list, by) -> None:
+    """Keeps who accepted \\p rows, by = (login, comment id), in the
+    status comment's "accepted_by": an entry per accepted row, a
+    row accepted again taking its new one; the oldest go first if they do
+    not fit. An acceptance is never refused for its attribution."""
+    taken = {(r[0], r[1]) for r in data["perf"].get("accepted", [])}
+    # A login that fails the rule cannot come from GitHub: none is kept.
+    new = [[r[0], r[1], by[0], by[1]] for r in rows] \
+        if by and LOGIN.fullmatch(by[0]) else []
+    again = {(r[0], r[1]) for r in new}
+    kept = [r for r in data.get("accepted_by", [])
+            if (r[0], r[1]) in taken and (r[0], r[1]) not in again] + new
+    while kept and (len(kept) > status_comment.MAX_PERF_NAMES or
+                    status_comment.perf_chars(kept) >
+                    status_comment.MAX_BY_CHARS):
+        kept.pop(0)
+    data.pop("accepted_by", None)
+    if kept:
+        data["accepted_by"] = kept
 
 
 def why(e: Exception) -> str:
@@ -480,7 +502,7 @@ def record(gh, status_gh, pr: dict, cid: int, login: str, cmds,
             # ("0 rows"); the event keeps the first answer's text.
             for i, (c, _) in enumerate(zip(cmds, results)):
                 if c[0] == "perf":
-                    got = perf(data, sha, c[1])
+                    got = perf(data, sha, c[1], (login, cid))
                     results[i] = ("error" not in got, got)
             return change(data, sha, cid, entry(
                 gh, login, num, cid, cmds, results,

@@ -918,6 +918,19 @@ class TestCategories(unittest.TestCase):
             "instructions per call: 1 of 4 rows slower (1 more accepted), 2 "
             "not comparable — "), text)
         self.assertIn("by class: ` k ` 🔴 1 new, 1 accepted n/c 2\n", text)
+        # Who accepted which, as the bot's state says; one not said.
+        url = "https://github.com/o/r/pull/7#issuecomment-42"
+        who = {("b", "ir"): ("bob", url)}
+        r = pair(b, h, accepted={("a", "ir"): 10.0, ("b", "ir"): 10.0})
+        self.assertTrue(note(r, who=who).startswith(
+            "instructions per call: 0 of 4 rows slower (2 more accepted: 1 "
+            f"by `bob` [comment]({url}), 1 not attributed), 2 not "
+            "comparable — "), note(r, who=who))
+        # Accepted again by someone else: a new note, not the old one kept.
+        other = {("b", "ir"): ("bob", url[:-2] + "43")}
+        self.assertNotEqual(
+            bench_report.note(r, "…", code, who=who)[0],
+            bench_report.note(r, "…", code, who=other)[0])
         r = pair(b[:1], h[:1], accepted={("a", "ir"): 10.0},
                  categories={"k": ["a"]})
         self.assertIn("by class: ` k ` 🔴 0 new, 1 accepted\n", note(r))

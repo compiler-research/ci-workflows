@@ -1139,9 +1139,9 @@ class TestPerf(unittest.TestCase):
 
 class TestPerfInTheComment(unittest.TestCase):
     def completed(self, data, workflow=".github/workflows/ci.yml",
-                  head_now=HEAD, show="observes,perf"):
+                  head_now=HEAD, show="observes,perf", report=REPORT):
         event = {"workflow_run": dict(PERF_RUN, event="pull_request")}
-        raw = json.dumps(REPORT).encode()
+        raw = json.dumps(report).encode()
         gh = FakeGitHub({f"compare/{REPORT['base_sha']}...main":
                          {"status": "ahead"},
                          "pulls/7": {"head": {"sha": head_now}}})
@@ -1200,6 +1200,46 @@ class TestPerfInTheComment(unittest.TestCase):
         self.assertEqual(data["perf"]["red"], sc.perf_fit(RED, room))
         self.assertLess(len(data["perf"]["red"]), len(RED))
         self.assertTrue(sc.checked(data))
+
+    def test_who_accepted_a_row_from_the_bots_state_alone(self):
+        sc = status.status_comment
+        report = compare.head_to_head(
+            fixture("head.json.gz"), fixture("base.json.gz"),
+            compare.settings(""), {}, accepted={("IsSubclass", "ir"): 1e6,
+                                                ("IsSubclass", "allocs"): 1e6})
+        taken = [["IsSubclass", "ir", 1e6], ["IsSubclass", "allocs", 1e6]]
+        # State from before: no attribution, the line as it was.
+        data = self.comment(HEAD)
+        data["perf"] = {"accepted": taken}
+        self.completed(data, report=report)
+        top = sc.render(data).split("History")[0]
+        self.assertIn("rows slower (1 more accepted), ", top)
+        self.assertIn("  - 🔴 accepted ` IsSubclass ` +131.5%", top)
+        # The bot's "accepted_by": who, in which comment;
+        # an entry of a row not accepted says nothing.
+        data = self.comment(HEAD)
+        data["perf"] = {"accepted": taken}
+        data["accepted_by"] = [["IsSubclass", "ir", "alice", 42],
+                               ["GetNamed", "ir", "bob", 43]]
+        self.assertTrue(sc.checked(data))
+        self.completed(data, report=report)
+        top = sc.render(data).split("History")[0]
+        url = "https://github.com/o/r/pull/7#issuecomment-42"
+        self.assertIn(f"rows slower (1 more accepted: 1 by `alice` "
+                      f"[comment]({url})), ", top)
+        self.assertIn(f"  - 🔴 accepted ` IsSubclass ` by `alice` "
+                      f"([comment]({url})) +131.5%", top)
+        # The allocations row has no entry: counted as before.
+        self.assertIn("allocate more (1 more accepted)", top)
+        self.assertNotIn("bob", top)
+        self.assertNotIn("@alice", top)
+        # A report cannot say it: a row with "accepted_by" is refused.
+        forged = json.loads(json.dumps(report))
+        next(r for r in forged["rows"] if r.get("accepted"))[
+            "accepted_by"] = {"login": "mallory"}
+        data = self.comment(HEAD)
+        self.completed(data, report=forged)
+        self.assertNotIn(status.PERF_KIND, data["builds"][0]["notes"])
 
     def test_perf_alone_reads_no_observes(self):
         data = self.comment(HEAD)

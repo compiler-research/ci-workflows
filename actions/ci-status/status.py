@@ -492,7 +492,10 @@ def observes(gh, env, run: dict) -> dict:
 
 
 def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
-    """The Perf note of run \\p run's benchmark-report for \\p pr, if any.
+    """The Perf note of run \\p run's benchmark-report for \\p pr, if any,
+    and, as "attributed", the note again, given the status comment's data,
+    saying who accepted which row from the bot's state alone: the report
+    comes from the pull request's run, which could forge it.
     Only for the pull request whose head is the run's: its repository,
     branch and commit (another fork's can share the commit); and only if
     the base the compare job built is in the pull request's base
@@ -512,10 +515,15 @@ def perf(gh, env, run: dict, pr: dict, commands: bool = False) -> dict:
     if got.get("status") not in ("ahead", "identical"):
         raise ValueError(f"base {short(report['base_sha'])} is not in "
                          f"{pr['base']['ref']}")
+    repo = env["GITHUB_REPOSITORY"]
+
+    def attributed(data):
+        return bench_report.note(
+            report, run_url(env, run), code, commands, repo,
+            status_comment.accepted_by(data, repo, int(pr["number"])))
     return {"notes": {PERF_KIND: bench_report.note(
-                report, run_url(env, run), code, commands,
-                env["GITHUB_REPOSITORY"])},
-            "red": bench_report.red_rows(report)}
+                report, run_url(env, run), code, commands, repo)},
+            "red": bench_report.red_rows(report), "attributed": attributed}
 
 
 def unstarted(job: dict) -> bool:
@@ -617,6 +625,9 @@ def change(data: dict, sha: str, got: dict, settings=None,
     got = dict(got)
     now = got.pop("now", {})
     recheck = got.pop("recheck", None)
+    attributed = got.pop("attributed", None)
+    if attributed and PERF_KIND in got.get("notes", {}):
+        got["notes"] = {**got["notes"], PERF_KIND: attributed(data)}
     # A push between the check and the write: a Perf note only for a build
     # the comment has, or the pull request's head as of now.
     if recheck and not any(b["sha"] == sha for b in data["builds"]) and \
@@ -737,6 +748,7 @@ def record(gh, env, event: dict, step: str, show: set, history: str,
                     got["notes"] = {**got.get("notes", {}),
                                     **more["notes"]}
                     got["red"] = more["red"]
+                    got["attributed"] = more["attributed"]
                     got["recheck"] = lambda: gh.call(
                         "GET", f"pulls/{int(pr['number'])}")["head"]["sha"]
             if "runs" in show:
