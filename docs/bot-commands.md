@@ -70,7 +70,10 @@ back to the red rows the bot keeps, at the rise it was accepted at
 unless the note has it red at a new rise, so that it can be accepted
 again at once (once the head commit's Perf note is there); the next
 Perf note replaces them. An unaccept that would not fit fails. To apply
-an acceptance now, re-run the benchmark job.
+an acceptance now, re-run the benchmark job. The bot also keeps who
+accepted each row, and in which comment, in the block's own
+"accepted_by" list (the newest that fit); ci-status says it beside
+the row in the Perf note, the name in a code span: it mentions no one.
 
 The head commit's CI is its runs from `pull_request` events, one page
 of 100, made before the command's comment: a push after the comment

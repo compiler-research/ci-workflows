@@ -343,6 +343,38 @@ def new(r: dict) -> bool:
     return not r.get("accepted")
 
 
+def by_whom(r: dict, who: dict) -> str:
+    """Who accepted row \\p r, in a clause: " by `alice` ([comment](url))";
+    none if \\p who, the bot's (name, metric) -> (login, URL), does not
+    say. A name in a code span, never a mention: the status comment
+    notifies no one."""
+    b = None if new(r) else who.get((r["name"], r["metric"]))
+    return f" by `{b[0]}` ([comment]({b[1]}))" if b else ""
+
+
+def more_accepted(rows: list, who: dict) -> str:
+    """The accepted rows of \\p rows, counted apart, by who accepted them
+    where as \\p who says: " (5 more accepted: 3 by `alice`
+    [comment](url), 2 not attributed)"."""
+    n = {}
+    for r in rows:
+        if r["class"] == "red" and not new(r):
+            b = who.get((r["name"], r["metric"]))
+            k = tuple(b) if b else None
+            n[k] = n.get(k, 0) + 1
+    if not n:
+        return ""
+    said = sorted((k for k in n if k), key=lambda k: -n[k])
+    parts = [f"{n[k]} by `{k[0]}` [comment]({k[1]})"
+             for k in said[:MAX_WORST]]
+    if len(said) > MAX_WORST:
+        parts.append(f"{sum(n[k] for k in said[MAX_WORST:])} by others")
+    if None in n and parts:
+        parts.append(f"{n[None]} not attributed")
+    return f" ({sum(n.values())} more accepted" + (
+        ": " + ", ".join(parts)) * bool(parts) + ")"
+
+
 def amount(r: dict) -> float:
     """How far a row rose, in the unit of its red rule: % for ir, per call
     for allocs, bytes for .text; 0 for a row not on both sides. What /ci
@@ -412,13 +444,14 @@ def allocate(n: int) -> str:
     return plural(n, "row") + " allocate" + "s" * (n == 1) + " more"
 
 
-def why(report: dict, r: dict, code, link, allocs: dict) -> str:
+def why(report: dict, r: dict, code, link, allocs: dict,
+        who=None) -> str:
     """Red row \\p r's line, folded under the Perf note: its change by
     origin, the functions that changed most with their calls, its time,
     and its allocations if they rose too; \\p link shows a row's name."""
     mark = "⚪~" if r.get("sensitive") else \
         MARK.get(r["class"], "") + ("" if new(r) else " accepted")
-    line = f"{mark} {link(r['name'])} {delta(r)}"
+    line = f"{mark} {link(r['name'])}{by_whom(r, who or {})} {delta(r)}"
     if per_call(r):
         line += f" ({per_call(r)})"
     if "layouts" in r:
@@ -502,12 +535,15 @@ def memory(report: dict, procs: list, code) -> tuple:
 
 
 def note(report: dict, url: str, code, commands: bool = False,
-         repo: str = "") -> tuple:
+         repo: str = "", who=None) -> tuple:
     """(key, text, folds) of the Perf note: its line, and the [summary,
     lines] to fold under it; \\p code makes a code span. With \\p
     commands, a new red row brings the /ci perf accept commands that would
     accept it, ready to copy. \\p repo, the repository's owner/name, links
-    the dashboard when the dashboard reads it."""
+    the dashboard when the dashboard reads it. \\p who, (name, metric) ->
+    (login, comment URL), says who accepted a row: from the
+    bot's state (status_comment.accepted_by()), never from the report."""
+    who = who or {}
     rows = report["rows"]
     by = {m: [r for r in rows if r["metric"] == m] for m in SHOWN}
     allocs = {r["name"]: r for r in by["allocs"]}
@@ -535,8 +571,8 @@ def note(report: dict, url: str, code, commands: bool = False,
     if by["ir"]:
         n = tally(by["ir"])
         text = f"{SHOWN['ir']}: {n['red']} of " \
-            f"{plural(len(by['ir']), 'row')} slower" + (
-                f" ({n['accepted']} more accepted)" if n["accepted"] else "")
+            f"{plural(len(by['ir']), 'row')} slower" + more_accepted(
+                by["ir"], who)
         moved = [r for r in by["ir"] if r.get("sensitive")]
         n["neutral"] -= len(moved)
         n["sensitive"] = len(moved)
@@ -550,9 +586,13 @@ def note(report: dict, url: str, code, commands: bool = False,
             key.append("sensitive " + ",".join(r["name"] for r in moved))
     n = tally(by["allocs"])
     if n["red"] or n["accepted"]:
-        parts.append(allocate(n["red"]) + (
-            f" ({n['accepted']} more accepted)" if n["accepted"] else ""))
+        parts.append(allocate(n["red"]) + more_accepted(by["allocs"], who))
         key.append(f"allocs {counts(by['allocs'])}")
+    # Who accepted rows where, which the note says and its counts do not.
+    said = sorted({int(who[k][1].rsplit("-", 1)[1]) for k in {
+        (r["name"], r["metric"]) for r in rows if not new(r)} if k in who})
+    if said:
+        key.append("by " + ",".join(map(str, said[-20:])))
     # The rows the first fold names, as it shows them.
     key.append(",".join(f"{r['name']}{'' if new(r) else '+'}"
                         for r in slow[:MAX_WHY] + only[:MAX_WORST]))
@@ -586,7 +626,8 @@ def note(report: dict, url: str, code, commands: bool = False,
         parts.append("no comparable results")
     folds = []
     if slow or more:
-        lines = [why(report, r, code, link, allocs) for r in slow[:MAX_WHY]]
+        lines = [why(report, r, code, link, allocs, who)
+                 for r in slow[:MAX_WHY]]
         if len(slow) > MAX_WHY:
             lines.append("…and " + plural(len(slow) - MAX_WHY,
                                           "more slower row"))

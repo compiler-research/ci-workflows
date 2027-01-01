@@ -203,10 +203,14 @@ both built and run in the same job.
   comparable: the row is missing on one side, or a side measured 0.
 - **accepted**: a 🔴 row the repository's CI users accepted with
   `/ci perf accept` ([bot commands](bot-commands.md)); it is counted
-  apart ("0 of 370 rows slower (5 more accepted)") and does not fail the
-  check while it rises no further than it had when it was accepted plus
-  one threshold (2% more instructions, half an allocation per call, 4096
-  B); beyond that it is new again.
+  apart, by who accepted it and in which comment ("0 of 370 rows slower
+  (5 more accepted: 3 by `alice` [comment](…), 2 by `bob` [comment](…))";
+  in the fold, "accepted `Row` by `alice` ([comment](…))"), and does not
+  fail the check while it rises no further than it had when it was
+  accepted plus one threshold (2% more instructions, half an allocation
+  per call, 4096 B); beyond that it is new again. Who accepted a row
+  comes from the bot's state, never from the report; a row accepted
+  before the bot kept it is "not attributed".
 - **not measured**: the line says why: the check mode differs between
   base and head (nothing is measured), the base has no benchmarks (the
   pull request adds them), or the base did not build or recorded

@@ -262,6 +262,13 @@ class TestPerf(unittest.TestCase):
         self.assertEqual(data["perf"], {"sha": SHA, "red": [],
                                         "accepted": red})
         self.assertTrue(sc.checked(data))
+        # Who accepted them, as far as it fits: the newest kept.
+        data = sc.load(perf_comment(red=red)["body"])
+        self.assertEqual(bc.perf(data, SHA, "accept all", ("alice", 9)),
+                         {"rows": 200})
+        self.assertLess(len(data["accepted_by"]), 200)
+        self.assertEqual(data["accepted_by"][-1][0], red[-1][0])
+        self.assertTrue(sc.checked(data))
         # Again, as a retry of the edit does: no change.
         self.assertEqual(bc.perf(data, SHA, "accept all"),
                          {"rows": 0, "already": 200})
@@ -313,6 +320,21 @@ class TestPerf(unittest.TestCase):
                           if "reactions" in w[1]], ["eyes", "+1"])
         data = sc.load(gh.comments[0]["body"])
         self.assertEqual(data["perf"]["accepted"], [RED[0]])
+        # Who accepted it, in which comment: apart.
+        self.assertEqual(data["accepted_by"],
+                         [RED[0][:2] + ["alice", 99]])
+        # Accepted again by someone else: theirs; unaccepted: gone.
+        bc.perf(data, SHA, "unaccept all")
+        self.assertNotIn("accepted_by", data)
+        bc.perf(data, SHA, "accept all", ("bob", 5))
+        bc.perf(data, SHA, "unaccept GetNamed")
+        bc.perf(data, SHA, "accept GetNamed", ("carol", 6))
+        self.assertEqual({r[2] for r in data["accepted_by"]},
+                         {"bob", "carol"})
+        self.assertEqual([r[:2] for r in data["accepted_by"] if r[2] ==
+                          "carol"], [["GetNamed", "ir"],
+                                     ["GetNamed", "allocs"]])
+        self.assertTrue(sc.checked(data))
         self.assertIn("`alice`: ` /ci perf accept E BestOverloadFunctionMatch"
                       "(no viable) `: 1 row · applies from the next "
                       "benchmark run", gh.comments[0]["body"])
