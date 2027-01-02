@@ -99,6 +99,8 @@ jobs:
     steps:
       # If the author of a CppInterOp or CppJIT PR has a branch of the same
       # name in their fork of the other repository, test the two together.
+      # Skip a branch still at the head of a closed PR. It was merged or
+      # dropped, and a squash merge leaves its tip off main.
       - name: Find matching branch
         id: pair
         if: ${{ github.event_name == 'pull_request' && github.head_ref != 'main' }}
@@ -108,7 +110,21 @@ jobs:
           BRANCH: ${{ github.head_ref }}
           OTHER: ${{ github.event.repository.name == 'cppjit' && 'CppInterOp' || 'cppjit' }}
           GIT_TERMINAL_PROMPT: 0
-        run: echo "${OTHER}=$(git ls-remote "https://github.com/${AUTHOR}/${OTHER}" "refs/heads/${BRANCH}" | cut -f1)" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote "https://github.com/${AUTHOR}/${OTHER}" "refs/heads/${BRANCH}" | cut -f1) || sha=""
+          if [ -n "$sha" ]; then
+            if ! closed=$(gh api -X GET "repos/compiler-research/${OTHER}/pulls" -f head="${AUTHOR}:${BRANCH}" -f state=closed --jq '.[].head.sha'); then
+              echo "::warning::could not list closed ${OTHER} PRs, pairing with ${AUTHOR}/${OTHER} ${BRANCH} anyway"
+            elif grep -qxF "$sha" <<< "$closed"; then
+              echo "::notice::not pairing with ${AUTHOR}/${OTHER} ${BRANCH} at ${sha:0:8}, the head of a closed ${OTHER} PR"
+              sha=""
+            fi
+          fi
+          if [ -n "$sha" ]; then
+            echo "::notice::paired with ${AUTHOR}/${OTHER} ${BRANCH} at ${sha:0:8}. cppjit main builds against CppInterOp main, so merge both PRs green and back to back, the CppInterOp one first."
+          fi
+          echo "${OTHER}=${sha}" >> "$GITHUB_OUTPUT"
 
       - name: Checkout CppJIT
         uses: actions/checkout@v4
