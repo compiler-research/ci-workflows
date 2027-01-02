@@ -14,7 +14,8 @@ code spans and into git as plain arguments.
   status.py waiting this build's jobs queued for a self-hosted runner, and
                     the other jobs queued with the same labels in
                     RUNNER_REPOS
-  status.py codecov Codecov's patch and project results, on its check_run
+  status.py codecov Codecov's patch and project results, and the patch
+                    result of the benchmarks' uploads, on its check_run
   status.py completed
                     whether the tests observe the change, from the summary
                     record the finished run uploaded; its benchmarks' Perf
@@ -86,6 +87,12 @@ MAC_NOTICE = "macOS jobs go to the self-hosted Mac: "
 MAC_DOCS = ("https://github.com/compiler-research/ci-workflows/blob/main/"
             "docs/pick-macos-runner.md")
 CODECOV = ("codecov/patch", "codecov/project")
+# A patch status of the uploads of one flag alone, named after the flag
+# ("benchmarks", with flags: [benchmarks] in .codecov.yml), and the query
+# that filters Codecov's pull request and commit pages by that flag, as its
+# flag selector writes it: flags[0]=<flag> (codecov/gazebo, useNavLinks).
+FLAGGED = ("codecov/patch/benchmarks",)
+FLAG_QUERY = "flags%5B0%5D="
 # Codecov's report link, whole: a ")" or a space would end it early.
 CODECOV_URL = re.compile(r"https://app\.codecov\.io/[\w./?=&%-]*", re.ASCII)
 # What Codecov's titles look like, and what they say.
@@ -440,7 +447,7 @@ def waiting(gh, env, sha: str, repos: list) -> dict:
 def codecov(gh, sha: str) -> dict:
     """Codecov's finished checks on sha, as one note."""
     found = {}
-    for name in CODECOV:
+    for name in CODECOV + FLAGGED:
         for r in gh.call("GET", f"commits/{sha}/check-runs?check_name="
                                 f"{name}")["check_runs"]:
             if (r.get("app") or {}).get("slug") == "codecov" and \
@@ -449,7 +456,7 @@ def codecov(gh, sha: str) -> dict:
     if not found:
         return {}
 
-    def title(r):
+    def title(r, glyph=GLYPH):
         t = (r.get("output") or {}).get("title") or ""
         if m := PATCH.fullmatch(t):
             t = f"{m[1]} (target {m[2]})"
@@ -457,14 +464,27 @@ def codecov(gh, sha: str) -> dict:
             t = f"{m[1]} ({m[2]} vs {m[3]})"
         elif not CODECOV_TITLE.fullmatch(t):
             t = code(t)
-        return t + GLYPH.get(r.get("conclusion"), "")
+        return t + glyph.get(r.get("conclusion"), "")
     parts = [f"{name.split('/')[1]} {title(r)}"
-             for name, r in sorted(found.items())]
-    key = " · ".join(parts)
+             for name, r in sorted(found.items()) if name in CODECOV]
+    links = []
     url = next(iter(found.values())).get("details_url") or ""
-    link = (f" · [Codecov report]({url})" if CODECOV_URL.fullmatch(url)
-            else "")
-    return {"notes": {"Coverage": (key, key + link)}}
+    if CODECOV_URL.fullmatch(url):
+        links.append(f"[Codecov report]({url})")
+    for name in FLAGGED:
+        if r := found.get(name):
+            _, kind, flag = name.split("/")
+            # Informational (docs/ci-status.md), so always a success: only
+            # a failure is news.
+            parts.append(f"{flag} {kind} "
+                         f"{title(r, {'failure': GLYPH['failure']})}")
+            url = r.get("details_url") or ""
+            # Filtered to the flag when Codecov gives the diff a percentage.
+            if PATCH.fullmatch((r.get("output") or {}).get("title") or "") \
+                    and CODECOV_URL.fullmatch(url) and "?" not in url:
+                links.append(f"[{flag}]({url}?{FLAG_QUERY}{flag})")
+    key = " · ".join(parts)
+    return {"notes": {"Coverage": (key, " · ".join([key] + links))}}
 
 
 def names(got) -> list:

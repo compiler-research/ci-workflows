@@ -22,6 +22,11 @@ when they change. Folded below, every push with the notes it brought:
   long as the repository keeps its runs, 90 days by default.
 - **Coverage**: what Codecov's `codecov/patch` and `codecov/project` checks
   say, with whether each passed and a link to the report, when they finish.
+  A `codecov/patch/benchmarks` check (an informational patch status named
+  `benchmarks`, with `flags: [benchmarks]`, in `.codecov.yml`) adds what
+  the benchmarks' uploads cover of the diff and, when Codecov gives the diff
+  a percentage, a link to the pull request's files filtered to that flag
+  (`?flags%5B0%5D=benchmarks`, as Codecov's own flag selector writes it).
   With `comment: false` in `.codecov.yml`, Codecov's own comment goes and
   this line is the summary; the report has the per-file detail.
 - **Tests observe the change** (with `observes` in `show`, and
