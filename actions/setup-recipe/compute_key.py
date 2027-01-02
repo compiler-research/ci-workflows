@@ -31,11 +31,12 @@ What we deliberately do NOT include:
   - runner image SHA — bumps shouldn't invalidate every cell. Image
     details land in the manifest for forensics.
   - timestamps — keys must be reproducible.
-  - file *paths* — only contents are hashed (matches the bash predecessor's
-    `sha256sum < FILE` form), so the key is the same whether called
-    with a relative or absolute recipe_root. Patch filenames are part
-    of the per-patch line so a renamed patch invalidates but moving
-    the patches dir does not.
+  - file *paths* — only contents are hashed, so the key is the same
+    whether called with a relative or absolute recipe_root. Patch
+    filenames are part of the per-patch line so a renamed patch
+    invalidates but moving the patches dir does not.
+  - line endings — contents are hashed with CRLF read as LF, so a
+    Windows checkout (core.autocrlf) keys a cell as Linux does.
 """
 
 from __future__ import annotations
@@ -50,8 +51,9 @@ from typing import Optional
 
 
 def _file_hash(path: Path) -> str:
-    """SHA-256 hex of file contents (no path/metadata)."""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """SHA-256 hex of file contents (no path/metadata), CRLF read as LF."""
+    data = path.read_bytes().replace(b"\r\n", b"\n")
+    return hashlib.sha256(data).hexdigest()
 
 
 def _build_script(recipe_dir: Path) -> Path:

@@ -61,6 +61,37 @@ class DeterminismTests(unittest.TestCase):
                 os.chdir(cwd)
 
 
+class LineEndingTests(unittest.TestCase):
+    """A Windows checkout (core.autocrlf) keys a cell as Linux does."""
+
+    FILES = {
+        "recipes/base/recipe.yaml": "recipe: base\n",
+        "recipes/base/build.sh": "#!/usr/bin/env bash\nexit 0\n",
+        "recipes/dep/recipe.yaml": ("recipe: dep\n"
+                                    "bootstrap:\n"
+                                    "  recipe: base\n"
+                                    "  version: '22'\n"),
+        "recipes/dep/build.py": "print('dep')\n",
+        "recipes/dep/patches/a.patch": "--- a\n+++ b\n",
+        "lib/llvm_build.py": "X = 1\n",
+    }
+
+    def _key(self, root: Path, eol: bytes) -> str:
+        for rel, text in self.FILES.items():
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(text.encode().replace(b"\n", eol))
+        return compute_key.compute_key(
+            "dep", "22", "windows-2025", "x86_64",
+            recipe_root=str(root / "recipes"), lib_root=str(root / "lib"))
+
+    def test_crlf_tree_keys_as_lf_tree(self):
+        with tempfile.TemporaryDirectory() as lf, \
+             tempfile.TemporaryDirectory() as crlf:
+            self.assertEqual(self._key(Path(lf), b"\n"),
+                             self._key(Path(crlf), b"\r\n"))
+
+
 class KeyShapeTests(unittest.TestCase):
     def test_format(self):
         with tempfile.TemporaryDirectory() as d:
