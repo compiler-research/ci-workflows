@@ -296,6 +296,10 @@ class TestCodecov(unittest.TestCase):
     def test_patch_and_project(self):
         got = self.codecov(
             self.check("codecov/patch", "forged", app="github-actions"),
+            # Not Codecov's: as with no benchmarks status, the line is as
+            # it was.
+            self.check("codecov/patch/benchmarks", "1.00% of diff hit "
+                       "(target 2.00%)", app="github-actions"),
             self.check("codecov/project",
                        "90.63% (+1.16%) compared to f701427"),
             self.check("codecov/patch", "59.61% of diff hit (target 89.46%)",
@@ -325,6 +329,39 @@ class TestCodecov(unittest.TestCase):
     def test_nothing_finished(self):
         self.assertEqual(self.codecov(self.check(
             "codecov/patch", "x", status="in_progress")), {})
+
+    def test_the_benchmarks_patch_status(self):
+        # As on CppInterOp: the benchmark rows' uploads, flag benchmarks.
+        url = "https://app.codecov.io/gh/o/r/pull/7"
+        got = self.codecov(
+            self.check("codecov/patch/benchmarks",
+                       "87.50% of diff hit (target 91.96%)"),
+            self.check("codecov/patch", "95.33% of diff hit (target 91.96%)"))
+        key, text = got["notes"]["Coverage"]
+        self.assertEqual(key, "patch 95.33% (target 91.96%) ✅ · benchmarks "
+                              "patch 87.50% (target 91.96%)")
+        self.assertEqual(text, f"{key} · [Codecov report]({url}) · "
+                               f"[benchmarks]({url}?flags%5B0%5D=benchmarks)")
+        failed = self.check("codecov/patch/benchmarks",
+                            "50.00% of diff hit (target 91.96%)",
+                            conclusion="failure")
+        self.assertEqual(self.codecov(failed)["notes"]["Coverage"][0],
+                         "benchmarks patch 50.00% (target 91.96%) ❌")
+        # A link with a query already: not made into a broken one.
+        failed["details_url"] = url + "?x=1"
+        self.assertEqual(self.codecov(failed)["notes"]["Coverage"][1],
+                         "benchmarks patch 50.00% (target 91.96%) ❌ · "
+                         f"[Codecov report]({url}?x=1)")
+
+    def test_unaffected_benchmarks_have_nothing_to_filter(self):
+        # #1322's own checks: no changed line is in Codecov's report.
+        title = "Coverage not affected when comparing f790764...65c5039"
+        got = self.codecov(self.check("codecov/patch/benchmarks", title),
+                           self.check("codecov/patch", title))
+        self.assertEqual(got["notes"]["Coverage"], (
+            f"patch {title} ✅ · benchmarks patch {title}",
+            f"patch {title} ✅ · benchmarks patch {title} · [Codecov report]"
+            "(https://app.codecov.io/gh/o/r/pull/7)"))
 
     def test_the_pull_request_of_a_check_run(self):
         other = dict(pr(), number=8, head={"sha": OLD, "ref": "x"})
